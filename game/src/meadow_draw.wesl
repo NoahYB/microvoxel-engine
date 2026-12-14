@@ -80,14 +80,51 @@ fn sway_at(root: vec2<f32>, w: f32) -> f32 {
     return params.wind.z * (0.25 + params.wind.w * gust) + flutter;
 }
 
-// wrapped sun, translucency when looking toward the sun, skylight from above
+// How far past the edge of the lit side sunlight wraps, per colour: red
+// creeps furthest round a blade, blue hardly at all.
+const WRAP = vec3<f32>(0.6, 0.28, 0.08);
+// the evening sky's colours, as the painted sky: lilac overhead and away
+// from the sun, gold toward it
+const SKY_LILAC = vec3<f32>(0.76, 0.62, 0.68);
+const SKY_GOLD = vec3<f32>(1.0, 0.68, 0.3);
+
+// What the sky looks like in direction `d`, roughly, for reflections.
+fn sky_toward(d: vec3<f32>) -> vec3<f32> {
+    let toward = max(dot(d, params.sun_dir.xyz), 0.0);
+    return mix(SKY_LILAC, SKY_GOLD, pow(toward, 3.0));
+}
+
+// Monet's evening light on a blade or petal. Its colour depends on its angle
+// to the sun more than its brightness does:
+// - facing the sun: gold sunlight
+// - turning away: the sunlight wraps on round in red and orange
+// - away from the sun: lavender light fills the shade
+// - lit from behind: light comes through, deepened by the leaf's own colour
+// - glancing: the surface mirrors the sky that way, gold or lilac
 fn light(colour: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, glow: f32, sunlit: f32) -> vec3<f32> {
     let to_sun = params.sun_dir.xyz;
     let to_eye = normalize(view.world_position - pos);
-    let sun = max(dot(normal, to_sun), 0.0) * 0.7 + 0.3;
-    let through = pow(max(dot(-to_eye, to_sun), 0.0), 3.0) * glow;
-    return colour * (params.sun_col.rgb * params.sun_col.w * sunlit * (sun + through)
-        + params.sky_col.rgb * params.sky_col.w * (0.55 + 0.45 * normal.y));
+    let ndl = dot(normal, to_sun);
+    let wrapped = clamp((vec3<f32>(ndl) + WRAP) / (vec3<f32>(1.0) + WRAP), vec3<f32>(0.0), vec3<f32>(1.0));
+    let sun = params.sun_col.rgb * params.sun_col.w * sunlit;
+    // through the leaf: twice through its colour, so deeper and richer
+    let back = pow(max(dot(-to_eye, to_sun), 0.0), 2.5) * glow;
+    let through = sun * colour * 1.6 * back;
+    // shade light: lavender, from the side away from the sun and from above
+    let away = normalize(vec3<f32>(-to_sun.x, 0.9, -to_sun.z));
+    let shade = params.sky_col.rgb * params.sky_col.w * (0.45 + 0.35 * dot(normal, away) + 0.2 * normal.y);
+    // glancing reflections of the sky
+    let facing = abs(dot(normal, to_eye));
+    let mirrored = reflect(-to_eye, normal * sign(dot(normal, to_eye) + 1e-4));
+    let sheen = sky_toward(mirrored) * pow(1.0 - facing, 4.0) * 0.35 * mix(0.4, 1.0, sunlit);
+    // A leaf's waxy skin reflects a little light without its own colour:
+    // the lavender of the shade and the gold of the sun lie over its green,
+    // which is why Monet's shadows read lavender rather than dark green.
+    let skin = params.sky_col.rgb * params.sky_col.w * 0.22 * (0.6 + 0.4 * normal.y) + sun * wrapped * 0.06;
+    let lit = colour * (sun * wrapped + through + shade) + skin + sheen * params.sky_col.w;
+    // follow the camera's exposure, as Bevy's own lighting does (these
+    // colours were set at EV 13)
+    return lit * view.exposure * 1.2 * 8192.0;
 }
 
 fn hidden() -> Out {
@@ -167,17 +204,21 @@ fn grass_vertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32
     let to_eye = view.world_position - pos;
     normal = normalize(mix(normal * sign(dot(normal, to_eye) + 1e-4), vec3<f32>(0.0, 1.0, 0.0), 0.5));
 
-    // deep shade at the roots, sunlit yellow-green at the tips; blue-greens mixed in
-    let blue_green = srgb(vec3<f32>(0.20, 0.42, 0.26));
-    let leaf = srgb(vec3<f32>(0.30, 0.52, 0.16));
-    let yellow_green = srgb(vec3<f32>(0.58, 0.70, 0.22));
-    let straw = srgb(vec3<f32>(0.78, 0.68, 0.38));
-    var base = mix(blue_green, leaf, smoothstep(0.0, 0.6, r3));
-    base = mix(base, yellow_green, smoothstep(0.55, 1.0, w) * 0.7);
-    base = mix(base, straw, dry * smoothstep(0.2, 0.9, r2));
-    let tip = mix(base, srgb(vec3<f32>(0.80, 0.82, 0.42)), 0.35 + 0.25 * r2);
-    // far blades stand for a whole tuft: lighter, as the tips dominate
-    let roots = select(0.3, 0.5, lod >= 2u);
+    // The meadow's colours, from the painting's: mostly sage, with spring
+    // green, blue-green, mauve (flowering grasses have purple heads) and
+    // rose-straw blades among them, and straw where the ground is dry.
+    let pick = rnd(seed, 8u);
+    var base = srgb(vec3<f32>(0.50, 0.58, 0.36));                                     // sage
+    if pick > 0.4 { base = srgb(vec3<f32>(0.46, 0.70, 0.34)); }                        // spring green
+    if pick > 0.56 { base = srgb(vec3<f32>(0.36, 0.53, 0.47)); }                       // blue-green
+    if pick > 0.72 { base = srgb(vec3<f32>(0.60, 0.50, 0.62)); }                       // mauve
+    if pick > 0.87 { base = srgb(vec3<f32>(0.78, 0.58, 0.52)); }                       // rose-straw
+    base = mix(base, srgb(vec3<f32>(0.80, 0.70, 0.48)), dry * smoothstep(0.2, 0.9, r2)); // straw
+    // tips paler, and the mauve ones flowering
+    let tip = mix(base * 1.2, srgb(vec3<f32>(0.70, 0.56, 0.72)), select(0.0, 0.6, pick > 0.72 && pick <= 0.87));
+    // darker at the roots, but never black: Monet's shade is coloured.
+    // Far blades stand for a whole tuft, so lighter, as the tips dominate.
+    let roots = select(0.45, 0.6, lod >= 2u);
     let colour = mix(base, tip, smoothstep(0.3, 1.0, t)) * mix(roots, 1.0, pow(t, 0.7));
 
     var out: Out;

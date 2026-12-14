@@ -235,6 +235,11 @@ fn cull_flowers(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if r3 > 0.76 {
         colour = 8u;
     }
+    // Monet's evening meadow is rose, orange and green with only touches of
+    // blue: keep the lupin and cornflower drifts sparse
+    if (colour == 5u || colour == 6u) && rnd(c.id, salt + 7u) < 0.65 {
+        return;
+    }
     var detail = 2u;
     if grid == 0u {
         let d = c.d + (rnd(c.id, salt + 6u) - 0.5) * params.flower_misc.y;

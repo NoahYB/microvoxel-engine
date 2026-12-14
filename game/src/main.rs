@@ -11,8 +11,8 @@
 //! `VILLAGE_DEMO=<dir>` plays a short scripted run, saves screenshots to <dir> and quits.
 
 mod flora;
+mod light;
 mod meadow;
-mod monet;
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -25,7 +25,9 @@ use bevy::{
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
     light::{
         Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, NotShadowCaster,
-        SunDisk, atmosphere::ScatteringMedium, light_consts::lux,
+        SunDisk,
+        atmosphere::{Falloff, PhaseFunction, ScatteringMedium, ScatteringTerm},
+        light_consts::lux,
     },
     math::Affine2,
     mesh::Indices,
@@ -55,11 +57,11 @@ const VIEW_LAYER: usize = 1;
 const DECOR_SCALE: f32 = 1.8;
 /// Field finds are drawn a bit larger than life so they stand out of the grass.
 const PICK_SCALE: f32 = 2.1;
-const EXPOSURE: f32 = 13.0;
+const EXPOSURE: f32 = 12.5;
 
 /// Camera exposure; `VILLAGE_EV` overrides it while tuning.
 fn exposure() -> f32 {
-    std::env::var("VILLAGE_EV").ok().and_then(|v| v.parse().ok()).unwrap_or(EXPOSURE)
+    env_or("VILLAGE_EV", EXPOSURE)
 }
 
 // generator (Z-up) <-> Bevy (Y-up)
@@ -244,11 +246,17 @@ fn main() {
                 } else {
                     bevy::window::PresentMode::AutoVsync
                 },
+                // and stays in front, since macOS stops drawing a hidden window
+                window_level: if std::env::var("VILLAGE_DEMO").is_ok() {
+                    bevy::window::WindowLevel::AlwaysOnTop
+                } else {
+                    bevy::window::WindowLevel::Normal
+                },
                 ..default()
             }),
             ..default()
         }))
-        .add_plugins((meadow::MeadowPlugin, monet::MonetPlugin))
+        .add_plugins((meadow::MeadowPlugin, light::LightPlugin))
         .add_systems(Startup, (setup_world, setup_hud))
         .add_systems(
             Update,
@@ -290,26 +298,82 @@ fn texture_image(t: &Texture, srgb: bool) -> Image {
     img
 }
 
-fn textured(
-    images: &mut Assets<Image>,
-    materials: &mut Assets<StandardMaterial>,
-    tex: MaterialTextures,
-    roughness: f32,
-) -> Handle<StandardMaterial> {
-    materials.add(StandardMaterial {
+/// A number from the environment, for tuning, or the default.
+fn env_or(key: &str, default: f32) -> f32 {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// How bright the lavender shadow light is, as a share of raw sunlight;
+/// `VILLAGE_FILL` overrides it while tuning.
+fn fill_strength() -> f32 {
+    env_or("VILLAGE_FILL", 0.08)
+}
+
+/// The air of a hazy summer evening. Earth's air, plus a dense haze lying
+/// close to the ground, dusty enough to soak up a little more blue than red.
+/// With the sun low, its light crosses so much haze that it arrives gold, the
+/// sky around it glows peach, and distance turns pink-gold rather than blue,
+/// as in Monet's "Haystacks". The haze is thick for real air because the
+/// village is small: it has to show over 100 m, not 10 km.
+fn evening_air() -> ScatteringMedium {
+    let (haze, dust, air) = (env_or("VILLAGE_HAZE", 0.5), env_or("VILLAGE_DUST", 1.0), env_or("VILLAGE_AIR", 0.8));
+    let height = 100_000.0; // the atmosphere's depth, which falloffs are measured in
+    ScatteringMedium::new(
+        4096,
+        256,
+        [
+            // the air itself, a little thinner in blue than Earth's so the
+            // haze wins
+            ScatteringTerm {
+                absorption: Vec3::ZERO,
+                scattering: Vec3::new(5.802e-6, 13.558e-6, 33.100e-6) * air,
+                falloff: Falloff::Exponential { scale: 8_000.0 / height },
+                phase: PhaseFunction::Rayleigh,
+            },
+            // summer dust and pollen, many times Earth's average aerosol and
+            // yellowish: it soaks up blue, so the light it scatters is warm
+            ScatteringTerm {
+                absorption: Vec3::new(0.5e-6, 1.5e-6, 4.0e-6) * dust,
+                scattering: Vec3::new(40.0e-6, 37.0e-6, 32.0e-6) * dust,
+                falloff: Falloff::Exponential { scale: 1_500.0 / height },
+                phase: PhaseFunction::Mie { asymmetry: 0.78 },
+            },
+            // the low haze over the fields: pollen and dust
+            ScatteringTerm {
+                absorption: Vec3::new(0.03e-3, 0.14e-3, 0.42e-3) * haze,
+                scattering: Vec3::new(0.5e-3, 0.46e-3, 0.38e-3) * haze,
+                falloff: Falloff::Exponential { scale: 250.0 / height },
+                phase: PhaseFunction::Mie { asymmetry: 0.72 },
+            },
+            // ozone, as Earth's
+            ScatteringTerm {
+                absorption: Vec3::new(0.650e-6, 1.881e-6, 0.085e-6),
+                scattering: Vec3::ZERO,
+                falloff: Falloff::Tent { center: 0.75, width: 0.3 },
+                phase: PhaseFunction::Isotropic,
+            },
+        ],
+    )
+    .with_label("evening_air")
+}
+
+fn textured(images: &mut Assets<Image>, tex: MaterialTextures, roughness: f32) -> StandardMaterial {
+    StandardMaterial {
         base_color_texture: Some(images.add(texture_image(&tex.albedo, true))),
         normal_map_texture: Some(images.add(texture_image(&tex.normal, false))),
         perceptual_roughness: roughness,
         reflectance: 0.3,
         uv_transform: Affine2::from_scale(Vec2::splat(1.0 / tex.tile_m)),
         ..default()
-    })
+    }
 }
 
 fn setup_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sunlit: ResMut<Assets<light::Lit>>,
+    mut skies: ResMut<Assets<light::SkyDome>>,
     mut images: ResMut<Assets<Image>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
 ) {
@@ -324,11 +388,16 @@ fn setup_world(
         let d = s.spawn(|| textures::dirt_road(1024));
         (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), d.join().unwrap())
     });
-    let stone = textured(&mut images, &mut materials, stone_t, 0.92);
-    let slate = textured(&mut images, &mut materials, slate_t, 0.62);
-    let ground = textured(&mut images, &mut materials, grass_t, 0.95);
-    let road = textured(&mut images, &mut materials, dirt_t, 0.9);
-    let paint = materials.add(StandardMaterial { perceptual_roughness: 0.55, reflectance: 0.35, ..default() });
+    // stone, slate, earth and paint all glow red-orange where the low sun
+    // rakes across them
+    let to_sun = bv(TO_SUN);
+    let rim = env_or("VILLAGE_RIM", 1.0);
+    let mut lit = |m: StandardMaterial| light::lit(&mut sunlit, m, to_sun, rim);
+    let stone = lit(textured(&mut images, stone_t, 0.92));
+    let slate = lit(textured(&mut images, slate_t, 0.62));
+    let ground = lit(textured(&mut images, grass_t, 0.95));
+    let road = lit(textured(&mut images, dirt_t, 0.9));
+    let paint = lit(StandardMaterial { perceptual_roughness: 0.55, reflectance: 0.35, ..default() });
     let glass = materials.add(StandardMaterial { perceptual_roughness: 0.06, reflectance: 0.7, ..default() });
     let plants = materials.add(StandardMaterial {
         perceptual_roughness: 0.7,
@@ -340,9 +409,10 @@ fn setup_world(
 
     // village, ground and road
     let parts = build_village(&layout);
-    for (o, m) in [(&parts.stone, &stone), (&parts.roof, &slate), (&parts.paint, &paint), (&parts.glass, &glass)] {
+    for (o, m) in [(&parts.stone, &stone), (&parts.roof, &slate), (&parts.paint, &paint)] {
         commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(m.clone())));
     }
+    commands.spawn((Mesh3d(meshes.add(obj_mesh(&parts.glass))), MeshMaterial3d(glass)));
     for g in build_ground(&layout) {
         commands.spawn((Mesh3d(meshes.add(obj_mesh(&g))), MeshMaterial3d(ground.clone()), NotShadowCaster));
     }
@@ -385,8 +455,25 @@ fn setup_world(
 
     // physically based sky and sun
     if !skip("atmos") {
-        commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::earth(256, 256))));
+        commands.spawn(Atmosphere::earth(media.add(evening_air())));
     }
+    if !skip("sky") {
+        light::spawn_sky(&mut commands, &mut meshes, &mut skies, to_sun, env_or("VILLAGE_SKY", 1.05));
+    }
+    // The light in shadow. Monet paints shadows lavender and blue-violet, the
+    // opposite of the gold sunlight, rather than dark: a soft cool light from
+    // the side away from the sun, high enough to reach under the eaves.
+    let away = Vec3::new(-TO_SUN[0], -TO_SUN[1], 0.0).normalize();
+    commands.spawn((
+        DirectionalLight {
+            color: Color::srgb(0.6, 0.5, 0.95),
+            illuminance: lux::RAW_SUNLIGHT * fill_strength(),
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::default().looking_to(-bv([away.x * 0.75, away.y * 0.75, 0.66]), Vec3::Y),
+        RenderLayers::from_layers(&[0, VIEW_LAYER]),
+    ));
     commands.spawn((
         DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: !skip("shadows"), ..default() },
         Transform::default().looking_to(-bv(TO_SUN), Vec3::Y),
@@ -424,12 +511,11 @@ fn setup_world(
                 Projection::from(PerspectiveProjection { fov: 55f32.to_radians(), ..default() }),
                 Exposure { ev100: exposure() },
                 Tonemapping::AcesFitted,
-                // the bouquet doesn't see the sky probe, so give it a sky-coloured fill
-                AmbientLight { color: Color::srgb(0.75, 0.85, 1.0), brightness: 5000.0, ..default() },
+                // the bouquet doesn't see the sky probe, so give it the evening's
+                // lilac-peach fill
+                AmbientLight { color: Color::srgb(0.9, 0.74, 0.86), brightness: 3500.0, ..default() },
                 RenderLayers::layer(VIEW_LAYER),
                 if skip("msaa") { Msaa::Off } else { Msaa::Sample4 },
-                // this camera draws last, so it grades the whole frame
-                monet::MonetGrade::new(!skip("grade")),
             ),
             (
                 BouquetRoot,

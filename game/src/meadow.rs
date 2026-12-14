@@ -271,8 +271,9 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
         pad0: 0.0,
         wind: Vec4::new(0.8, 0.6, 0.32, 0.9),
         sun_dir: Vec3::new(TO_SUN[0], TO_SUN[2], -TO_SUN[1]).normalize().extend(0.0),
-        sun_col: Vec4::new(1.0, 0.94, 0.82, 1.35),
-        sky_col: Vec4::new(0.62, 0.74, 0.95, 0.42),
+        // the low sun's gold, and the lavender of the shade (Monet's colours)
+        sun_col: Vec4::new(1.0, 0.76, 0.48, 1.5),
+        sky_col: Vec4::new(0.74, 0.62, 0.84, 0.62),
         grass_lod: GRASS_LOD.map(Vec4::from),
         grass_shape: std::array::from_fn(|l| {
             let [b, s, c] = GRASS_SHAPE[l];
