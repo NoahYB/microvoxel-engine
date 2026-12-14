@@ -22,7 +22,6 @@ for ob in list(bpy.data.objects):
 # ---------------------------------------------------------------------------
 def paint_material():
     m = bpy.data.materials.new("paint")
-    m.use_nodes = True
     nt = m.node_tree
     nt.nodes.clear()
     N, L = nt.nodes.new, nt.links.new
@@ -120,7 +119,6 @@ sun.rotation_euler = Vector(S["sun"]["dir"]).to_track_quat("-Z", "Y").to_euler()
 sky = S["sky"]
 world = bpy.data.worlds.new("sky")
 scene.world = world
-world.use_nodes = True
 nt = world.node_tree
 nt.nodes.clear()
 N, L = nt.nodes.new, nt.links.new
@@ -213,16 +211,18 @@ L(bg.outputs["Background"], wo.inputs["Surface"])
 R = S["render"]
 scene.render.engine = "CYCLES"
 cyc = scene.cycles
-try:
+cyc.device = "CPU"
+if R.get("gpu"):  # opt-in: Metal page-faults on this scene on some Macs
+  try:
     prefs = bpy.context.preferences.addons["cycles"].preferences
     prefs.compute_device_type = "METAL"
     prefs.get_devices()
     for d in prefs.devices:
         d.use = True
     cyc.device = "GPU"
-    print("  cycles: METAL GPU")
-except Exception as ex:  # noqa: BLE001
-    print("  cycles: CPU", ex)
+  except Exception as ex:  # noqa: BLE001
+    print("  no GPU:", ex)
+print("  cycles device:", cyc.device)
 cyc.samples = R["samples"]
 cyc.use_denoising = True
 cyc.max_bounces = 4

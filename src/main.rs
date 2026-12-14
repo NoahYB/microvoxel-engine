@@ -4,7 +4,7 @@
 //! from the reference painting, writes it to `out/scene.json`, then runs Blender
 //! headless (`blender -b -P blender/render_scene.py`) to light and render it.
 //!
-//! Usage: cargo run --release [-- --no-render] [--seed N] [--samples N]
+//! Usage: cargo run --release [-- --no-render] [--seed N] [--samples N] [--gpu]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -70,7 +70,6 @@ mod pal {
     pub const POPPY_DARK: u32 = 0xa83220;
     pub const ORANGE: u32 = 0xe0713a;
     pub const CORNFLOWER: u32 = 0x4f86c6;
-    pub const WHITE: u32 = 0xefe3cf;
 }
 
 fn mix(a: C, b: C, t: f32) -> C {
@@ -609,6 +608,7 @@ fn main() {
     let seed: u64 = flag("--seed").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(7);
     let samples: u32 = flag("--samples").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(96);
     let render = flag("--no-render").is_none();
+    let gpu = flag("--gpu").is_some();
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out_dir = root.join("out");
@@ -689,7 +689,7 @@ fn main() {
     let out_png = out_dir.join("village.png");
     let _ = write!(
         cfg,
-        ",\"render\":{{\"w\":1540,\"h\":1050,\"samples\":{samples},\"out\":\"{}\"}}",
+        ",\"render\":{{\"w\":1540,\"h\":1050,\"samples\":{samples},\"gpu\":{gpu},\"out\":\"{}\"}}",
         out_png.display()
     );
 
