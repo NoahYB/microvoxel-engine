@@ -4,3 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
+members = [".", "game"]
+
+[profile.dev.package."*"]
+opt-level = 3
