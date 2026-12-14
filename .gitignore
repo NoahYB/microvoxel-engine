@@ -1,0 +1,20 @@
+# Build output
+/target/
+
+# Renders and scenes written by the tools
+/out/
+
+# Local snapshots from before this repo had history
+/backup/
+/game/meadow_src_backup/
+
+# Working files and texture bakes written by blender/*.py (the game loads the .glb in game/assets)
+/blender/assets/
+*.blend
+*.blend1
+
+# Personal and system files
+.env
+.env.*
+.DS_Store
+__pycache__/
