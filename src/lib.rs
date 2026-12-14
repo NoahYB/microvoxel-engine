@@ -4,6 +4,8 @@
 //! Coordinates are Z-up metres; colours are sRGB `[f32; 3]` sampled from the painting.
 
 pub mod game;
+pub mod street;
+pub mod textures;
 
 // ---------------------------------------------------------------------------
 // Palette (sRGB), sampled from / tuned to the painting
@@ -175,23 +177,75 @@ pub struct Obj {
     pub name: String,
     pub verts: Vec<[f32; 3]>,
     pub cols: Vec<C>, // sRGB per vertex
+    /// planar texture coordinates in metres, one per vertex
+    pub uvs: Vec<[f32; 2]>,
+    /// optional explicit normals (otherwise computed by the consumer)
+    pub normals: Vec<[f32; 3]>,
     pub faces: Vec<Vec<u32>>,
     pub camera_visible: bool,
 }
-
 impl Obj {
     pub fn new(name: &str) -> Self {
-        Obj { name: name.into(), verts: vec![], cols: vec![], faces: vec![], camera_visible: true }
+        Obj { name: name.into(), verts: vec![], cols: vec![], uvs: vec![], normals: vec![], faces: vec![], camera_visible: true }
     }
-    /// A flat-coloured face with its own vertices.
+    /// A flat-coloured face with its own vertices, UV-mapped by projecting onto its plane.
     pub fn face(&mut self, pts: &[[f32; 3]], col: C) {
         let base = self.verts.len() as u32;
-        for p in pts {
+        let uv = planar_uv(pts);
+        for (p, t) in pts.iter().zip(uv) {
             self.verts.push(*p);
             self.cols.push(col);
+            self.uvs.push(t);
         }
         self.faces.push((0..pts.len() as u32).map(|i| base + i).collect());
     }
+    /// Append another object, rotated about Z by `yaw` degrees, scaled, and moved to `at`.
+    pub fn append(&mut self, src: &Obj, at: [f32; 3], yaw: f32, scale: [f32; 3]) {
+        let base = self.verts.len() as u32;
+        let xf = Xf::new(at[0], at[1], at[2], yaw);
+        for (i, v) in src.verts.iter().enumerate() {
+            self.verts.push(xf.p([v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]]));
+            self.cols.push(src.cols[i]);
+            self.uvs.push(src.uvs.get(i).copied().unwrap_or([0.0, 0.0]));
+        }
+        for f in &src.faces {
+            self.faces.push(f.iter().map(|i| i + base).collect());
+        }
+    }
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn norm3(a: [f32; 3]) -> [f32; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// World-space planar UVs (metres): walls run u along the wall and v up it,
+/// slopes run u along the ridge and v up the slope, flat faces use x/y.
+pub fn planar_uv(pts: &[[f32; 3]]) -> Vec<[f32; 2]> {
+    if pts.len() < 3 {
+        return vec![[0.0, 0.0]; pts.len()];
+    }
+    let n = norm3(cross3(sub3(pts[1], pts[0]), sub3(pts[2], pts[0])));
+    let (t, b) = if n[2].abs() > 0.97 {
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    } else {
+        let t = norm3(cross3([0.0, 0.0, 1.0], n));
+        (t, cross3(n, t))
+    };
+    pts.iter().map(|p| [dot3(*p, t), -dot3(*p, b)]).collect()
+}
+
+pub fn scale3(c: C, k: f32) -> C {
+    [c[0] * k, c[1] * k, c[2] * k]
 }
 
 /// Rotation about Z then translation.
@@ -290,6 +344,7 @@ pub fn add_blob(o: &mut Obj, rng: &Rng, c: [f32; 3], r: f32, sc: [f32; 3], pal: 
 // Buildings
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct House {
     pub x: f32,
     pub y: f32,

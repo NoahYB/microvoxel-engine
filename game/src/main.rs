@@ -15,19 +15,32 @@ use std::f32::consts::FRAC_PI_2;
 
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::RenderLayers,
+    camera::{Exposure, Hdr, visibility::{RenderLayers, VisibilityRange}},
     core_pipeline::tonemapping::Tonemapping,
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
-    light::{CascadeShadowConfigBuilder, NotShadowCaster},
+    light::{
+        Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, NotShadowCaster,
+        SunDisk, atmosphere::ScatteringMedium, light_consts::lux,
+    },
+    math::Affine2,
     mesh::Indices,
+    pbr::AtmosphereSettings,
+    post_process::bloom::Bloom,
     prelude::*,
     render::{
-        render_resource::PrimitiveTopology,
+        render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
         view::screenshot::{Screenshot, save_to_disk},
     },
     window::{CursorGrabMode, CursorOptions},
 };
-use village::{Obj, Rng, game::*, hex, pal, srgb_to_linear, village_objects};
+use village::{
+    Obj, Rng,
+    game::*,
+    hex, pal, srgb_to_linear,
+    street::*,
+    textures::{self, MaterialTextures, Texture},
+};
 
 const EYE: f32 = 1.65;
 const REACH: f32 = 4.0;
@@ -36,6 +49,9 @@ const DECORATED_AT: u32 = 3;
 const VIEW_LAYER: usize = 1;
 /// Decorations are a little larger than life so a dressed house reads from across the field.
 const DECOR_SCALE: f32 = 1.8;
+/// Field finds are drawn a bit larger than life so they stand out of the grass.
+const PICK_SCALE: f32 = 1.5;
+const EXPOSURE: f32 = 13.0;
 
 // generator (Z-up) <-> Bevy (Y-up)
 fn bv(p: [f32; 3]) -> Vec3 {
@@ -64,11 +80,20 @@ fn obj_mesh(o: &Obj) -> Mesh {
             idx.extend([f[0], f[k], f[k + 1]]);
         }
     }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-        .with_inserted_indices(Indices::U32(idx))
-        .with_computed_normals()
+        .with_inserted_indices(Indices::U32(idx));
+    if o.normals.len() == o.verts.len() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, o.normals.iter().map(|n| bv(*n).to_array()).collect::<Vec<_>>());
+    } else {
+        mesh.compute_normals();
+    }
+    if o.uvs.len() == o.verts.len() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, o.uvs.clone());
+        let _ = mesh.generate_tangents();
+    }
+    mesh
 }
 
 fn srgb(h: u32) -> Color {
@@ -79,6 +104,10 @@ fn srgb(h: u32) -> Color {
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
+
+/// The generated street layout, kept for the demo and for placing the player.
+#[derive(Resource, Deref)]
+struct Town(Layout);
 
 #[derive(Resource)]
 struct Village {
@@ -166,8 +195,8 @@ struct ToastText;
 
 fn main() {
     App::new()
-        .insert_resource(ClearColor(srgb(pal::SKY_MID)))
-        .insert_resource(GlobalAmbientLight { color: srgb(0x9cb4d8), brightness: 1100.0, ..default() })
+        .insert_resource(GlobalAmbientLight { brightness: 0.0, ..default() })
+        .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .init_resource::<Bouquet>()
         .init_resource::<Target>()
         .init_resource::<Toast>()
@@ -189,93 +218,167 @@ fn main() {
         .run();
 }
 
+fn texture_image(t: &Texture, srgb: bool) -> Image {
+    let mut img = Image::new(
+        Extent3d { width: t.size, height: t.size, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        t.mips[0].clone(),
+        if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm },
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.data = Some(t.mips.concat());
+    img.texture_descriptor.mip_level_count = t.mips.len() as u32;
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 16,
+        ..default()
+    });
+    img
+}
+
+fn textured(
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+    tex: MaterialTextures,
+    roughness: f32,
+) -> Handle<StandardMaterial> {
+    materials.add(StandardMaterial {
+        base_color_texture: Some(images.add(texture_image(&tex.albedo, true))),
+        normal_map_texture: Some(images.add(texture_image(&tex.normal, false))),
+        perceptual_roughness: roughness,
+        reflectance: 0.3,
+        uv_transform: Affine2::from_scale(Vec2::splat(1.0 / tex.tile_m)),
+        ..default()
+    })
+}
+
+/// Dither an object out between two distances from the camera.
+fn far_fade(from: f32, to: f32) -> VisibilityRange {
+    VisibilityRange { start_margin: 0.0..0.0, end_margin: from..to, use_aabb: true }
+}
+
 fn setup_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut media: ResMut<Assets<ScatteringMedium>>,
 ) {
-    let paint = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.95,
-        reflectance: 0.15,
+    let t0 = std::time::Instant::now();
+    let layout = Layout::default();
+
+    // materials
+    let (stone_t, slate_t, grass_t, dirt_t) = std::thread::scope(|s| {
+        let a = s.spawn(|| textures::stone_wall(1024));
+        let b = s.spawn(|| textures::slate_roof(1024));
+        let c = s.spawn(|| textures::grass_ground(1024));
+        let d = s.spawn(|| textures::dirt_road(1024));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), d.join().unwrap())
+    });
+    let stone = textured(&mut images, &mut materials, stone_t, 0.92);
+    let slate = textured(&mut images, &mut materials, slate_t, 0.62);
+    let ground = textured(&mut images, &mut materials, grass_t, 0.95);
+    let road = textured(&mut images, &mut materials, dirt_t, 0.9);
+    let paint = materials.add(StandardMaterial { perceptual_roughness: 0.55, reflectance: 0.35, ..default() });
+    let glass = materials.add(StandardMaterial { perceptual_roughness: 0.06, reflectance: 0.7, ..default() });
+    // grass carries its own soft normals, so no back-face flipping
+    let grass = materials.add(StandardMaterial { perceptual_roughness: 0.8, reflectance: 0.25, cull_mode: None, double_sided: false, ..default() });
+    let plants = materials.add(StandardMaterial {
+        perceptual_roughness: 0.7,
+        reflectance: 0.3,
         cull_mode: None,
         double_sided: true,
         ..default()
     });
-    let sky_paint = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        unlit: true,
-        fog_enabled: false,
-        ..default()
-    });
 
-    let rng = Rng::new(7); // same seed as the painting render
-    let mut objs = village_objects(&rng);
-    objs.extend(game_ground());
-    objs.push(game_grass(&rng));
-    objs.push(game_trees(&rng));
-    for o in &objs {
-        commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(paint.clone())));
+    // village, ground and road
+    let parts = build_village(&layout);
+    for (o, m) in [(&parts.stone, &stone), (&parts.roof, &slate), (&parts.paint, &paint), (&parts.glass, &glass)] {
+        commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(m.clone())));
     }
-    commands.spawn((Mesh3d(meshes.add(obj_mesh(&game_clouds(&rng)))), MeshMaterial3d(sky_paint), NotShadowCaster));
+    for g in build_ground(&layout) {
+        commands.spawn((Mesh3d(meshes.add(obj_mesh(&g))), MeshMaterial3d(ground.clone()), NotShadowCaster));
+    }
+    commands.spawn((Mesh3d(meshes.add(obj_mesh(&build_road(&layout)))), MeshMaterial3d(road), NotShadowCaster));
 
-    // pickables
+    // lush stuff, chunked for culling; grass is too fine to cast useful shadows
+    let (grass_chunks, flower_chunks) = std::thread::scope(|s| {
+        let g = s.spawn(|| build_grass(&layout, 1.0));
+        let f = s.spawn(|| build_flower_drifts(&layout));
+        (g.join().unwrap(), f.join().unwrap())
+    });
+    let blades: usize = grass_chunks.iter().map(|o| o.faces.len()).sum::<usize>() / 3;
+    for o in &grass_chunks {
+        commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(grass.clone()), NotShadowCaster, far_fade(70.0, 95.0)));
+    }
+    for o in &flower_chunks {
+        commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(plants.clone()), NotShadowCaster, far_fade(110.0, 140.0)));
+    }
+
+    // things to pick
     let mut items = HashMap::new();
     for k in ItemKind::ALL {
         for v in 0..VARIANTS {
             items.insert((k, v), meshes.add(obj_mesh(&item_mesh(k, v))));
         }
     }
-    for it in field_items(&Rng::new(99), 1100) {
+    for it in pickups(&layout, 1000) {
         commands.spawn((
             Mesh3d(items[&(it.kind, it.variant)].clone()),
-            MeshMaterial3d(paint.clone()),
-            Transform::from_translation(bv(it.pos)).with_rotation(Quat::from_rotation_y(it.yaw.to_radians())),
+            MeshMaterial3d(plants.clone()),
+            Transform::from_translation(bv(it.pos))
+                .with_rotation(Quat::from_rotation_y(it.yaw.to_radians()))
+                .with_scale(Vec3::splat(PICK_SCALE)),
             Pickable { kind: it.kind, variant: it.variant },
+            NotShadowCaster,
         ));
     }
-    let ribbon_mat = materials.add(StandardMaterial { base_color: srgb(pal::POPPY), perceptual_roughness: 0.6, ..default() });
-    commands.insert_resource(Art {
-        items,
-        paint,
-        ribbon: meshes.add(Torus::new(0.022, 0.042)),
-        ribbon_mat,
-    });
+    let ribbon_mat = materials.add(StandardMaterial { base_color: srgb(pal::POPPY), perceptual_roughness: 0.5, ..default() });
+    commands.insert_resource(Art { items, paint: plants, ribbon: meshes.add(Torus::new(0.022, 0.042)), ribbon_mat });
 
-    let houses = Houses::default();
-    commands.insert_resource(Village { decorations: vec![0; houses.len()], houses, won: false });
-
-    // sun from the front right, as in the painting; lights the bouquet too
+    // physically based sky and sun
+    commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::earth(256, 256))));
     commands.spawn((
-        DirectionalLight { illuminance: 5200.0, color: srgb(0xfff0d8), shadow_maps_enabled: true, ..default() },
-        Transform::default().looking_to(bv([-0.62, 0.55, -0.56]), Vec3::Y),
-        CascadeShadowConfigBuilder { first_cascade_far_bound: 12.0, maximum_distance: 140.0, ..default() }.build(),
+        DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: true, ..default() },
+        Transform::default().looking_to(bv([-0.62, 0.55, -0.62]), Vec3::Y),
+        CascadeShadowConfigBuilder { first_cascade_far_bound: 14.0, maximum_distance: 160.0, ..default() }.build(),
+        SunDisk::EARTH,
         RenderLayers::from_layers(&[0, VIEW_LAYER]),
     ));
 
-    // player: eye transform holds yaw + pitch; two cameras so the bouquet draws over the world
-    let start = Vec3::new(3.0, 0.0, 42.0);
-    let eye = start.with_y(ground_y(start.x, start.z) + EYE);
+    // the player starts on the road out in the fields, looking up the street
+    let (_, s0) = layout.road.nearest(0.5, -42.0);
+    let (p0, _, _) = layout.road.at(s0);
+    let (p1, _, _) = layout.road.at(s0 + 40.0);
+    let eye = Vec3::new(p0[0], ground_y(p0[0], -p0[1]) + EYE, -p0[1]);
     commands.spawn((
         Player,
-        Transform::from_translation(eye).looking_at(bv([4.0, 8.0, 2.4]), Vec3::Y),
+        Transform::from_translation(eye).looking_at(bv([p1[0], p1[1], 2.2]), Vec3::Y),
         Visibility::default(),
         children![
             (
                 Camera3d::default(),
-                Tonemapping::AgX,
                 Projection::from(PerspectiveProjection { fov: 70f32.to_radians(), ..default() }),
-                DistanceFog {
-                    color: srgb(pal::SKY_HORIZON),
-                    falloff: FogFalloff::Linear { start: 90.0, end: 900.0 },
-                    ..default()
-                },
+                AtmosphereSettings::default(),
+                AtmosphereEnvironmentMapLight::default(),
+                Exposure { ev100: EXPOSURE },
+                Tonemapping::AcesFitted,
+                Bloom::NATURAL,
             ),
             (
                 Camera3d::default(),
-                Camera { order: 1, ..default() },
-                Tonemapping::AgX,
+                // draw over the world camera's image instead of clearing it
+                Camera { order: 1, clear_color: ClearColorConfig::None, ..default() },
+                Hdr,
                 Projection::from(PerspectiveProjection { fov: 55f32.to_radians(), ..default() }),
+                Exposure { ev100: EXPOSURE },
+                Tonemapping::AcesFitted,
+                // the bouquet doesn't see the sky probe, so give it a sky-coloured fill
+                AmbientLight { color: Color::srgb(0.75, 0.85, 1.0), brightness: 5000.0, ..default() },
                 RenderLayers::layer(VIEW_LAYER),
             ),
             (
@@ -287,6 +390,18 @@ fn setup_world(
             ),
         ],
     ));
+
+    let houses = Houses::new(layout.houses.clone());
+    commands.insert_resource(Village { decorations: vec![0; houses.len()], houses, won: false });
+    info!(
+        "world built in {:.1}s: {} houses, {} grass blades in {} chunks, {} flower chunks",
+        t0.elapsed().as_secs_f32(),
+        layout.houses.len(),
+        blades,
+        grass_chunks.len(),
+        flower_chunks.len()
+    );
+    commands.insert_resource(Town(layout));
 }
 
 fn setup_hud(mut commands: Commands) {
@@ -634,12 +749,12 @@ fn animate(
     let cur = if let Target::Item(e) = *target { Some(e) } else { None };
     if *last != cur {
         if let Some(Ok((_, mut tr))) = last.map(|e| items.get_mut(e)) {
-            tr.scale = Vec3::ONE;
+            tr.scale = Vec3::splat(PICK_SCALE);
         }
         *last = cur;
     }
     if let Some(Ok((_, mut tr))) = cur.map(|e| items.get_mut(e)) {
-        tr.scale = Vec3::splat(1.25 + 0.12 * (t * 6.0).sin());
+        tr.scale = Vec3::splat(PICK_SCALE * (1.2 + 0.1 * (t * 6.0).sin()));
     }
     // the bouquet sways as you walk
     let walking = [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD].iter().any(|k| keys.pressed(*k));
@@ -701,13 +816,21 @@ fn update_hud(
 // Scripted demo for screenshots: VILLAGE_DEMO=<dir>
 // ---------------------------------------------------------------------------
 
+fn look_from(player: &mut Transform, at: [f32; 2], toward: [f32; 3]) {
+    let eye = Vec3::new(at[0], ground_y(at[0], -at[1]) + EYE, -at[1]);
+    *player = Transform::from_translation(eye).looking_at(bv(toward), Vec3::Y);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn demo(
     mut commands: Commands,
     mut frame: Local<u32>,
+    mut timing: Local<(f32, u32)>,
+    time: Res<Time>,
     mut player: Single<&mut Transform, With<Player>>,
     mut cursor: Single<&mut CursorOptions>,
     art: Res<Art>,
+    layout: Res<Town>,
     mut village: ResMut<Village>,
     mut bouquet: ResMut<Bouquet>,
     mut toast: ResMut<Toast>,
@@ -716,59 +839,90 @@ fn demo(
     let dir = std::env::var("VILLAGE_DEMO").unwrap();
     *frame += 1;
     let f = *frame;
-    if f == 1 {
-        cursor.grab_mode = CursorGrabMode::Locked;
-        cursor.visible = false;
-        let picks = [
-            (ItemKind::Poppy, 0),
-            (ItemKind::Daisy, 1),
-            (ItemKind::Cornflower, 0),
-            (ItemKind::Poppy, 2),
-            (ItemKind::Wheat, 1),
-            (ItemKind::Feather, 0),
-            (ItemKind::Buttercup, 2),
-            (ItemKind::Poppy, 1),
-        ];
-        bouquet.items = picks.to_vec();
+    let shot = |commands: &mut Commands, name: &str| {
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("{dir}/{name}.png")));
+    };
+    if f > 100 {
+        timing.0 += time.delta_secs();
+        timing.1 += 1;
     }
-    if f == 120 {
-        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("{dir}/game_field.png")));
-    }
-    if f == 130 {
-        // walk up to the bright house and decorate it
-        let house = &village.houses.houses[2];
-        let (hx, hy) = (house.x, house.y);
-        let r = house.rot.to_radians();
-        let n = [r.sin(), -r.cos()]; // front face normal
-        let (px, py) = (hx + n[0] * 9.0 + 2.5 * r.cos(), hy + n[1] * 9.0 + 2.5 * r.sin());
-        let eye = Vec3::new(px, ground_y(px, -py) + EYE, -py);
-        **player = Transform::from_translation(eye).looking_at(bv([hx, hy, 2.6]), Vec3::Y);
-        let rng = Rng::new(5);
-        let mut placed = 0;
-        for k in 0..26 {
-            let tx = hx + r.cos() * rng.range(-3.6, 3.6);
-            let ty = hy + r.sin() * rng.range(-3.6, 3.6);
-            let tz = if k < 18 { rng.range(0.3, 1.2) } else { rng.range(2.0, 3.6) };
-            let aim = bv([tx + n[0] * 2.8, ty + n[1] * 2.8, tz]) - eye;
-            if let Some(h) = village.houses.raycast(to_gen(eye), to_gen(aim), 20.0) {
-                let kind = ItemKind::ALL[(rng.next() % 8) as usize];
-                tuck(&mut commands, &art, kind, (rng.next() % 3) as u32, bv(h.point), bv(h.normal));
-                placed += 1;
+    let road = &layout.road;
+    match f {
+        1 => {
+            cursor.grab_mode = CursorGrabMode::Locked;
+            cursor.visible = false;
+            bouquet.items = vec![
+                (ItemKind::Poppy, 0),
+                (ItemKind::Daisy, 1),
+                (ItemKind::Cornflower, 0),
+                (ItemKind::Poppy, 2),
+                (ItemKind::Wheat, 1),
+                (ItemKind::Feather, 0),
+                (ItemKind::Buttercup, 2),
+                (ItemKind::Poppy, 1),
+            ];
+        }
+        150 => shot(&mut commands, "game_road"),
+        160 => {
+            // in the street, looking along it
+            let (_, s) = road.nearest(2.0, 2.0);
+            let (p, _, _) = road.at(s);
+            let (q, _, _) = road.at(s + 25.0);
+            look_from(&mut player, p, [q[0], q[1], 2.0]);
+        }
+        210 => shot(&mut commands, "game_street"),
+        220 => {
+            // out in the meadow, looking across a flower drift
+            look_from(&mut player, [-22.0, -18.0], [-8.0, 6.0, 0.4]);
+        }
+        270 => shot(&mut commands, "game_meadow"),
+        280 => {
+            // decorate the house nearest the road at the village centre
+            let (_, s) = road.nearest(2.0, 8.0);
+            let (p, _, _) = road.at(s);
+            let (hi, h) = village
+                .houses
+                .houses
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    let d = |h: &&village::House| (h.x - p[0]).powi(2) + (h.y - p[1]).powi(2);
+                    d(&a.1).total_cmp(&d(&b.1))
+                })
+                .map(|(i, h)| (i, h.clone()))
+                .unwrap();
+            let r = h.rot.to_radians();
+            let n = [r.sin(), -r.cos()]; // the front faces the road
+            let stand = [h.x + n[0] * (h.d / 2.0 + 6.5), h.y + n[1] * (h.d / 2.0 + 6.5)];
+            look_from(&mut player, stand, [h.x, h.y, 2.2]);
+            let eye = player.translation;
+            let rng = Rng::new(5);
+            let mut placed = 0;
+            for k in 0..24 {
+                let along = rng.range(-h.w / 2.0 + 0.5, h.w / 2.0 - 0.5);
+                let (tx, ty) = (h.x + r.cos() * along, h.y + r.sin() * along);
+                let tz = if k < 16 { rng.range(0.4, 1.3) } else { rng.range(1.8, h.wall_h - 0.3) };
+                let aim = bv([tx, ty, tz]) - eye;
+                if let Some(hit) = village.houses.raycast(to_gen(eye), to_gen(aim), 20.0) {
+                    let kind = ItemKind::ALL[(rng.next() % 8) as usize];
+                    tuck(&mut commands, &art, kind, (rng.next() % 3) as u32, bv(hit.point), bv(hit.normal));
+                    placed += 1;
+                }
             }
+            let aim = bv([h.x, h.y, 2.4]) - eye;
+            if let Some(hit) = village.houses.raycast(to_gen(eye), to_gen(aim), 20.0) {
+                let bunch = [(ItemKind::Wheat, 0), (ItemKind::Poppy, 0), (ItemKind::Wheat, 2), (ItemKind::Daisy, 0), (ItemKind::Cornflower, 1), (ItemKind::Wheat, 1)];
+                hang_bouquet(&mut commands, &art, &bunch, bv(hit.point), bv(hit.normal));
+            }
+            add_decoration(&mut village, &mut toast, hi, placed);
+            bouquet.selected = 3;
         }
-        // a dried bunch over the door
-        let aim = bv([hx - 1.2 * r.cos(), hy - 1.2 * r.sin(), 2.4]) - eye;
-        if let Some(h) = village.houses.raycast(to_gen(eye), to_gen(aim), 20.0) {
-            let bunch = [(ItemKind::Wheat, 0), (ItemKind::Poppy, 0), (ItemKind::Wheat, 2), (ItemKind::Daisy, 0), (ItemKind::Cornflower, 1), (ItemKind::Wheat, 1)];
-            hang_bouquet(&mut commands, &art, &bunch, bv(h.point), bv(h.normal));
+        360 => shot(&mut commands, "game_house"),
+        380 => {
+            let (dt, n) = *timing;
+            info!("demo: average {:.1} fps over {} frames", n as f32 / dt, n);
+            exit.write(AppExit::Success);
         }
-        add_decoration(&mut village, &mut toast, 2, placed);
-        bouquet.selected = 3;
-    }
-    if f == 240 {
-        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("{dir}/game_house.png")));
-    }
-    if f == 280 {
-        exit.write(AppExit::Success);
+        _ => {}
     }
 }
