@@ -36,6 +36,14 @@ struct Inst {
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var<storage, read> grass: array<Inst>;
 @group(0) @binding(4) var<storage, read> flowers: array<Inst>;
+@group(0) @binding(5) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(6) var smp: sampler;
+
+// sunlight at a spot (0 in a house's shadow), from the baked map
+fn sunlit_at(p: vec2<f32>) -> f32 {
+    let uv = (vec2<f32>(p.x, -p.y) - params.field_origin) / params.field_size;
+    return textureSampleLevel(bloom_tex, smp, uv, 0.0).z;
+}
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -153,8 +161,11 @@ fn grass_vertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32
     } else {
         normal = normalize(face + across * side * 0.45);
     }
-    // lift normals toward the sky so the meadow reads soft, not glittery
-    normal = normalize(mix(normal * sign(normal.y + 0.001), vec3<f32>(0.0, 1.0, 0.0), 0.5));
+    // a blade is lit on whichever face we see. (Facing it toward the sky
+    // instead flips upright blades between lit and dark as they sway.) Then
+    // lift it toward the sky so the meadow reads soft, not glittery.
+    let to_eye = view.world_position - pos;
+    normal = normalize(mix(normal * sign(dot(normal, to_eye) + 1e-4), vec3<f32>(0.0, 1.0, 0.0), 0.5));
 
     // deep shade at the roots, sunlit yellow-green at the tips; blue-greens mixed in
     let blue_green = srgb(vec3<f32>(0.20, 0.42, 0.26));
@@ -171,7 +182,7 @@ fn grass_vertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32
 
     var out: Out;
     out.clip = view.clip_from_world * vec4<f32>(pos, 1.0);
-    out.colour = light(colour, normal, pos, 0.55 * t, mix(inst.b.z, 1.0, 0.15 * t));
+    out.colour = light(colour, normal, pos, 0.55 * t, mix(sunlit_at(root), 1.0, 0.15 * t));
     return out;
 }
 

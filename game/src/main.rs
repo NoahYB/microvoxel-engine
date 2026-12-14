@@ -12,6 +12,7 @@
 
 mod flora;
 mod meadow;
+mod monet;
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -55,6 +56,11 @@ const DECOR_SCALE: f32 = 1.8;
 /// Field finds are drawn a bit larger than life so they stand out of the grass.
 const PICK_SCALE: f32 = 2.1;
 const EXPOSURE: f32 = 13.0;
+
+/// Camera exposure; `VILLAGE_EV` overrides it while tuning.
+fn exposure() -> f32 {
+    std::env::var("VILLAGE_EV").ok().and_then(|v| v.parse().ok()).unwrap_or(EXPOSURE)
+}
 
 // generator (Z-up) <-> Bevy (Y-up)
 fn bv(p: [f32; 3]) -> Vec3 {
@@ -242,7 +248,7 @@ fn main() {
             }),
             ..default()
         }))
-        .add_plugins(meadow::MeadowPlugin)
+        .add_plugins((meadow::MeadowPlugin, monet::MonetPlugin))
         .add_systems(Startup, (setup_world, setup_hud))
         .add_systems(
             Update,
@@ -383,7 +389,7 @@ fn setup_world(
     }
     commands.spawn((
         DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: !skip("shadows"), ..default() },
-        Transform::default().looking_to(bv([-0.62, 0.55, -0.62]), Vec3::Y),
+        Transform::default().looking_to(-bv(TO_SUN), Vec3::Y),
         CascadeShadowConfigBuilder { first_cascade_far_bound: 14.0, maximum_distance: 160.0, ..default() }.build(),
         SunDisk::EARTH,
         RenderLayers::from_layers(&[0, VIEW_LAYER]),
@@ -405,7 +411,7 @@ fn setup_world(
                 if skip("msaa") { Msaa::Off } else { Msaa::Sample4 },
                 AtmosphereSettings::default(),
                 AtmosphereEnvironmentMapLight::default(),
-                Exposure { ev100: EXPOSURE },
+                Exposure { ev100: exposure() },
                 Tonemapping::AcesFitted,
                 Bloom::NATURAL,
                 meadow::MeadowCamera,
@@ -416,12 +422,14 @@ fn setup_world(
                 Camera { order: 1, clear_color: ClearColorConfig::None, is_active: !skip("viewmodel"), ..default() },
                 Hdr,
                 Projection::from(PerspectiveProjection { fov: 55f32.to_radians(), ..default() }),
-                Exposure { ev100: EXPOSURE },
+                Exposure { ev100: exposure() },
                 Tonemapping::AcesFitted,
                 // the bouquet doesn't see the sky probe, so give it a sky-coloured fill
                 AmbientLight { color: Color::srgb(0.75, 0.85, 1.0), brightness: 5000.0, ..default() },
                 RenderLayers::layer(VIEW_LAYER),
                 if skip("msaa") { Msaa::Off } else { Msaa::Sample4 },
+                // this camera draws last, so it grades the whole frame
+                monet::MonetGrade::new(!skip("grade")),
             ),
             (
                 BouquetRoot,

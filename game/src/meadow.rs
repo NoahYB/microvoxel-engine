@@ -332,6 +332,8 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
                 uniform_buffer::<MeadowParams>(false),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
             ),
         ),
     );
@@ -466,7 +468,15 @@ fn prepare_bind_groups(
     let draw = device.create_bind_group(
         "meadow draw",
         &pipeline_cache.get_bind_group_layout(&gpu.draw_layout),
-        &BindGroupEntries::sequential((view, globals, params, gpu.grass.as_entire_binding(), gpu.flowers.as_entire_binding())),
+        &BindGroupEntries::sequential((
+            view,
+            globals,
+            params,
+            gpu.grass.as_entire_binding(),
+            gpu.flowers.as_entire_binding(),
+            &bloom.texture_view,
+            &gpu.sampler,
+        )),
     );
     commands.insert_resource(MeadowBindGroups { cull, draw });
 }

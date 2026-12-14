@@ -652,7 +652,9 @@ fn on_wall(w: &GardenWall, x: f32, y: f32, pad: f32) -> bool {
 }
 
 /// Direction toward the sun (generator coordinates); matches the game's sun.
-pub const TO_SUN: [f32; 3] = [0.62, -0.55, 0.62];
+/// Low in the evening sky, ahead and to the right as you walk up the road, so
+/// the meadow is lit from behind like Monet's haystacks.
+pub const TO_SUN: [f32; 3] = [0.44, 0.88, 0.18];
 
 /// Everything the grass shader needs to know about a patch of ground.
 pub fn field_at(layout: &Layout, houses: &crate::game::Houses, x: f32, y: f32) -> ([f32; 4], [f32; 4]) {
