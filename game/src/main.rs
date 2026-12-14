@@ -10,12 +10,14 @@
 //!
 //! `VILLAGE_DEMO=<dir>` plays a short scripted run, saves screenshots to <dir> and quits.
 
+mod grass;
+
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::{
     asset::RenderAssetUsages,
-    camera::{Exposure, Hdr, visibility::{RenderLayers, VisibilityRange}},
+    camera::{Exposure, Hdr, visibility::RenderLayers},
     core_pipeline::tonemapping::Tonemapping,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
@@ -50,7 +52,7 @@ const VIEW_LAYER: usize = 1;
 /// Decorations are a little larger than life so a dressed house reads from across the field.
 const DECOR_SCALE: f32 = 1.8;
 /// Field finds are drawn a bit larger than life so they stand out of the grass.
-const PICK_SCALE: f32 = 1.5;
+const PICK_SCALE: f32 = 2.1;
 const EXPOSURE: f32 = 13.0;
 
 // generator (Z-up) <-> Bevy (Y-up)
@@ -201,9 +203,18 @@ fn main() {
         .init_resource::<Target>()
         .init_resource::<Toast>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "Bouquet — a village in bloom".into(), ..default() }),
+            primary_window: Some(Window {
+                title: "Bouquet — a village in bloom".into(),
+                resolution: if skip("lowres") {
+                    bevy::window::WindowResolution::new(1280, 720).with_scale_factor_override(1.0)
+                } else {
+                    default()
+                },
+                ..default()
+            }),
             ..default()
         }))
+        .add_plugins(grass::GrassPlugin)
         .add_systems(Startup, (setup_world, setup_hud))
         .add_systems(
             Update,
@@ -216,6 +227,11 @@ fn main() {
             ),
         )
         .run();
+}
+
+/// `VILLAGE_SKIP=grass,flowers,...` leaves parts out, for profiling.
+fn skip(part: &str) -> bool {
+    std::env::var("VILLAGE_SKIP").is_ok_and(|v| v.split(',').any(|p| p == part))
 }
 
 fn texture_image(t: &Texture, srgb: bool) -> Image {
@@ -256,17 +272,13 @@ fn textured(
     })
 }
 
-/// Dither an object out between two distances from the camera.
-fn far_fade(from: f32, to: f32) -> VisibilityRange {
-    VisibilityRange { start_margin: 0.0..0.0, end_margin: from..to, use_aabb: true }
-}
-
 fn setup_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
+    mut plant_materials: ResMut<Assets<grass::PlantMaterial>>,
 ) {
     let t0 = std::time::Instant::now();
     let layout = Layout::default();
@@ -285,8 +297,6 @@ fn setup_world(
     let road = textured(&mut images, &mut materials, dirt_t, 0.9);
     let paint = materials.add(StandardMaterial { perceptual_roughness: 0.55, reflectance: 0.35, ..default() });
     let glass = materials.add(StandardMaterial { perceptual_roughness: 0.06, reflectance: 0.7, ..default() });
-    // grass carries its own soft normals, so no back-face flipping
-    let grass = materials.add(StandardMaterial { perceptual_roughness: 0.8, reflectance: 0.25, cull_mode: None, double_sided: false, ..default() });
     let plants = materials.add(StandardMaterial {
         perceptual_roughness: 0.7,
         reflectance: 0.3,
@@ -305,19 +315,8 @@ fn setup_world(
     }
     commands.spawn((Mesh3d(meshes.add(obj_mesh(&build_road(&layout)))), MeshMaterial3d(road), NotShadowCaster));
 
-    // lush stuff, chunked for culling; grass is too fine to cast useful shadows
-    let (grass_chunks, flower_chunks) = std::thread::scope(|s| {
-        let g = s.spawn(|| build_grass(&layout, 1.0));
-        let f = s.spawn(|| build_flower_drifts(&layout));
-        (g.join().unwrap(), f.join().unwrap())
-    });
-    let blades: usize = grass_chunks.iter().map(|o| o.faces.len()).sum::<usize>() / 3;
-    for o in &grass_chunks {
-        commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(grass.clone()), NotShadowCaster, far_fade(70.0, 95.0)));
-    }
-    for o in &flower_chunks {
-        commands.spawn((Mesh3d(meshes.add(obj_mesh(o))), MeshMaterial3d(plants.clone()), NotShadowCaster, far_fade(110.0, 140.0)));
-    }
+    // the meadow: grass and wild flowers grown on the GPU
+    let tiles = if skip("grass") { 0 } else { grass::spawn_meadow(&mut commands, &mut meshes, &mut images, &mut plant_materials, &layout) };
 
     // things to pick
     let mut items = HashMap::new();
@@ -326,10 +325,19 @@ fn setup_world(
             items.insert((k, v), meshes.add(obj_mesh(&item_mesh(k, v))));
         }
     }
-    for it in pickups(&layout, 1000) {
+    // things you can pick glow softly, so they stand out from the wild meadow
+    let glowing = materials.add(StandardMaterial {
+        perceptual_roughness: 0.7,
+        reflectance: 0.3,
+        cull_mode: None,
+        double_sided: true,
+        emissive: LinearRgba::rgb(1.0, 0.92, 0.75) * 0.06,
+        ..default()
+    });
+    for it in pickups(&layout, 1000).into_iter().filter(|_| !skip("pickups")) {
         commands.spawn((
             Mesh3d(items[&(it.kind, it.variant)].clone()),
-            MeshMaterial3d(plants.clone()),
+            MeshMaterial3d(glowing.clone()),
             Transform::from_translation(bv(it.pos))
                 .with_rotation(Quat::from_rotation_y(it.yaw.to_radians()))
                 .with_scale(Vec3::splat(PICK_SCALE)),
@@ -341,9 +349,11 @@ fn setup_world(
     commands.insert_resource(Art { items, paint: plants, ribbon: meshes.add(Torus::new(0.022, 0.042)), ribbon_mat });
 
     // physically based sky and sun
-    commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::earth(256, 256))));
+    if !skip("atmos") {
+        commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::earth(256, 256))));
+    }
     commands.spawn((
-        DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: true, ..default() },
+        DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: !skip("shadows"), ..default() },
         Transform::default().looking_to(bv([-0.62, 0.55, -0.62]), Vec3::Y),
         CascadeShadowConfigBuilder { first_cascade_far_bound: 14.0, maximum_distance: 160.0, ..default() }.build(),
         SunDisk::EARTH,
@@ -363,6 +373,7 @@ fn setup_world(
             (
                 Camera3d::default(),
                 Projection::from(PerspectiveProjection { fov: 70f32.to_radians(), ..default() }),
+                if skip("msaa") { Msaa::Off } else { Msaa::Sample4 },
                 AtmosphereSettings::default(),
                 AtmosphereEnvironmentMapLight::default(),
                 Exposure { ev100: EXPOSURE },
@@ -372,7 +383,7 @@ fn setup_world(
             (
                 Camera3d::default(),
                 // draw over the world camera's image instead of clearing it
-                Camera { order: 1, clear_color: ClearColorConfig::None, ..default() },
+                Camera { order: 1, clear_color: ClearColorConfig::None, is_active: !skip("viewmodel"), ..default() },
                 Hdr,
                 Projection::from(PerspectiveProjection { fov: 55f32.to_radians(), ..default() }),
                 Exposure { ev100: EXPOSURE },
@@ -380,6 +391,7 @@ fn setup_world(
                 // the bouquet doesn't see the sky probe, so give it a sky-coloured fill
                 AmbientLight { color: Color::srgb(0.75, 0.85, 1.0), brightness: 5000.0, ..default() },
                 RenderLayers::layer(VIEW_LAYER),
+                if skip("msaa") { Msaa::Off } else { Msaa::Sample4 },
             ),
             (
                 BouquetRoot,
@@ -394,12 +406,10 @@ fn setup_world(
     let houses = Houses::new(layout.houses.clone());
     commands.insert_resource(Village { decorations: vec![0; houses.len()], houses, won: false });
     info!(
-        "world built in {:.1}s: {} houses, {} grass blades in {} chunks, {} flower chunks",
+        "world built in {:.1}s: {} houses, {} meadow tiles",
         t0.elapsed().as_secs_f32(),
         layout.houses.len(),
-        blades,
-        grass_chunks.len(),
-        flower_chunks.len()
+        tiles
     );
     commands.insert_resource(Town(layout));
 }
@@ -825,7 +835,7 @@ fn look_from(player: &mut Transform, at: [f32; 2], toward: [f32; 3]) {
 fn demo(
     mut commands: Commands,
     mut frame: Local<u32>,
-    mut timing: Local<(f32, u32)>,
+    mut timing: Local<Vec<f32>>,
     time: Res<Time>,
     mut player: Single<&mut Transform, With<Player>>,
     mut cursor: Single<&mut CursorOptions>,
@@ -842,9 +852,9 @@ fn demo(
     let shot = |commands: &mut Commands, name: &str| {
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("{dir}/{name}.png")));
     };
-    if f > 100 {
-        timing.0 += time.delta_secs();
-        timing.1 += 1;
+    // skip warm-up and the frames right after a screenshot
+    if f > 100 && ![151, 152, 211, 212, 271, 272, 281, 282, 361, 362].contains(&f) {
+        timing.push(time.delta_secs() * 1000.0);
     }
     let road = &layout.road;
     match f {
@@ -919,8 +929,18 @@ fn demo(
         }
         360 => shot(&mut commands, "game_house"),
         380 => {
-            let (dt, n) = *timing;
-            info!("demo: average {:.1} fps over {} frames", n as f32 / dt, n);
+            let n = timing.len();
+            let avg = timing.iter().sum::<f32>() / n as f32;
+            timing.sort_by(f32::total_cmp);
+            let pct = |q: f32| timing[((n - 1) as f32 * q) as usize];
+            info!(
+                "demo: average {:.1} fps over {} frames; frame ms p50 {:.1}, p95 {:.1}, max {:.1}",
+                1000.0 / avg,
+                n,
+                pct(0.5),
+                pct(0.95),
+                pct(1.0)
+            );
             exit.write(AppExit::Success);
         }
         _ => {}

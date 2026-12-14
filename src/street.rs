@@ -2,7 +2,7 @@
 //! stone cottages split by material, textured ground, lush grass and flowers.
 //! Z-up metres, like the rest of the generator.
 
-use crate::game::{ItemKind, VARIANTS, item_mesh};
+use crate::game::{ItemKind, VARIANTS};
 use crate::*;
 
 // ---------------------------------------------------------------------------
@@ -627,143 +627,82 @@ pub fn build_road(layout: &Layout) -> Obj {
 }
 
 // ---------------------------------------------------------------------------
-// Grass and flowers, chunked so the engine can cull them
+// Grass and flower fields, baked into maps the GPU grows plants from
 // ---------------------------------------------------------------------------
 
-pub const CHUNK: f32 = 24.0;
+/// The square of ground (generator coordinates) the field maps cover.
+pub const FIELD_ORIGIN: [f32; 2] = [-96.0, -104.0];
+pub const FIELD_SIZE: f32 = 224.0;
+/// Where grass tiles are laid (generator coordinates, x0 x1 y0 y1).
+pub const GRASS_AREA: [f32; 4] = [-80.0, 88.0, -88.0, 112.0];
 
-fn chunk_of(x: f32, y: f32) -> (i32, i32) {
-    ((x / CHUNK).floor() as i32, (y / CHUNK).floor() as i32)
+pub struct FieldMaps {
+    pub res: usize,
+    /// ground height, grass density 0..1, tallness 0..1, dryness 0..1
+    pub field: Vec<[f32; 4]>,
+    /// flower amount 0..1, flower hue 0..1, sunlight 0..1 (house shadows baked in), 0
+    pub bloom: Vec<[f32; 4]>,
 }
 
-/// A curved, tapering blade with its own soft normals (lit like the ground).
-#[allow(clippy::too_many_arguments)]
-fn blade(o: &mut Obj, base: [f32; 3], h: f32, w: f32, facing: f32, bend: f32, col: C, tip: C) {
-    let (fx, fy) = (facing.cos(), facing.sin()); // across the blade
-    let (bx, by) = (-fy, fx); // the way it leans
-    let pts = [(0.0f32, 1.0f32), (0.4, 0.85), (0.75, 0.5), (1.0, 0.0)];
-    let base_i = o.verts.len() as u32;
-    let n = norm([bx * 0.4, by * 0.4, 1.0]);
-    for (k, (t, wk)) in pts.iter().enumerate() {
-        let lean = bend * t * t;
-        let c = [base[0] + bx * lean, base[1] + by * lean, base[2] + h * t * (1.0 - 0.15 * bend.abs() * t)];
-        let col_k = match k {
-            0 => scale3(col, 0.42),
-            1 => scale3(col, 0.78),
-            2 => col,
-            _ => tip,
-        };
-        if k < 3 {
-            for s in [-1.0f32, 1.0] {
-                o.verts.push([c[0] + fx * w * 0.5 * wk * s, c[1] + fy * w * 0.5 * wk * s, c[2]]);
-                o.cols.push(col_k);
-                o.normals.push(n);
-            }
-        } else {
-            o.verts.push(c);
-            o.cols.push(col_k);
-            o.normals.push(n);
-        }
-    }
-    let b = base_i;
-    o.faces.push(vec![b, b + 1, b + 3, b + 2]);
-    o.faces.push(vec![b + 2, b + 3, b + 5, b + 4]);
-    o.faces.push(vec![b + 4, b + 5, b + 6]);
+fn on_wall(w: &GardenWall, x: f32, y: f32, pad: f32) -> bool {
+    let r = w.rot.to_radians();
+    let (dx, dy) = (x - w.x, y - w.y);
+    let (u, v) = (dx * r.cos() + dy * r.sin(), -dx * r.sin() + dy * r.cos());
+    u.abs() < w.len / 2.0 + pad && v.abs() < 0.23 + pad
 }
 
-fn norm(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    [v[0] / l, v[1] / l, v[2] / l]
-}
+/// Direction toward the sun (generator coordinates); matches the game's sun.
+pub const TO_SUN: [f32; 3] = [0.62, -0.55, 0.62];
 
-/// Clumps per square metre: thick round the village, thinning into the distance.
-fn grass_density(layout: &Layout, x: f32, y: f32, scale: f32) -> f32 {
+/// Everything the grass shader needs to know about a patch of ground.
+pub fn field_at(layout: &Layout, houses: &crate::game::Houses, x: f32, y: f32) -> ([f32; 4], [f32; 4]) {
+    let h = ground_height(x, y);
+    let edge = layout.road.edge_dist(x, y);
     let dc = ((x - 3.0).powi(2) / 1.4 + (y - 18.0).powi(2)).sqrt();
-    let near = 1.0 - smoothstep(45.0, 95.0, dc);
-    let (rd, _) = layout.road.nearest(x, y);
-    let by_road = 1.0 - smoothstep(10.0, 30.0, rd);
-    let patchy = 0.6 + 0.8 * fbm(x * 0.06, y * 0.06, 95, 2);
-    (0.6 + 2.0 * near.max(by_road)) * patchy * scale
+    let blocked = edge < 0.05
+        || layout.in_house(x, y, 0.05)
+        || layout.near_well(x, y, 1.05)
+        || layout.walls.iter().any(|w| on_wall(w, x, y, 0.02));
+    // a trodden verge right by the road, then full meadow
+    let density = if blocked { 0.0 } else { 0.35 + 0.65 * smoothstep(0.05, 0.9, edge) };
+    let garden = layout.in_house(x, y, 3.5) && !layout.in_house(x, y, 0.3);
+    let tall = smoothstep(0.4, 5.0, edge) * (0.45 + 0.55 * fbm(x * 0.07, y * 0.07, 96, 3)) * if garden { 0.6 } else { 1.0 };
+    let dry = smoothstep(40.0, 80.0, dc) * smoothstep(0.45, 0.7, fbm(x * 0.02, y * 0.02, 90, 3)) * 0.8;
+
+    // Monet drifts: broad sweeps of colour, ribbons along the verges, cottage borders
+    let drift = smoothstep(0.48, 0.68, fbm(x * 0.03, y * 0.03, 97, 4));
+    let speckle = smoothstep(0.55, 0.8, fbm(x * 0.25, y * 0.25, 98, 2)) * 0.35;
+    let verge = smoothstep(0.3, 1.0, edge) * (1.0 - smoothstep(2.5, 4.5, edge)) * 0.6;
+    let border = if garden { 0.7 } else { 0.0 };
+    let flowers = if blocked { 0.0 } else { (0.07 + drift + speckle + verge.max(border)).min(1.0) * (1.0 - dry * 0.5) };
+    let hue = fbm(x * 0.03 + 40.0, y * 0.03, 99, 3);
+    // the sun never moves, so house shadows on the meadow are baked here
+    let lit = [0.1f32, 0.45].iter().filter(|&&z| houses.raycast([x, y, h + z], TO_SUN, 60.0).is_none()).count() as f32 / 2.0;
+    ([h, density, tall, dry], [flowers, hue, lit, 0.0])
 }
 
-pub fn build_grass(layout: &Layout, density_scale: f32) -> Vec<Obj> {
-    use pal::*;
-    let rng = Rng::new(404);
-    let mut chunks: std::collections::HashMap<(i32, i32), Obj> = Default::default();
-    let greens = [0x5f8a35, 0x6f9a3c, 0x7ea845, 0x8db14e, 0x4f7a30, 0x9cb55a, 0x6a8c3a, 0x7a9a40];
-    let dry = [0xb8a858, 0xc4b064, 0xa89a50];
-    let (x0, x1, y0, y1) = (-80.0f32, 90.0f32, -90.0f32, 115.0f32);
-    let cell = 1.0;
-    let mut y = y0;
-    while y < y1 {
-        let mut x = x0;
-        while x < x1 {
-            let dens = grass_density(layout, x + 0.5, y + 0.5, density_scale);
-            let mut n = dens.floor() as i32 + (rng.f() < dens.fract()) as i32;
-            while n > 0 {
-                n -= 1;
-                let (cx, cy) = (x + rng.f() * cell, y + rng.f() * cell);
-                if layout.road.edge_dist(cx, cy) < 0.15 || layout.in_house(cx, cy, 0.15) || layout.near_well(cx, cy, 1.1) {
-                    continue;
-                }
-                let field = smoothstep(0.35, 0.6, fbm(cx * 0.02, cy * 0.02, 90, 3))
-                    * smoothstep(35.0, 70.0, ((cx - 3.0).powi(2) / 1.5 + (cy - 18.0).powi(2)).sqrt());
-                let edge = layout.road.edge_dist(cx, cy);
-                // short near the road and houses, long in the meadows
-                let tall = smoothstep(0.5, 6.0, edge) * (0.6 + 0.4 * fbm(cx * 0.1, cy * 0.1, 96, 2));
-                let o = chunks.entry(chunk_of(cx, cy)).or_insert_with(|| Obj::new("grass"));
-                let blades = 5 + (rng.next() % 6) as usize;
-                let base_col = if rng.f() < 0.15 + field * 0.5 { hex(rng.pick(&dry)) } else { hex(rng.pick(&greens)) };
-                for _ in 0..blades {
-                    let (bx, by) = (cx + rng.range(-0.13, 0.13), cy + rng.range(-0.13, 0.13));
-                    let h = rng.range(0.16, 0.3) + tall * rng.range(0.15, 0.45);
-                    let col = rng.jitter(base_col, 0.1);
-                    let tip = mix(col, hex(0xd8d27a), rng.range(0.1, 0.45));
-                    blade(o, [bx, by, ground_height(bx, by) - 0.02], h, rng.range(0.025, 0.045), rng.range(0.0, 6.283), rng.range(-0.25, 0.25) * h, col, tip);
-                }
-                // the odd seed head standing above the rest
-                if rng.f() < 0.05 + 0.1 * tall {
-                    let h = rng.range(0.6, 0.95);
-                    let col = hex(rng.pick(&[OLIVE, 0xb8a858, 0x9a9a50]));
-                    blade(o, [cx, cy, ground_height(cx, cy)], h, 0.012, rng.range(0.0, 6.283), rng.range(-0.1, 0.1), col, hex(0xd9c27a));
-                }
-            }
-            x += cell;
-        }
-        y += cell;
-    }
-    chunks.into_values().collect()
-}
-
-/// Drifts of wild flowers you can't pick (the pickable ones are spawned separately).
-pub fn build_flower_drifts(layout: &Layout) -> Vec<Obj> {
-    let rng = Rng::new(505);
-    let meshes: Vec<Vec<Obj>> = ItemKind::ALL[..4].iter().map(|k| (0..VARIANTS).map(|v| item_mesh(*k, v)).collect()).collect();
-    let mut chunks: std::collections::HashMap<(i32, i32), Obj> = Default::default();
-    for _ in 0..360 {
-        let (px, py) = (rng.range(-80.0, 90.0), rng.range(-90.0, 110.0));
-        if layout.road.edge_dist(px, py) < 1.0 || layout.in_house(px, py, 1.5) {
-            continue;
-        }
-        // poppies make the big red drifts; daisies and buttercups smaller ones
-        let kind = rng.pick(&[0usize, 0, 0, 1, 2, 2, 3, 3]);
-        let r = if kind == 0 { rng.range(2.0, 6.0) } else { rng.range(1.0, 3.0) };
-        let count = (r * r * rng.range(2.5, 5.0)) as usize;
-        for _ in 0..count {
-            let a = rng.range(0.0, 6.283);
-            let d = r * rng.f().sqrt();
-            let (x, y) = (px + a.cos() * d, py + a.sin() * d);
-            if layout.road.edge_dist(x, y) < 0.3 || layout.in_house(x, y, 0.2) {
-                continue;
-            }
-            let k = if rng.chance(0.85) { kind } else { (rng.next() % 4) as usize };
-            let s = rng.range(0.9, 1.25);
-            let stretch = rng.range(1.2, 1.7);
-            let o = chunks.entry(chunk_of(x, y)).or_insert_with(|| Obj::new("flowers"));
-            o.append(&meshes[k][(rng.next() % VARIANTS as u64) as usize], [x, y, ground_height(x, y)], rng.range(0.0, 360.0), [s, s, s * stretch]);
-        }
-    }
-    chunks.into_values().collect()
+pub fn field_maps(layout: &Layout, res: usize) -> FieldMaps {
+    let texel = FIELD_SIZE / res as f32;
+    let houses = &crate::game::Houses::new(layout.houses.clone());
+    let rows: Vec<Vec<([f32; 4], [f32; 4])>> = std::thread::scope(|s| {
+        let threads = 8;
+        let per = res.div_ceil(threads);
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut out = vec![];
+                    for j in t * per..((t + 1) * per).min(res) {
+                        let y = FIELD_ORIGIN[1] + (j as f32 + 0.5) * texel;
+                        out.push((0..res).map(|i| field_at(layout, houses, FIELD_ORIGIN[0] + (i as f32 + 0.5) * texel, y)).collect());
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let (field, bloom) = rows.into_iter().flatten().unzip();
+    FieldMaps { res, field, bloom }
 }
 
 pub struct Pickup {

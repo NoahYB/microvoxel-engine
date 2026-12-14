@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 bevy = "0.20.1"
 village = { path = ".." }
+half = "2"
