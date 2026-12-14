@@ -10,7 +10,8 @@
 //!
 //! `VILLAGE_DEMO=<dir>` plays a short scripted run, saves screenshots to <dir> and quits.
 
-mod grass;
+mod flora;
+mod meadow;
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -64,6 +65,27 @@ fn to_gen(v: Vec3) -> [f32; 3] {
 }
 fn ground_y(x: f32, z: f32) -> f32 {
     game_ground_h(x, -z)
+}
+
+/// The flowers you pick are the same plants that grow in the meadow.
+fn flower_mesh(kind: ItemKind, variant: u32) -> Option<Mesh> {
+    let lin = |c: u32| Vec3::from_array(srgb_to_linear(village::hex(c)));
+    let (species, petal) = match kind {
+        ItemKind::Poppy => (flora::POPPY, lin([0xee291c, 0xc81e1e, 0xf86b38][variant as usize % 3])),
+        ItemKind::Cornflower => (flora::CORNFLOWER, lin(0x4d7af7)),
+        ItemKind::Daisy => (flora::DAISY, lin(0xfcfaee)),
+        ItemKind::Buttercup => (flora::BUTTERCUP, lin(0xffd41e)),
+        _ => return None,
+    };
+    let height = 0.32 + 0.04 * variant as f32;
+    let (pos, nrm, col, idx) = flora::plain(species, petal, height, 1.6, 0.55 + 0.12 * variant as f32);
+    Some(
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nrm)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+            .with_inserted_indices(Indices::U32(idx)),
+    )
 }
 
 fn obj_mesh(o: &Obj) -> Mesh {
@@ -210,11 +232,17 @@ fn main() {
                 } else {
                     default()
                 },
+                // the demo measures real headroom, so it doesn't wait for the display
+                present_mode: if std::env::var("VILLAGE_DEMO").is_ok() {
+                    bevy::window::PresentMode::AutoNoVsync
+                } else {
+                    bevy::window::PresentMode::AutoVsync
+                },
                 ..default()
             }),
             ..default()
         }))
-        .add_plugins(grass::GrassPlugin)
+        .add_plugins(meadow::MeadowPlugin)
         .add_systems(Startup, (setup_world, setup_hud))
         .add_systems(
             Update,
@@ -278,7 +306,6 @@ fn setup_world(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
-    mut plant_materials: ResMut<Assets<grass::PlantMaterial>>,
 ) {
     let t0 = std::time::Instant::now();
     let layout = Layout::default();
@@ -316,13 +343,15 @@ fn setup_world(
     commands.spawn((Mesh3d(meshes.add(obj_mesh(&build_road(&layout)))), MeshMaterial3d(road), NotShadowCaster));
 
     // the meadow: grass and wild flowers grown on the GPU
-    let tiles = if skip("grass") { 0 } else { grass::spawn_meadow(&mut commands, &mut meshes, &mut images, &mut plant_materials, &layout) };
+    if !skip("grass") {
+        meadow::grow_meadow(&mut commands, &mut images, &layout);
+    }
 
     // things to pick
     let mut items = HashMap::new();
     for k in ItemKind::ALL {
         for v in 0..VARIANTS {
-            items.insert((k, v), meshes.add(obj_mesh(&item_mesh(k, v))));
+            items.insert((k, v), meshes.add(flower_mesh(k, v).unwrap_or_else(|| obj_mesh(&item_mesh(k, v)))));
         }
     }
     // things you can pick glow softly, so they stand out from the wild meadow
@@ -379,6 +408,7 @@ fn setup_world(
                 Exposure { ev100: EXPOSURE },
                 Tonemapping::AcesFitted,
                 Bloom::NATURAL,
+                meadow::MeadowCamera,
             ),
             (
                 Camera3d::default(),
@@ -405,12 +435,7 @@ fn setup_world(
 
     let houses = Houses::new(layout.houses.clone());
     commands.insert_resource(Village { decorations: vec![0; houses.len()], houses, won: false });
-    info!(
-        "world built in {:.1}s: {} houses, {} meadow tiles",
-        t0.elapsed().as_secs_f32(),
-        layout.houses.len(),
-        tiles
-    );
+    info!("world built in {:.1}s: {} houses", t0.elapsed().as_secs_f32(), layout.houses.len());
     commands.insert_resource(Town(layout));
 }
 
@@ -845,6 +870,7 @@ fn demo(
     mut bouquet: ResMut<Bouquet>,
     mut toast: ResMut<Toast>,
     mut exit: MessageWriter<AppExit>,
+    meadow_gpu: Res<meadow::MeadowTiming>,
 ) {
     let dir = std::env::var("VILLAGE_DEMO").unwrap();
     *frame += 1;
@@ -941,6 +967,12 @@ fn demo(
                 pct(0.95),
                 pct(1.0)
             );
+            let gpu = meadow_gpu.0.lock().unwrap();
+            if !gpu.is_empty() {
+                let mut ms = gpu.clone();
+                ms.sort_by(f32::total_cmp);
+                info!("demo: meadow GPU time p50 {:.2} ms, max {:.2} ms over {} samples", ms[ms.len() / 2], ms[ms.len() - 1], ms.len());
+            }
             exit.write(AppExit::Success);
         }
         _ => {}
