@@ -1,7 +1,7 @@
 // Weathered surfaces: Bevy's standard lighting over colours painted per kind
 // of surface, so plain boxes read as plaster, boards, slates and tin. Every
 // kind takes the weather the same way: streaks washed down from above, damp
-// rising green from the ground. Indoors, the sky light is mostly shut out.
+// rising green from the ground.
 // world.wgsl and the farm's generated functions are appended to this file.
 
 import bevy_pbr::render::{
@@ -169,13 +169,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     pbr.material.base_color = vec4<f32>(c, 1.0);
     pbr.material.perceptual_roughness = rough;
-    // indoors, the open sky's light comes in only through the gaps
-    let indoor = farm_indoor(p);
-    pbr.diffuse_occlusion = vec3<f32>(mix(1.0, 0.4, indoor));
-    pbr.specular_occlusion = mix(1.0, 0.4, indoor);
-    // and sunlight bounced off the floors and walls warms the rooms
-    pbr.material.emissive = vec4<f32>(c * vec3<f32>(1.0, 0.8, 0.58) * 1100.0 * indoor, 1.0);
-
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
     out.color = main_pass_post_lighting_processing(pbr, out.color);

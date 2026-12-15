@@ -36,6 +36,16 @@ struct Inst {
 @group(0) @binding(2) var<storage, read_write> grass: array<Inst>;
 // DrawIndexedIndirectArgs, five words per bucket; word 1 is the instance count
 @group(0) @binding(3) var<storage, read_write> args: array<atomic<u32>>;
+// the field map: no grass on dug ground (see crops.rs)
+@group(0) @binding(4) var field: texture_2d<f32>;
+
+fn dug(p: vec2<f32>) -> f32 {
+    let c = vec2<i32>(floor(p)) - FIELD_ORIGIN;
+    if any(c < vec2<i32>(0)) || any(c >= vec2<i32>(FIELD)) {
+        return 0.0;
+    }
+    return textureLoad(field, c, 0).r;
+}
 
 const BUCKETS: u32 = 4u;
 
@@ -119,7 +129,7 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     let slope = vec2<f32>(height(c.p + vec2<f32>(s, 0.0)), height(c.p + vec2<f32>(0.0, s))) - h;
     let grad = slope / s;
     let f = deep(c.p);
-    let density = grass_density(c.p, length(grad), f);
+    let density = grass_density(c.p, length(grad), f) * (1.0 - dug(c.p));
     if density < 0.03 {
         return;
     }
@@ -132,8 +142,6 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     inst.a = vec4<f32>(c.p.x, h, c.p.y, rnd(c.id, salt + 3u));
     inst.b = vec4<f32>(meadow_colour(c.p, f), band(c.d, e));
     inst.c = vec4<f32>(density, rnd(c.id, salt + 4u), f32(lod), e.x * 0.75);
-    // shade from the buildings and trees, which the grass can't see in the shadow map
-    let sun = farm_sun(vec3<f32>(c.p.x, h + 0.35, c.p.y), params.sun_dir.xyz);
-    inst.d = vec4<f32>(grad, tallness(c.p, f), sun);
+    inst.d = vec4<f32>(grad, tallness(c.p, f), 1.0);
     grass[b.x + slot] = inst;
 }

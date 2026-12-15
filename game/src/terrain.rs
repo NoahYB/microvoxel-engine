@@ -372,8 +372,9 @@ pub fn setup_assets(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut grounds: ResMut<Assets<crate::light::Ground>>,
+    field: Res<crate::crops::FieldMap>,
 ) {
-    let ground = grounds.add(crate::light::ground_material());
+    let ground = grounds.add(crate::light::ground_material(field.image.clone()));
     let prop_material = materials.add(StandardMaterial {
         perceptual_roughness: 0.85,
         reflectance: 0.25,

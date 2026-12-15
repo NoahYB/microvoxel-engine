@@ -19,6 +19,15 @@ struct GroundPaint {
     grass: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> paint: GroundPaint;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var field: texture_2d<f32>;
+
+fn dug(p: vec2<f32>) -> f32 {
+    let c = vec2<i32>(floor(p)) - FIELD_ORIGIN;
+    if any(c < vec2<i32>(0)) || any(c >= vec2<i32>(FIELD)) {
+        return 0.0;
+    }
+    return textureLoad(field, c, 0).r;
+}
 
 fn ground_colour(p: vec2<f32>, n: vec3<f32>, dist: f32) -> vec3<f32> {
     let f = deep(p);
@@ -40,6 +49,14 @@ fn ground_colour(p: vec2<f32>, n: vec3<f32>, dist: f32) -> vec3<f32> {
     let mud = srgb(vec3<f32>(0.30, 0.24, 0.16)) * (0.75 + 0.4 * vnoise(p / 2.5, 73u));
     c = mix(c, mud, smoothstep(RIVER_HALF + 1.8, RIVER_HALF + 0.3, rd));
     c = mix(c, srgb(vec3<f32>(0.20, 0.20, 0.12)), smoothstep(RIVER_HALF + 0.2, RIVER_HALF - 1.0, rd) * 0.8);
+    // dug ground: dark turned earth in ridges, clods catching the light
+    let d = dug(p);
+    if d > 0.0 {
+        let ridge = 0.5 + 0.5 * sin(p.y * 6.2831853 * 4.0);
+        let clod = hash2(vec2<i32>(floor(p * 9.0)), 75u);
+        let earth = srgb(vec3<f32>(0.36, 0.25, 0.15)) * (0.55 + 0.45 * ridge) * (0.85 + 0.3 * clod);
+        c = mix(c, earth, d);
+    }
     let rock = ROCK * (0.8 + 0.4 * vnoise(p / 2.0, 72u));
     c = mix(c, rock, rockiness(slope));
     // dabs of paint, 20 cm across, fading out before they'd shimmer

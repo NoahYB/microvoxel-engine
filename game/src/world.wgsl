@@ -93,7 +93,7 @@ fn rockiness(slope: f32) -> f32 {
 fn grass_density(p: vec2<f32>, slope: f32, f: f32) -> f32 {
     let bare = smoothstep(0.45, 0.65, fbm(p / 18.0 + vec2<f32>(5.0, 9.0), 2u, 63u));
     let wet = smoothstep(RIVER_HALF + 0.2, RIVER_HALF + 1.4, river_dist(p));
-    return (1.0 - rockiness(slope)) * (1.0 - 0.5 * bare) * wet * farm_clear(p) * (1.0 - track_wear(p));
+    return (1.0 - rockiness(slope)) * (1.0 - 0.5 * bare) * wet * (1.0 - track_wear(p));
 }
 
 // how tall it grows, 0 (lawn) to 1 (hay meadow): left to itself, mostly tall
@@ -127,8 +127,7 @@ fn nearness(dist: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// The farm's shapes. farm.rs appends the functions that list them
-// (farm_clear, track_dist, path_dist, farm_sun, farm_indoor).
+// The farm's shapes. farm.rs appends `track_dist`, where the track runs.
 // ---------------------------------------------------------------------------
 
 fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -137,34 +136,10 @@ fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return distance(p, a + ab * t);
 }
 
-// 0 inside a rectangle, rising to 1 just outside it
-fn rect_out(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> f32 {
-    let d = max(lo - p, p - hi);
-    let o = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0);
-    return smoothstep(0.0, 0.35, o);
-}
-
-// 0 if the ray from o along d passes through the box, else 1
-fn box_shade(o: vec3<f32>, d: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
-    let inv = 1.0 / d;
-    let a = (lo - o) * inv;
-    let b = (hi - o) * inv;
-    let t0 = max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z));
-    let t1 = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z));
-    return select(1.0, 0.0, t1 > max(t0, 0.0));
-}
-
-// a tree's crown: leafy, so some light comes through, less the deeper the ray goes
-fn ball_shade(o: vec3<f32>, d: vec3<f32>, c: vec3<f32>, r: f32) -> f32 {
-    let oc = c - o;
-    let t = dot(oc, d);
-    if t < 0.0 {
-        return 1.0;
-    }
-    let b2 = dot(oc, oc) - t * t;
-    let chord = 2.0 * sqrt(max(r * r - b2, 0.0));
-    return mix(1.0, 0.2, smoothstep(0.0, r * 0.8, chord));
-}
+// The field map (crops.rs): which 1 m cells have been dug. Each shader that
+// reads it binds it as `field`.
+const FIELD: i32 = 128;
+const FIELD_ORIGIN: vec2<i32> = vec2<i32>(-64, -64);
 
 // how worn the ground is by wheels and feet, 0 to 1
 fn track_wear(p: vec2<f32>) -> f32 {
@@ -172,7 +147,6 @@ fn track_wear(p: vec2<f32>) -> f32 {
     // two ruts, a grassy hump between
     let rut = 1.0 - smoothstep(0.16, 0.42, abs(d - 0.8));
     let hump = 0.35 * (1.0 - smoothstep(0.25, 0.5, d));
-    let path = 0.85 * (1.0 - smoothstep(0.25, 0.55, path_dist(p)));
-    let w = max(max(rut * 0.95, hump), path);
+    let w = max(rut * 0.95, hump);
     return clamp(w * (0.85 + 0.3 * vnoise(p / 1.7, 66u)), 0.0, 1.0);
 }

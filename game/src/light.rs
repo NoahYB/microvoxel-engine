@@ -69,6 +69,9 @@ pub struct GroundPaint {
     /// how far the grass reaches (x), and the width of its fade (y)
     #[uniform(100)]
     pub grass: Vec4,
+    /// the field map: dug cells
+    #[texture(101)]
+    pub field: Handle<Image>,
 }
 
 impl MaterialExtension for GroundPaint {
@@ -77,10 +80,10 @@ impl MaterialExtension for GroundPaint {
     }
 }
 
-pub fn ground_material() -> Ground {
+pub fn ground_material(field: Handle<Image>) -> Ground {
     ExtendedMaterial {
         base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.15, ..default() },
-        extension: GroundPaint { grass: Vec4::new(175.0, 50.0, 0.0, 0.0) },
+        extension: GroundPaint { grass: Vec4::new(175.0, 50.0, 0.0, 0.0), field },
     }
 }
 

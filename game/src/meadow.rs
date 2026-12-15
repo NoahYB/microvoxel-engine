@@ -27,11 +27,13 @@ use bevy::{
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
         camera::ExtractedCamera,
+        render_asset::RenderAssets,
+        texture::GpuImage,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         extract_resource::ExtractResourcePlugin,
         globals::{GlobalsBuffer, GlobalsUniform},
         render_resource::{
-            binding_types::{storage_buffer_read_only_sized, storage_buffer_sized, uniform_buffer},
+            binding_types::{storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, uniform_buffer},
             *,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -232,6 +234,7 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
                 uniform_buffer::<MeadowParams>(false),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -346,15 +349,18 @@ fn prepare_bind_groups(
     globals: Res<GlobalsBuffer>,
     device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
+    field: Option<Res<crate::crops::FieldMap>>,
+    images: Res<RenderAssets<GpuImage>>,
 ) {
     let Some(gpu) = gpu else { return };
     let (Some(view), Some(globals), Some(params)) = (view_uniforms.uniforms.binding(), globals.buffer.binding(), gpu.params.binding()) else {
         return;
     };
+    let Some(field) = field.and_then(|f| images.get(&f.image)) else { return };
     let cull = device.create_bind_group(
         "meadow cull",
         &pipeline_cache.get_bind_group_layout(&gpu.cull_layout),
-        &BindGroupEntries::sequential((view.clone(), params.clone(), gpu.grass.as_entire_binding(), gpu.args.as_entire_binding())),
+        &BindGroupEntries::sequential((view.clone(), params.clone(), gpu.grass.as_entire_binding(), gpu.args.as_entire_binding(), &field.texture_view)),
     );
     let draw = device.create_bind_group(
         "meadow draw",
