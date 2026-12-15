@@ -1,5 +1,5 @@
 //! The farm: a run-down farmhouse you can walk into, a grey board barn with a
-//! lean-to, a silo, a block shed, a white board fence gone to ruin, trees,
+//! lean-to, a silo, a block shed, a white board fence gone to ruin, bushes,
 //! ivy and a dirt track, beside the river.
 //!
 //! Everything is built here once, by hand-placed rules with a little chance
@@ -151,8 +151,6 @@ pub struct Farm {
     /// Boxes the player stands on and bumps into.
     pub solids: Vec<Aabb>,
     shade_boxes: Vec<Aabb>,
-    /// canopies: centre, radius
-    shade_balls: Vec<Vec4>,
     /// where nothing grows: footprints
     clear: Vec<(Vec2, Vec2)>,
     indoor: Vec<Aabb>,
@@ -456,37 +454,6 @@ impl Farm {
             let col = self.leaf_colour(0.5);
             self.blob(PLAIN, mass + off - Vec3::Y * size * 0.3, r, 8, 6, col, mass, 0.3, 0.5);
         }
-    }
-
-    /// A broad tree: a leaning trunk, a couple of limbs, a heaped crown.
-    fn tree(&mut self, at: Vec2, size: f32) {
-        let g = terrain::height(at);
-        let base = Vec3::new(at.x, g - 0.3, at.y);
-        let lean = Vec3::new(self.range(-0.12, 0.12), 1.0, self.range(-0.12, 0.12)).normalize();
-        let trunk = 3.0 * size;
-        let bark = self.tint(srgb(0.30, 0.26, 0.22), 0.2);
-        self.cylinder(PLAIN, base, lean, 0.3 * size, 0.2 * size, trunk + 0.3, 9, bark, false);
-        let top = base + lean * (trunk + 0.3);
-        for _ in 0..3 {
-            let a = self.range(0.0, 6.283);
-            let dir = Vec3::new(a.cos(), self.range(0.6, 1.1), a.sin()).normalize();
-            self.cylinder(PLAIN, top - lean * 0.5, dir, 0.16 * size, 0.07 * size, 2.2 * size, 6, bark, false);
-        }
-        // a broad, ragged crown: many smaller masses, spreading wider than tall
-        let crown = top + Vec3::Y * 1.6 * size;
-        let n = 16 + (self.rnd() * 8.0) as u32;
-        for k in 0..n {
-            let a = self.range(0.0, 6.283);
-            let out = self.rnd().sqrt() * 3.2 * size;
-            let y = self.range(-0.9, 1.6) * size * (1.0 - 0.25 * out / (3.2 * size));
-            let off = Vec3::new(a.cos() * out, y, a.sin() * out);
-            let s = self.range(0.9, 1.5) * size * if k < 4 { 1.3 } else { 1.0 };
-            let r = Vec3::new(s, s * self.range(0.65, 0.85), s * self.range(0.9, 1.1));
-            // lit tops, deep shade underneath
-            let col = self.leaf_colour(if y > 0.4 * size { 0.25 } else { 0.75 });
-            self.blob(PLAIN, crown + off, r, 9, 6, col, crown - Vec3::Y * size, 0.35, 0.55);
-        }
-        self.shade_balls.push((crown + Vec3::Y * 0.3 * size).extend(3.6 * size));
     }
 
     // ---- fences -----------------------------------------------------------
@@ -972,7 +939,6 @@ impl Farm {
             geo: vec![Geo::default(); KINDS],
             solids: vec![],
             shade_boxes: vec![],
-            shade_balls: vec![],
             clear: vec![],
             indoor: vec![],
             tracks: vec![],
@@ -1009,23 +975,6 @@ impl Farm {
         // and along the track's north side toward the barn
         f.fence(&[Vec2::new(28.0, -1.8), Vec2::new(60.0, -0.5), Vec2::new(95.0, 1.5)], 0.9);
 
-        // trees: by the water, behind the house, over the yard
-        for (p, s) in [
-            (Vec2::new(-21.5, -16.0), 1.25),
-            (Vec2::new(-19.5, 17.0), 1.1),
-            (Vec2::new(-41.0, 4.0), 1.3),
-            (Vec2::new(-43.0, -24.0), 1.15),
-            (Vec2::new(-15.0, -21.0), 0.95),
-            (Vec2::new(-36.0, 30.0), 1.2),
-            (Vec2::new(32.0, 32.0), 1.1),
-            (Vec2::new(-19.0, 33.0), 1.0),
-            (Vec2::new(-2.0, -26.0), 0.9),
-            (Vec2::new(40.0, -24.0), 1.2),
-            (Vec2::new(-46.0, -52.0), 1.3),
-            (Vec2::new(-20.0, -45.0), 1.1),
-        ] {
-            f.tree(p, s);
-        }
         // overgrown bushes against the house front and along the fence
         for (p, s) in [
             (Vec2::new(-3.9, -3.6), 1.0),
@@ -1115,9 +1064,6 @@ impl Farm {
         s += "fn farm_sun(o: vec3<f32>, d: vec3<f32>) -> f32 {\n    var s = 1.0;\n";
         for b in &self.shade_boxes {
             let _ = writeln!(s, "    s = min(s, box_shade(o, d, {}, {}));", v3(b.min), v3(b.max));
-        }
-        for b in &self.shade_balls {
-            let _ = writeln!(s, "    s = min(s, ball_shade(o, d, {}, {:.3}));", v3(b.truncate()), b.w);
         }
         s += "    return s;\n}\n";
         s += "fn farm_indoor(p: vec3<f32>) -> f32 {\n";
