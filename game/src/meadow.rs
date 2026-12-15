@@ -1,18 +1,17 @@
-//! The meadow: grass and wild flowers, culled and drawn entirely on the GPU.
+//! The meadow: grass, culled and drawn entirely on the GPU, forever in every
+//! direction.
 //!
 //! Each frame, for the main camera:
 //! 1. a compute pass (`meadow_cull.wesl`) walks cell grids around the camera,
-//!    one per level of detail, keeps the cells that are in view and growing,
-//!    and writes them as instances into buckets: one per grass level and one
-//!    per flower species and detail. Each bucket's count goes straight into its
-//!    indirect draw arguments;
+//!    one per level of detail, asks the procedural world (`world.wgsl`) what
+//!    grows in each cell, keeps the cells that are in view and growing, and
+//!    writes them as instances into one bucket per level. Each bucket's count
+//!    goes straight into its indirect draw arguments;
 //! 2. a render pass (`meadow_draw.wesl`) issues one indirect draw per bucket.
-//!    Grass has no vertex data: blades are built from `vertex_index`. Flowers
-//!    use small template meshes (`flora.rs`).
+//!    Grass has no vertex data: blades are built from `vertex_index`.
 //!
-//! The pass runs just before Bevy's opaque pass, into the same colour and depth
-//! targets, so the sky pass that follows hazes the meadow with distance like
-//! everything else.
+//! The pass runs just before Bevy's opaque pass, into the same colour and
+//! depth targets, and lights and fogs itself the way Bevy's materials do.
 
 use std::sync::{
     Arc, Mutex,
@@ -20,47 +19,35 @@ use std::sync::{
 };
 
 use bevy::{
-    asset::{RenderAssetUsages, embedded_asset},
+    asset::uuid_handle,
     camera::{MainPassResolutionOverride, Viewport},
     core_pipeline::{Core3dSystems, core_3d::main_opaque_pass_3d, schedule::Core3d},
-    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    mesh::VertexBufferLayout,
     platform::collections::HashMap,
     prelude::*,
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
         camera::ExtractedCamera,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
-        extract_resource::{ExtractResource, ExtractResourcePlugin},
+        extract_resource::ExtractResourcePlugin,
         globals::{GlobalsBuffer, GlobalsUniform},
-        render_asset::RenderAssets,
         render_resource::{
-            binding_types::{sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, uniform_buffer},
+            binding_types::{storage_buffer_read_only_sized, storage_buffer_sized, uniform_buffer},
             *,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        texture::GpuImage,
         view::{ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
     },
 };
-use village::street::{FIELD_ORIGIN, FIELD_SIZE, FieldMaps, Layout, TO_SUN, field_maps};
 
-use crate::flora::{self, DETAILS, SPECIES, TVert};
+use crate::{Look, world_shader};
 
-const FIELD_RES: usize = 448;
+const CULL_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2b8c1d01");
+const DRAW_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2b8c1d02");
 
 /// The camera the meadow is drawn for.
 #[derive(Component, Clone, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct MeadowCamera;
-
-/// The baked maps the meadow grows from.
-#[derive(Resource, Clone, ExtractResource)]
-#[extract_app(RenderApp)]
-pub struct MeadowMaps {
-    field: Handle<Image>,
-    bloom: Handle<Image>,
-}
 
 /// GPU time the meadow took (compute and draw), in ms, as samples arrive.
 #[derive(Resource, Clone, Default)]
@@ -70,9 +57,10 @@ pub struct MeadowPlugin;
 
 impl Plugin for MeadowPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "meadow_cull.wesl");
-        embedded_asset!(app, "meadow_draw.wesl");
-        app.add_plugins((ExtractResourcePlugin::<MeadowMaps>::default(), ExtractComponentPlugin::<MeadowCamera>::default()))
+        let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+        let _ = shaders.insert(&CULL_SHADER, world_shader(include_str!("meadow_cull.wesl"), "meadow_cull.wesl"));
+        let _ = shaders.insert(&DRAW_SHADER, world_shader(include_str!("meadow_draw.wesl"), "meadow_draw.wesl"));
+        app.add_plugins((ExtractResourcePlugin::<Look>::default(), ExtractComponentPlugin::<MeadowCamera>::default()))
             .init_resource::<MeadowTiming>();
         let timing = app.world().resource::<MeadowTiming>().clone();
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -86,6 +74,7 @@ impl Plugin for MeadowPlugin {
                 Render,
                 (
                     read_timing.in_set(RenderSystems::Prepare),
+                    write_params.in_set(RenderSystems::Prepare),
                     queue_draw_pipelines.in_set(RenderSystems::Queue),
                     prepare_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     map_timing.in_set(RenderSystems::Cleanup),
@@ -95,42 +84,6 @@ impl Plugin for MeadowPlugin {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Main world: bake the maps
-// ---------------------------------------------------------------------------
-
-fn map_image(texels: &[[f32; 4]], res: usize) -> Image {
-    let data: Vec<u8> = texels.iter().flat_map(|t| t.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes())).collect();
-    let mut img = Image::new(
-        Extent3d { width: res as u32, height: res as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba16Float,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::ClampToEdge,
-        address_mode_v: ImageAddressMode::ClampToEdge,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        ..default()
-    });
-    img
-}
-
-/// Bake the field maps and hand them to the renderer.
-pub fn grow_meadow(commands: &mut Commands, images: &mut Assets<Image>, layout: &Layout) {
-    let maps: FieldMaps = field_maps(layout, FIELD_RES);
-    commands.insert_resource(MeadowMaps {
-        field: images.add(map_image(&maps.field, maps.res)),
-        bloom: images.add(map_image(&maps.bloom, maps.res)),
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Render world
-// ---------------------------------------------------------------------------
-
 /// cell size, near edge, far edge, fade width (m) for each grass level
 const GRASS_LOD: [[f32; 4]; 4] = [[0.25, 0.0, 16.0, 4.0], [0.5, 16.0, 42.0, 6.0], [1.0, 42.0, 95.0, 10.0], [2.0, 95.0, 175.0, 20.0]];
 /// blades per clump, segments, columns across a blade, blade width (m)
@@ -138,52 +91,57 @@ const GRASS_SHAPE: [[u32; 3]; 4] = [[8, 5, 3], [10, 3, 2], [10, 2, 2], [8, 1, 2]
 const GRASS_WIDTH: [f32; 4] = [0.05, 0.075, 0.14, 0.3];
 /// clumps each grass level can hold
 const GRASS_CAP: [u32; 4] = [16384, 16384, 16384, 16384];
-/// cell size, near edge, far edge, fade width (m) for near and far flowers
-const FLOWER_GRID: [[f32; 4]; 2] = [[0.35, 0.0, 50.0, 6.0], [1.0, 50.0, 170.0, 20.0]];
-/// detail switch distance, switch band, near density, far density
-const FLOWER_MISC: [f32; 4] = [14.0, 4.0, 2.2, 1.6];
-/// flowers each species can hold at each detail
-const FLOWER_CAP: [u32; DETAILS] = [4096, 16384, 16384];
 
-const GRASS_BUCKETS: usize = 4;
-const BUCKETS: usize = GRASS_BUCKETS + SPECIES * DETAILS;
+const BUCKETS: usize = 4;
 const INST_SIZE: u64 = 64;
 
 #[derive(ShaderType, Clone)]
 struct MeadowParams {
-    field_origin: Vec2,
-    field_size: f32,
-    pad0: f32,
     wind: Vec4,
     sun_dir: Vec4,
     sun_col: Vec4,
     sky_col: Vec4,
+    fog: Vec4,
     grass_lod: [Vec4; 4],
     grass_shape: [Vec4; 4],
-    flower_grid: [Vec4; 2],
-    flower_misc: Vec4,
     bucket: [UVec4; BUCKETS],
+}
+
+impl MeadowParams {
+    fn new(look: &Look, bucket: [UVec4; BUCKETS]) -> Self {
+        let lin = |c: Color| Vec3::from_array(c.to_linear().to_f32_array_no_alpha());
+        MeadowParams {
+            wind: Vec4::new(0.8, 0.6, 0.32, 0.9),
+            sun_dir: look.to_sun.extend(0.0),
+            // radiance of a white surface square to the sun, as Bevy works it out
+            sun_col: lin(look.sun_colour).extend(look.sun_lux / std::f32::consts::PI),
+            sky_col: lin(look.sky_light).extend(look.sky_brightness),
+            fog: lin(look.fog).extend(look.fog_density),
+            grass_lod: GRASS_LOD.map(Vec4::from),
+            grass_shape: std::array::from_fn(|l| {
+                let [b, s, c] = GRASS_SHAPE[l];
+                Vec4::new(b as f32, s as f32, c as f32, GRASS_WIDTH[l])
+            }),
+            bucket,
+        }
+    }
 }
 
 /// Everything the meadow keeps on the GPU, made once.
 #[derive(Resource)]
 struct MeadowGpu {
     params: UniformBuffer<MeadowParams>,
+    bucket: [UVec4; BUCKETS],
     grass: Buffer,
-    flowers: Buffer,
     args: Buffer,
-    templates: Buffer,
     indices: Buffer,
-    sampler: Sampler,
     cull_layout: BindGroupLayoutDescriptor,
     draw_layout: BindGroupLayoutDescriptor,
-    shader_draw: Handle<Shader>,
     reset: CachedComputePipelineId,
     cull_grass: CachedComputePipelineId,
-    cull_flowers: CachedComputePipelineId,
     finalize: CachedComputePipelineId,
-    /// workgroups across each grid side, for grass and for flowers
-    groups: (u32, u32),
+    /// workgroups across each grid side
+    groups: u32,
     timer: Option<GpuTimer>,
 }
 
@@ -193,9 +151,9 @@ struct MeadowBindGroups {
     draw: BindGroup,
 }
 
-/// Draw pipelines, made as cameras need them: (samples, target format) -> (grass, flowers).
+/// Draw pipelines, made as cameras need them: (samples, target format) -> grass.
 #[derive(Resource, Default)]
-struct DrawPipelines(HashMap<(u32, TextureFormat), (CachedRenderPipelineId, CachedRenderPipelineId)>);
+struct DrawPipelines(HashMap<(u32, TextureFormat), CachedRenderPipelineId>);
 
 /// Timestamps around the meadow's passes, read back a few frames later.
 struct GpuTimer {
@@ -224,7 +182,7 @@ fn grass_blade_indices(segments: u32, cols: u32) -> Vec<u32> {
     idx
 }
 
-fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>, assets: Res<AssetServer>, pipeline_cache: Res<PipelineCache>) {
+fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>, look: Option<Res<Look>>, pipeline_cache: Res<PipelineCache>) {
     // ---- buckets: where each one's instances live, and its draw arguments
     let mut bucket = [UVec4::ZERO; BUCKETS];
     let mut first = 0;
@@ -233,16 +191,8 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
         first += cap;
     }
     let grass_total = first;
-    first = 0;
-    for s in 0..SPECIES {
-        for (d, cap) in FLOWER_CAP.iter().enumerate() {
-            bucket[GRASS_BUCKETS + s * DETAILS + d] = UVec4::new(first, *cap, 0, 0);
-            first += cap;
-        }
-    }
-    let flower_total = first;
 
-    // ---- indices: one clump's worth of blades per grass level, then every flower template
+    // ---- indices: one clump's worth of blades per grass level
     let mut indices: Vec<u32> = vec![];
     let mut args = vec![[0u32; 5]; BUCKETS];
     for (l, [blades, segments, cols]) in GRASS_SHAPE.iter().enumerate() {
@@ -254,58 +204,24 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
         }
         args[l] = [indices.len() as u32 - start, 0, start, 0, bucket[l].x];
     }
-    let mut verts: Vec<TVert> = vec![];
-    for (t, tpl) in flora::templates().into_iter().enumerate() {
-        let start = indices.len() as u32;
-        let base = verts.len() as u32;
-        indices.extend(&tpl.idx);
-        verts.extend(&tpl.verts);
-        let b = GRASS_BUCKETS + t;
-        args[b] = [tpl.idx.len() as u32, 0, start, base, bucket[b].x];
-    }
-    info!("meadow: {} flower template vertices, {} indices", verts.len(), indices.len());
 
-    let params = MeadowParams {
-        field_origin: Vec2::from(FIELD_ORIGIN),
-        field_size: FIELD_SIZE,
-        pad0: 0.0,
-        wind: Vec4::new(0.8, 0.6, 0.32, 0.9),
-        sun_dir: Vec3::new(TO_SUN[0], TO_SUN[2], -TO_SUN[1]).normalize().extend(0.0),
-        // the low sun's gold, and the lavender of the shade (Monet's colours)
-        sun_col: Vec4::new(1.0, 0.76, 0.48, 1.5),
-        sky_col: Vec4::new(0.74, 0.62, 0.84, 0.62),
-        grass_lod: GRASS_LOD.map(Vec4::from),
-        grass_shape: std::array::from_fn(|l| {
-            let [b, s, c] = GRASS_SHAPE[l];
-            Vec4::new(b as f32, s as f32, c as f32, GRASS_WIDTH[l])
-        }),
-        flower_grid: FLOWER_GRID.map(Vec4::from),
-        flower_misc: Vec4::from(FLOWER_MISC),
-        bucket,
-    };
-    let mut params = UniformBuffer::from(params);
+    let look = look.map(|l| l.clone()).unwrap_or_default();
+    let mut params = UniformBuffer::from(MeadowParams::new(&look, bucket));
     params.write_buffer(&device, &queue);
 
-    let storage = |label: &str, count: u32| {
-        device.create_buffer(&BufferDescriptor { label: Some(label), size: count as u64 * INST_SIZE, usage: BufferUsages::STORAGE, mapped_at_creation: false })
-    };
-    let grass = storage("meadow grass", grass_total);
-    let flowers = storage("meadow flowers", flower_total);
+    let grass = device.create_buffer(&BufferDescriptor {
+        label: Some("meadow grass"),
+        size: grass_total as u64 * INST_SIZE,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
     let args = device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("meadow draws"),
         contents: bytemuck::cast_slice(&args),
         usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
     });
-    let templates =
-        device.create_buffer_with_data(&BufferInitDescriptor { label: Some("flower templates"), contents: bytemuck::cast_slice(&verts), usage: BufferUsages::VERTEX });
     let indices =
         device.create_buffer_with_data(&BufferInitDescriptor { label: Some("meadow indices"), contents: bytemuck::cast_slice(&indices), usage: BufferUsages::INDEX });
-    let map_sampler = device.create_sampler(&SamplerDescriptor {
-        label: Some("meadow maps"),
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        ..default()
-    });
 
     let cull_layout = BindGroupLayoutDescriptor::new(
         "meadow cull",
@@ -314,10 +230,6 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
             (
                 uniform_buffer::<ViewUniform>(true),
                 uniform_buffer::<MeadowParams>(false),
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
-                storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
             ),
@@ -332,24 +244,20 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
                 uniform_buffer::<GlobalsUniform>(false),
                 uniform_buffer::<MeadowParams>(false),
                 storage_buffer_read_only_sized(false, None),
-                storage_buffer_read_only_sized(false, None),
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
             ),
         ),
     );
 
-    let shader_cull: Handle<Shader> = assets.load("embedded://village_game/meadow_cull.wesl");
     let compute = |entry: &'static str| {
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(format!("meadow {entry}").into()),
             layout: vec![cull_layout.clone()],
-            shader: shader_cull.clone(),
+            shader: CULL_SHADER,
             entry_point: Some(entry.into()),
             ..default()
         })
     };
-    let groups = |grids: &[[f32; 4]]| grids.iter().map(|e| ((2.0 * e[2] / e[0]).ceil() as u32 + 1).div_ceil(8)).max().unwrap();
+    let groups = GRASS_LOD.iter().map(|e| ((2.0 * e[2] / e[0]).ceil() as u32 + 1).div_ceil(8)).max().unwrap();
 
     let timer = device.features().contains(WgpuFeatures::TIMESTAMP_QUERY).then(|| GpuTimer {
         queries: device.wgpu_device().create_query_set(&wgpu::QuerySetDescriptor { label: Some("meadow timer"), ty: wgpu::QueryType::Timestamp, count: 4 }),
@@ -368,28 +276,32 @@ fn init_meadow(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
         state: Arc::new(AtomicU32::new(0)),
         period_ns: queue.get_timestamp_period(),
     });
-    if timer.is_none() {
-        info!("meadow: GPU timestamps not available, no GPU timing");
-    }
 
     commands.insert_resource(MeadowGpu {
         reset: compute("reset"),
         cull_grass: compute("cull_grass"),
-        cull_flowers: compute("cull_flowers"),
         finalize: compute("finalize"),
-        groups: (groups(&GRASS_LOD), groups(&FLOWER_GRID)),
+        groups,
         params,
+        bucket,
         grass,
-        flowers,
         args,
-        templates,
         indices,
-        sampler: map_sampler,
         cull_layout,
         draw_layout,
-        shader_draw: assets.load("embedded://village_game/meadow_draw.wesl"),
         timer,
     });
+}
+
+/// Keep the meadow's light in step with the scene's.
+fn write_params(gpu: Option<ResMut<MeadowGpu>>, look: Option<Res<Look>>, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
+    let (Some(mut gpu), Some(look)) = (gpu, look) else { return };
+    if !look.is_changed() {
+        return;
+    }
+    let bucket = gpu.bucket;
+    gpu.params.set(MeadowParams::new(&look, bucket));
+    gpu.params.write_buffer(&device, &queue);
 }
 
 fn queue_draw_pipelines(
@@ -402,82 +314,52 @@ fn queue_draw_pipelines(
     for (view, msaa) in &views {
         let key = (msaa.samples(), view.target_format);
         pipelines.0.entry(key).or_insert_with(|| {
-            let format = view.target_format;
-            let make = |label: &'static str, entry: &'static str, buffers: Vec<VertexBufferLayout>| {
-                pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-                    label: Some(label.into()),
-                    layout: vec![gpu.draw_layout.clone()],
-                    vertex: VertexState { shader: gpu.shader_draw.clone(), entry_point: Some(entry.into()), buffers, ..default() },
-                    fragment: Some(FragmentState {
-                        shader: gpu.shader_draw.clone(),
-                        entry_point: Some("fragment".into()),
-                        targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
-                        ..default()
-                    }),
-                    primitive: PrimitiveState { cull_mode: None, ..default() },
-                    depth_stencil: Some(DepthStencilState {
-                        format: bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(CompareFunction::GreaterEqual),
-                        stencil: default(),
-                        bias: default(),
-                    }),
-                    multisample: MultisampleState { count: msaa.samples(), ..default() },
+            pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+                label: Some("meadow grass".into()),
+                layout: vec![gpu.draw_layout.clone()],
+                vertex: VertexState { shader: DRAW_SHADER, entry_point: Some("grass_vertex".into()), buffers: vec![], ..default() },
+                fragment: Some(FragmentState {
+                    shader: DRAW_SHADER,
+                    entry_point: Some("fragment".into()),
+                    targets: vec![Some(ColorTargetState { format: view.target_format, blend: None, write_mask: ColorWrites::ALL })],
                     ..default()
-                })
-            };
-            let template = VertexBufferLayout {
-                array_stride: size_of::<TVert>() as u64,
-                step_mode: VertexStepMode::Vertex,
-                attributes: (0..3).map(|i| VertexAttribute { format: VertexFormat::Float32x4, offset: i * 16, shader_location: i as u32 }).collect(),
-            };
-            (make("meadow grass", "grass_vertex", vec![]), make("meadow flowers", "flower_vertex", vec![template]))
+                }),
+                primitive: PrimitiveState { cull_mode: None, ..default() },
+                depth_stencil: Some(DepthStencilState {
+                    format: bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(CompareFunction::GreaterEqual),
+                    stencil: default(),
+                    bias: default(),
+                }),
+                multisample: MultisampleState { count: msaa.samples(), ..default() },
+                ..default()
+            })
         });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_bind_groups(
     mut commands: Commands,
     gpu: Option<Res<MeadowGpu>>,
-    maps: Option<Res<MeadowMaps>>,
-    images: Res<RenderAssets<GpuImage>>,
     view_uniforms: Res<ViewUniforms>,
     globals: Res<GlobalsBuffer>,
     device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let (Some(gpu), Some(maps)) = (gpu, maps) else { return };
-    let (Some(field), Some(bloom)) = (images.get(&maps.field), images.get(&maps.bloom)) else { return };
+    let Some(gpu) = gpu else { return };
     let (Some(view), Some(globals), Some(params)) = (view_uniforms.uniforms.binding(), globals.buffer.binding(), gpu.params.binding()) else {
         return;
     };
     let cull = device.create_bind_group(
         "meadow cull",
         &pipeline_cache.get_bind_group_layout(&gpu.cull_layout),
-        &BindGroupEntries::sequential((
-            view.clone(),
-            params.clone(),
-            &field.texture_view,
-            &bloom.texture_view,
-            &gpu.sampler,
-            gpu.grass.as_entire_binding(),
-            gpu.flowers.as_entire_binding(),
-            gpu.args.as_entire_binding(),
-        )),
+        &BindGroupEntries::sequential((view.clone(), params.clone(), gpu.grass.as_entire_binding(), gpu.args.as_entire_binding())),
     );
     let draw = device.create_bind_group(
         "meadow draw",
         &pipeline_cache.get_bind_group_layout(&gpu.draw_layout),
-        &BindGroupEntries::sequential((
-            view,
-            globals,
-            params,
-            gpu.grass.as_entire_binding(),
-            gpu.flowers.as_entire_binding(),
-            &bloom.texture_view,
-            &gpu.sampler,
-        )),
+        &BindGroupEntries::sequential((view, globals, params, gpu.grass.as_entire_binding())),
     );
     commands.insert_resource(MeadowBindGroups { cull, draw });
 }
@@ -496,14 +378,12 @@ fn draw_meadow(
 ) {
     let (Some(gpu), Some(groups)) = (gpu, groups) else { return };
     let (camera, extracted, target, depth, view_offset, msaa, resolution) = view.into_inner();
-    let Some((grass_id, flower_id)) = pipelines.0.get(&(msaa.samples(), extracted.target_format)) else { return };
-    let (Some(reset), Some(cull_grass), Some(cull_flowers), Some(finalize), Some(grass_pipe), Some(flower_pipe)) = (
+    let Some(grass_id) = pipelines.0.get(&(msaa.samples(), extracted.target_format)) else { return };
+    let (Some(reset), Some(cull_grass), Some(finalize), Some(grass_pipe)) = (
         pipeline_cache.get_compute_pipeline(gpu.reset),
         pipeline_cache.get_compute_pipeline(gpu.cull_grass),
-        pipeline_cache.get_compute_pipeline(gpu.cull_flowers),
         pipeline_cache.get_compute_pipeline(gpu.finalize),
         pipeline_cache.get_render_pipeline(*grass_id),
-        pipeline_cache.get_render_pipeline(*flower_id),
     ) else {
         return;
     };
@@ -521,15 +401,12 @@ fn draw_meadow(
             }),
         });
         pass.set_bind_group(0, &groups.cull, &[view_offset.offset]);
-        let buckets = (BUCKETS as u32).div_ceil(32);
         pass.set_pipeline(reset);
-        pass.dispatch_workgroups(buckets, 1, 1);
+        pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(cull_grass);
-        pass.dispatch_workgroups(gpu.groups.0, gpu.groups.0, GRASS_LOD.len() as u32);
-        pass.set_pipeline(cull_flowers);
-        pass.dispatch_workgroups(gpu.groups.1, gpu.groups.1, FLOWER_GRID.len() as u32);
+        pass.dispatch_workgroups(gpu.groups, gpu.groups, GRASS_LOD.len() as u32);
         pass.set_pipeline(finalize);
-        pass.dispatch_workgroups(buckets, 1, 1);
+        pass.dispatch_workgroups(1, 1, 1);
     }
 
     {
@@ -551,12 +428,7 @@ fn draw_meadow(
         pass.set_bind_group(0, &groups.draw, &[view_offset.offset]);
         pass.set_index_buffer(gpu.indices.slice(..), IndexFormat::Uint32);
         pass.set_render_pipeline(grass_pipe);
-        for b in 0..GRASS_BUCKETS {
-            pass.draw_indexed_indirect(&gpu.args, b as u64 * 20);
-        }
-        pass.set_render_pipeline(flower_pipe);
-        pass.set_vertex_buffer(0, gpu.templates.slice(..));
-        for b in GRASS_BUCKETS..BUCKETS {
+        for b in 0..BUCKETS {
             pass.draw_indexed_indirect(&gpu.args, b as u64 * 20);
         }
     }

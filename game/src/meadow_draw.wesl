@@ -2,32 +2,35 @@
 //
 // Grass has no mesh at all: each instance is a clump, and the vertex shader
 // works out from `vertex_index` which blade, which row and which side of the
-// blade it is building. Flowers use small template meshes per species. Both
-// sway in the wind and are lit here, per vertex: sun with the houses' shadows
-// baked in, light glowing through thin leaves and petals, and skylight.
+// blade it is building. Blades sway in the wind and are lit here, per vertex,
+// with the same sun, sky light and fog as Bevy's own materials, so the grass
+// sits in the same light as the ground and trees around it.
 
 import bevy_render::view::View;
 import bevy_render::globals::Globals;
 
 struct Params {
-    field_origin: vec2<f32>,
-    field_size: f32,
-    pad0: f32,
     wind: vec4<f32>,
     sun_dir: vec4<f32>,
+    // sun colour, and its radiance on a white surface facing it
     sun_col: vec4<f32>,
+    // sky light colour, and its brightness
     sky_col: vec4<f32>,
+    // fog colour, and its density
+    fog: vec4<f32>,
     grass_lod: array<vec4<f32>, 4>,
     grass_shape: array<vec4<f32>, 4>,
-    flower_grid: array<vec4<f32>, 2>,
-    flower_misc: vec4<f32>,
-    bucket: array<vec4<u32>, 25>,
+    bucket: array<vec4<u32>, 4>,
 }
 
 struct Inst {
+    // root x, y, z, seed
     a: vec4<f32>,
+    // colour, level fade
     b: vec4<f32>,
+    // density, random, level, clump radius
     c: vec4<f32>,
+    // slope x, z, tallness, sunlight
     d: vec4<f32>,
 }
 
@@ -35,15 +38,6 @@ struct Inst {
 @group(0) @binding(1) var<uniform> globals: Globals;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var<storage, read> grass: array<Inst>;
-@group(0) @binding(4) var<storage, read> flowers: array<Inst>;
-@group(0) @binding(5) var bloom_tex: texture_2d<f32>;
-@group(0) @binding(6) var smp: sampler;
-
-// sunlight at a spot (0 in a house's shadow), from the baked map
-fn sunlit_at(p: vec2<f32>) -> f32 {
-    let uv = (vec2<f32>(p.x, -p.y) - params.field_origin) / params.field_size;
-    return textureSampleLevel(bloom_tex, smp, uv, 0.0).z;
-}
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -52,24 +46,8 @@ struct Out {
 
 const TAU: f32 = 6.2831853;
 
-fn pcg(v: u32) -> u32 {
-    let s = v * 747796405u + 2891336453u;
-    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
-}
-
 fn rnd(seed: u32, k: u32) -> f32 {
     return f32(pcg(seed ^ (k * 0x9e3779b9u)) >> 8u) / 16777216.0;
-}
-
-fn srgb(c: vec3<f32>) -> vec3<f32> {
-    return pow(c, vec3<f32>(2.2));
-}
-
-fn rotate_y(v: vec3<f32>, a: f32) -> vec3<f32> {
-    let c = cos(a);
-    let s = sin(a);
-    return vec3<f32>(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
 }
 
 // how far the wind pushes a plant at this spot right now
@@ -80,51 +58,22 @@ fn sway_at(root: vec2<f32>, w: f32) -> f32 {
     return params.wind.z * (0.25 + params.wind.w * gust) + flutter;
 }
 
-// How far past the edge of the lit side sunlight wraps, per colour: red
-// creeps furthest round a blade, blue hardly at all.
-const WRAP = vec3<f32>(0.6, 0.28, 0.08);
-// the evening sky's colours, as the painted sky: lilac overhead and away
-// from the sun, gold toward it
-const SKY_LILAC = vec3<f32>(0.76, 0.62, 0.68);
-const SKY_GOLD = vec3<f32>(1.0, 0.68, 0.3);
-
-// What the sky looks like in direction `d`, roughly, for reflections.
-fn sky_toward(d: vec3<f32>) -> vec3<f32> {
-    let toward = max(dot(d, params.sun_dir.xyz), 0.0);
-    return mix(SKY_LILAC, SKY_GOLD, pow(toward, 3.0));
-}
-
-// Monet's evening light on a blade or petal. Its colour depends on its angle
-// to the sun more than its brightness does:
-// - facing the sun: gold sunlight
-// - turning away: the sunlight wraps on round in red and orange
-// - away from the sun: lavender light fills the shade
-// - lit from behind: light comes through, deepened by the leaf's own colour
-// - glancing: the surface mirrors the sky that way, gold or lilac
+// Sun, sky light and fog, in the same units as Bevy's lighting.
+// - the sun wraps a little round each blade, since blades are thin and bend
+// - lit from behind, light comes through, deepened by the blade's own colour
+// - sky light from above fills the shade
 fn light(colour: vec3<f32>, normal: vec3<f32>, pos: vec3<f32>, glow: f32, sunlit: f32) -> vec3<f32> {
     let to_sun = params.sun_dir.xyz;
     let to_eye = normalize(view.world_position - pos);
     let ndl = dot(normal, to_sun);
-    let wrapped = clamp((vec3<f32>(ndl) + WRAP) / (vec3<f32>(1.0) + WRAP), vec3<f32>(0.0), vec3<f32>(1.0));
+    let wrapped = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);
     let sun = params.sun_col.rgb * params.sun_col.w * sunlit;
-    // through the leaf: twice through its colour, so deeper and richer
-    let back = pow(max(dot(-to_eye, to_sun), 0.0), 2.5) * glow;
-    let through = sun * colour * 1.6 * back;
-    // shade light: lavender, from the side away from the sun and from above
-    let away = normalize(vec3<f32>(-to_sun.x, 0.9, -to_sun.z));
-    let shade = params.sky_col.rgb * params.sky_col.w * (0.45 + 0.35 * dot(normal, away) + 0.2 * normal.y);
-    // glancing reflections of the sky
-    let facing = abs(dot(normal, to_eye));
-    let mirrored = reflect(-to_eye, normal * sign(dot(normal, to_eye) + 1e-4));
-    let sheen = sky_toward(mirrored) * pow(1.0 - facing, 4.0) * 0.35 * mix(0.4, 1.0, sunlit);
-    // A leaf's waxy skin reflects a little light without its own colour:
-    // the lavender of the shade and the gold of the sun lie over its green,
-    // which is why Monet's shadows read lavender rather than dark green.
-    let skin = params.sky_col.rgb * params.sky_col.w * 0.22 * (0.6 + 0.4 * normal.y) + sun * wrapped * 0.06;
-    let lit = colour * (sun * wrapped + through + shade) + skin + sheen * params.sky_col.w;
-    // follow the camera's exposure, as Bevy's own lighting does (these
-    // colours were set at EV 13)
-    return lit * view.exposure * 1.2 * 8192.0;
+    let back = pow(max(dot(-to_eye, to_sun), 0.0), 3.0) * glow;
+    let through = sun * colour * 1.4 * back;
+    let sky = params.sky_col.rgb * params.sky_col.w * (0.55 + 0.45 * normal.y);
+    let lit = (colour * (sun * wrapped + sky) + through) * view.exposure;
+    let d = distance(pos, view.world_position);
+    return mix(lit, params.fog.rgb, 1.0 - exp(-d * params.fog.w));
 }
 
 fn hidden() -> Out {
@@ -169,10 +118,9 @@ fn grass_vertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32
     let root = inst.a.xz + off;
     let ground = inst.a.y + dot(off, inst.d.xy) - 0.03;
 
-    let tall = inst.b.x;
-    let dry = inst.b.y;
+    let tall = inst.d.z;
     let fade = inst.b.w;
-    let height = (0.2 + 0.62 * tall * (0.35 + 0.9 * r2)) * (0.8 + 0.4 * w) * mix(0.6, 1.0, fade);
+    let height = (0.16 + 0.7 * tall * (0.35 + 0.9 * r2)) * (0.8 + 0.4 * w) * mix(0.6, 1.0, fade);
     let width = shape.w * (0.7 + 0.6 * r3);
 
     // a lean of its own, plus the wind rolling across the meadow in waves
@@ -198,99 +146,28 @@ fn grass_vertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32
     } else {
         normal = normalize(face + across * side * 0.45);
     }
-    // a blade is lit on whichever face we see. (Facing it toward the sky
-    // instead flips upright blades between lit and dark as they sway.) Then
-    // lift it toward the sky so the meadow reads soft, not glittery.
+    // lit on whichever face we see, and lifted toward the sky so the meadow
+    // reads as a soft mass rather than glitter
     let to_eye = view.world_position - pos;
     normal = normalize(mix(normal * sign(dot(normal, to_eye) + 1e-4), vec3<f32>(0.0, 1.0, 0.0), 0.5));
 
-    // The meadow's colours, from the painting's: mostly sage, with spring
-    // green, blue-green, mauve (flowering grasses have purple heads) and
-    // rose-straw blades among them, and straw where the ground is dry.
+    // Each blade's colour is the ground's, pushed a little warmer or cooler:
+    // seed heads gold, a few blades blue-green, the rest round the ground's own.
     let pick = rnd(seed, 8u);
-    var base = srgb(vec3<f32>(0.50, 0.58, 0.36));                                     // sage
-    if pick > 0.4 { base = srgb(vec3<f32>(0.46, 0.70, 0.34)); }                        // spring green
-    if pick > 0.56 { base = srgb(vec3<f32>(0.36, 0.53, 0.47)); }                       // blue-green
-    if pick > 0.72 { base = srgb(vec3<f32>(0.60, 0.50, 0.62)); }                       // mauve
-    if pick > 0.87 { base = srgb(vec3<f32>(0.78, 0.58, 0.52)); }                       // rose-straw
-    base = mix(base, srgb(vec3<f32>(0.80, 0.70, 0.48)), dry * smoothstep(0.2, 0.9, r2)); // straw
-    // tips paler, and the mauve ones flowering
-    let tip = mix(base * 1.2, srgb(vec3<f32>(0.70, 0.56, 0.72)), select(0.0, 0.6, pick > 0.72 && pick <= 0.87));
-    // darker at the roots, but never black: Monet's shade is coloured.
-    // Far blades stand for a whole tuft, so lighter, as the tips dominate.
-    let roots = select(0.45, 0.6, lod >= 2u);
+    var base = inst.b.rgb * (0.8 + 0.4 * rnd(seed, 9u));
+    if pick > 0.9 {
+        base = mix(base, srgb(vec3<f32>(0.80, 0.72, 0.36)), 0.3);
+    } else if pick < 0.15 {
+        base = mix(base, srgb(vec3<f32>(0.16, 0.42, 0.34)), 0.4);
+    }
+    let tip = mix(base * 1.3, srgb(vec3<f32>(0.78, 0.84, 0.40)), 0.1);
+    // darker at the roots; far blades stand for a whole tuft, so lighter
+    let roots = select(0.4, 0.6, lod >= 2u);
     let colour = mix(base, tip, smoothstep(0.3, 1.0, t)) * mix(roots, 1.0, pow(t, 0.7));
 
     var out: Out;
     out.clip = view.clip_from_world * vec4<f32>(pos, 1.0);
-    out.colour = light(colour, normal, pos, 0.55 * t, mix(sunlit_at(root), 1.0, 0.15 * t));
-    return out;
-}
-
-struct FlowerVertex {
-    @builtin(instance_index) ii: u32,
-    // position, height up the stem
-    @location(0) pos: vec4<f32>,
-    // normal, part
-    @location(1) nrm: vec4<f32>,
-    // colour (a shade for tinted parts), template stem height
-    @location(2) col: vec4<f32>,
-}
-
-// turn v the way that takes straight up to `to`
-fn tip_toward(v: vec3<f32>, to: vec3<f32>) -> vec3<f32> {
-    let axis = vec3<f32>(to.z, 0.0, -to.x);
-    let s = length(axis);
-    if s < 1e-4 {
-        return v;
-    }
-    let k = axis / s;
-    let c = to.y;
-    return v * c + cross(k, v) * s + k * dot(k, v) * (1.0 - c);
-}
-
-@vertex
-fn flower_vertex(v: FlowerVertex) -> Out {
-    let inst = flowers[v.ii];
-    let root = inst.a.xyz;
-    let yaw = inst.a.w;
-    let s = inst.b.w;
-    let fade = inst.c.y;
-    let r = inst.d.x;
-    let part = u32(v.nrm.w + 0.5);
-
-    let stem_h = v.col.w * s * mix(0.7, 1.0, fade);
-    let lean_dir = vec3<f32>(cos(yaw + 1.3), 0.0, sin(yaw + 1.3));
-    let wind_dir = vec3<f32>(params.wind.x, 0.0, params.wind.y);
-    let bend = lean_dir * (r - 0.5) * 0.25 + wind_dir * sway_at(root.xz, r);
-    let droop = 1.0 - 0.35 * dot(bend, bend);
-
-    let lp = rotate_y(v.pos.xyz, yaw);
-    var ln = rotate_y(v.nrm.xyz, yaw);
-    var pos: vec3<f32>;
-    if part == 1u || part == 2u {
-        // the head: one rigid piece on top of the stem, tipped toward the light
-        // and nodding with the breeze
-        let face = normalize(vec3<f32>(0.0, 1.0, 0.0) + lean_dir * inst.c.z + bend * 0.8);
-        let head = inst.c.w * (0.75 + 0.3 * s) * mix(0.6, 1.0, fade);
-        pos = root + vec3<f32>(0.0, stem_h * droop, 0.0) + bend * stem_h + tip_toward(lp * head, face);
-        ln = tip_toward(ln, face);
-    } else {
-        // the stem, its leaves and the flowers along a spike bend with it
-        let h = v.pos.w;
-        let p = lp * vec3<f32>(s, s * mix(0.7, 1.0, fade), s);
-        pos = root + vec3<f32>(p.x, p.y * (1.0 - 0.35 * dot(bend, bend) * h), p.z) + bend * stem_h * h * h;
-    }
-
-    let tinted = part == 1u || part == 3u;
-    let colour = select(v.col.rgb, inst.b.rgb * v.col.rgb, tinted);
-    // petals are thin: light them from whichever side the sun is on
-    let n = select(ln, ln * sign(dot(ln, params.sun_dir.xyz) + 1e-3), tinted);
-    let glow = select(0.3, 0.75, tinted);
-
-    var out: Out;
-    out.clip = view.clip_from_world * vec4<f32>(pos, 1.0);
-    out.colour = light(colour, n, pos, glow, mix(inst.c.x, 1.0, 0.2));
+    out.colour = light(colour, normal, pos, 0.6 * t, mix(inst.d.w, 1.0, 0.1 * t));
     return out;
 }
 
