@@ -1,4 +1,5 @@
-//! Meadow: wander an endless painted countryside of grass and hills.
+//! The farm: a run-down farmstead by a river, painted in grass and light.
+//! Walk the yard, the barn and the house, upstairs and down.
 //!
 //! Controls
 //!   mouse ........ look            WASD ...... walk (Shift to hurry)
@@ -12,6 +13,7 @@
 //! saves them to <dir> and quits. `VILLAGE_STYLE=clean|pixels|dots` picks the
 //! starting style; `VILLAGE_EV` overrides the exposure.
 
+mod farm;
 mod light;
 mod meadow;
 mod paint;
@@ -42,11 +44,13 @@ use light::Look;
 use paint::{Paint, Style};
 
 const EYE: f32 = 1.65;
+/// How far from the farm you can walk.
+const BOUNDS: f32 = 170.0;
 const SHOT_SIZE: (u32, u32) = (1600, 900);
 
 /// A shader with the procedural world appended, so it can ask what grows where.
 pub fn world_shader(src: &str, name: &str) -> Shader {
-    Shader::from_wesl(format!("{src}\n{}", include_str!("world.wgsl")), format!("village_game/{name}"))
+    Shader::from_wesl(format!("{src}\n{}\n{}", include_str!("world.wgsl"), farm::farm().wgsl()), format!("village_game/{name}"))
 }
 
 fn env_or(key: &str, default: f32) -> f32 {
@@ -102,11 +106,11 @@ fn main() {
         ));
     } else {
         app.add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "Meadow".into(), ..default() }),
+            primary_window: Some(Window { title: "Farm".into(), ..default() }),
             ..default()
         }));
     }
-    app.add_plugins((meadow::MeadowPlugin, light::LightPlugin, paint::PaintPlugin, terrain::TerrainPlugin))
+    app.add_plugins((meadow::MeadowPlugin, light::LightPlugin, paint::PaintPlugin, terrain::TerrainPlugin, farm::FarmPlugin))
         .add_systems(Startup, (terrain::setup_assets, setup_scene))
         .add_systems(Update, apply_brush)
         .add_systems(Update, (look_around, walk, controls, update_hud).run_if(|| shots_dir().is_none()))
@@ -128,10 +132,10 @@ fn setup_scene(
         CascadeShadowConfigBuilder { first_cascade_far_bound: 16.0, maximum_distance: 240.0, ..default() }.build(),
     ));
 
-    // look across the sun, so the light comes from the side
-    let sun_flat = Vec3::new(look.to_sun.x, 0.0, look.to_sun.z).normalize();
-    let ahead = Vec3::new(-sun_flat.z, 0.0, sun_flat.x);
-    let eye = Vec3::new(0.0, terrain::height(Vec2::ZERO) + EYE, 0.0);
+    // on the track coming in, the house ahead across the yard
+    let start = Vec2::new(30.0, 2.0);
+    let eye = Vec3::new(start.x, terrain::height(start) + EYE, start.y);
+    let ahead = Vec3::new(-1.0, 0.0, -0.06).normalize();
 
     let shot_target = shots_dir().map(|_| {
         let mut target = Image::new_target_texture(SHOT_SIZE.0, SHOT_SIZE.1, TextureFormat::Rgba8UnormSrgb, None);
@@ -246,11 +250,18 @@ fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut T
         p.y = p.y.max(ground(p));
         t.translation = p;
     } else {
-        let speed = if keys.pressed(KeyCode::ShiftLeft) { 9.0 } else { 4.5 };
-        let mut p = t.translation + dir.normalize_or_zero() * speed * dt;
-        let target = ground(p);
-        p.y = t.translation.y + (target - t.translation.y) * (1.0 - (-14.0 * dt).exp());
-        t.translation = p;
+        // on foot: walls stop you, floors and stairs carry you
+        let farm = farm::farm();
+        let speed = if keys.pressed(KeyCode::ShiftLeft) { 7.0 } else { 3.2 };
+        let feet = t.translation.y - EYE;
+        let mut xz = t.translation.xz() + (dir.normalize_or_zero() * speed * dt).xz();
+        xz = farm.push_out(xz, feet);
+        if xz.length() > BOUNDS {
+            xz = xz.normalize() * BOUNDS;
+        }
+        let target = farm.floor_at(xz, feet) + EYE;
+        let y = t.translation.y + (target - t.translation.y) * (1.0 - (-14.0 * dt).exp());
+        t.translation = Vec3::new(xz.x, y, xz.y);
     }
 }
 
@@ -321,49 +332,29 @@ struct View {
     at: Vec3,
 }
 
-/// Some places worth looking at, found by walking the procedural land.
-fn views(look: &Look) -> Vec<View> {
-    let on_ground = |p: Vec2, up: f32| Vec3::new(p.x, terrain::height(p) + up, p.y);
-    let sun_flat = Vec2::new(look.to_sun.x, look.to_sun.z).normalize();
-    let across = Vec2::new(-sun_flat.y, sun_flat.x);
-    let mut v = vec![];
-
-    // the meadow where you start, looking across the light
-    v.push(View { name: "meadow", eye: on_ground(Vec2::ZERO, EYE), at: on_ground(across * 60.0, 2.0) });
-
-    // down in a hollow, looking up the slope
-    let mut low = Vec2::ZERO;
-    for j in -10..=10 {
-        for i in -10..=10 {
-            let p = Vec2::new(i as f32, j as f32) * 20.0;
-            if terrain::height(p) < terrain::height(low) {
-                low = p;
-            }
-        }
-    }
-    v.push(View { name: "hollow", eye: on_ground(low, EYE), at: on_ground(low + across * 80.0, 4.0) });
-
-    // the highest ground about, looking out over the land
-    let mut top = Vec2::ZERO;
-    for j in -12..=12 {
-        for i in -12..=12 {
-            let p = Vec2::new(i as f32, j as f32) * 25.0;
-            if terrain::height(p) > terrain::height(top) {
-                top = p;
-            }
-        }
-    }
-    let out = if top.length() > 1.0 { top.normalize() } else { across };
-    v.push(View { name: "overlook", eye: on_ground(top, EYE + 2.0), at: on_ground(top + out * 300.0, -10.0) });
-
-    // up in the air, to see the far land and its levels of detail
-    v.push(View { name: "aerial", eye: on_ground(Vec2::ZERO, 70.0), at: on_ground(across * 400.0, 0.0) });
-
-    // into the light: grass lit from behind
-    // into the light: grass lit from behind, the sun just in view
-    let eye = on_ground(across * 20.0, EYE);
-    v.push(View { name: "backlit", eye, at: eye + Vec3::new(look.to_sun.x, look.to_sun.y * 0.55, look.to_sun.z) * 50.0 });
-    v
+/// Some places worth looking at round the farm.
+fn views(_look: &Look) -> Vec<View> {
+    let on_ground = |x: f32, z: f32, up: f32| Vec3::new(x, terrain::height(Vec2::new(x, z)) + up, z);
+    let house = farm::farm().house;
+    let (f0, f1) = (house.ground, house.upper);
+    vec![
+        // coming in along the track
+        View { name: "approach", eye: on_ground(30.0, 2.0, EYE), at: on_ground(-8.0, 0.0, 3.0) },
+        // in the yard, by the front corner
+        View { name: "yard", eye: on_ground(0.5, 9.0, EYE), at: on_ground(-8.5, -2.0, 3.2) },
+        // at the front door, looking in
+        View { name: "door", eye: on_ground(-2.2, 1.0, EYE), at: Vec3::new(-10.0, f0 + 1.2, 0.6) },
+        // inside, from the north room through the partition door
+        View { name: "inside", eye: Vec3::new(-6.2, f0 + EYE, -3.9), at: Vec3::new(-8.8, f0 + 1.0, 3.5) },
+        // upstairs under the broken roof
+        View { name: "upstairs", eye: Vec3::new(-5.9, f1 + EYE, -3.8), at: Vec3::new(-10.5, f1 + 1.6, 3.0) },
+        // from across the river
+        View { name: "river", eye: on_ground(-40.0, -8.0, EYE), at: on_ground(-8.0, 0.0, 3.0) },
+        // the barn and silo from the spur
+        View { name: "barn", eye: on_ground(26.0, -10.0, EYE), at: on_ground(13.0, -28.0, 3.5) },
+        // the whole farm from the air
+        View { name: "aerial", eye: on_ground(45.0, 38.0, 32.0), at: on_ground(-4.0, -10.0, 0.0) },
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]

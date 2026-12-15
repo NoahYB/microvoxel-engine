@@ -31,6 +31,15 @@ fn ground_colour(p: vec2<f32>, n: vec3<f32>, dist: f32) -> vec3<f32> {
     // bare earth where the grass is thin
     let soil = SOIL * (0.85 + 0.3 * vnoise(p / 3.0, 71u));
     c = mix(soil, c, smoothstep(0.05, 0.6, density));
+    // the track's packed earth, dusty in the ruts
+    let wear = track_wear(p);
+    let dirt = srgb(vec3<f32>(0.46, 0.38, 0.27)) * (0.8 + 0.35 * vnoise(p / 0.9, 74u));
+    c = mix(c, dirt, wear * 0.85);
+    // wet mud along the river, and the bed beneath the water
+    let rd = river_dist(p);
+    let mud = srgb(vec3<f32>(0.30, 0.24, 0.16)) * (0.75 + 0.4 * vnoise(p / 2.5, 73u));
+    c = mix(c, mud, smoothstep(RIVER_HALF + 1.8, RIVER_HALF + 0.3, rd));
+    c = mix(c, srgb(vec3<f32>(0.20, 0.20, 0.12)), smoothstep(RIVER_HALF + 0.2, RIVER_HALF - 1.0, rd) * 0.8);
     let rock = ROCK * (0.8 + 0.4 * vnoise(p / 2.0, 72u));
     c = mix(c, rock, rockiness(slope));
     // dabs of paint, 20 cm across, fading out before they'd shimmer

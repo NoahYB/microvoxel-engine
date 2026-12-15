@@ -74,17 +74,41 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 // The land (mirrored in world.wgsl)
 // ---------------------------------------------------------------------------
 
-/// Ground height at a point (x, z).
+/// The river runs north-south along the west of the farm, wandering a little.
+pub const RIVER_X: f32 = -31.0;
+/// Half the river's width, the water level and the depth of its bed below the water.
+pub const RIVER_HALF: f32 = 4.2;
+pub const WATER_Y: f32 = -0.6;
+const RIVER_DEPTH: f32 = 0.9;
+
+/// Where the river's middle is, at a given z.
+pub fn river_x(z: f32) -> f32 {
+    RIVER_X + 5.0 * (z / 37.0).sin() + 2.5 * (z / 13.0 + 1.0).sin()
+}
+
+/// Distance (roughly) from the river's middle line.
+pub fn river_dist(p: Vec2) -> f32 {
+    let slope = 5.0 / 37.0 * (p.y / 37.0).cos() + 2.5 / 13.0 * (p.y / 13.0 + 1.0).cos();
+    (p.x - river_x(p.y)).abs() / (1.0 + slope * slope).sqrt()
+}
+
+/// Ground height at a point (x, z): a nearly flat valley floor for the farm,
+/// rising to hills east and west, with the river cut into it.
 pub fn height(p: Vec2) -> f32 {
-    let big = fbm(p / 420.0, 4, 10);
+    // the farm's own ground: gentle, a few hand-spans of rise and fall
+    let farm = 0.35 + 0.7 * fbm(p / 60.0, 2, 41) + 0.15 * vnoise(p / 9.0, 40);
+    // the valley sides
+    let side = smoothstep(55.0, 260.0, (p.x - 12.0).abs());
+    let big = fbm(p / 420.0, 4, 10) * 0.5 + 0.6;
     let hills = fbm(p / 130.0 + Vec2::new(3.1, -7.7), 3, 20);
     let r = 1.0 - vnoise(p / 240.0, 30).abs();
-    let mut h = big * 55.0 + hills * 14.0 + r * r * 9.0 + vnoise(p / 21.0, 40) * 0.8;
-    // low ground flattens into broad meadows
-    if h < 0.0 {
-        h *= 0.35;
-    }
-    h
+    let wall = big * 70.0 + hills * 16.0 + r * r * 9.0;
+    let mut h = farm + side.powf(1.4) * wall.max(0.0);
+    // the banks stay above the water, then drop to the bed
+    let d = river_dist(p);
+    h = h.max(0.25 * smoothstep(RIVER_HALF + 12.0, RIVER_HALF + 3.0, d));
+    let bank = smoothstep(RIVER_HALF + 2.2, RIVER_HALF - 0.8, d);
+    h + (WATER_Y - RIVER_DEPTH - h) * bank
 }
 
 /// Height and the ground's normal, by central differences.
@@ -215,7 +239,7 @@ fn ranges() -> [VisibilityRange; 3] {
 fn spawn_props(commands: &mut Commands, parent: Entity, c: IVec2, assets: &WorldAssets) {
     let origin = c.as_vec2() * CHUNK;
     // rocks: scattered, and more where the ground is steep
-    let cell = 9.0;
+    let cell = 4.5;
     let lo = (origin / cell).floor().as_ivec2();
     let hi = ((origin + CHUNK) / cell).ceil().as_ivec2();
     for j in lo.y..hi.y {
@@ -228,7 +252,9 @@ fn spawn_props(commands: &mut Commands, parent: Entity, c: IVec2, assets: &World
             }
             let (h, n) = ground(pos);
             let steep = smoothstep(0.92, 0.75, n.y);
-            if hash2(k, 203) > 0.012 + 0.4 * steep {
+            // stones in and along the river, a few on the hillsides, none in the farmyard
+            let river = smoothstep(RIVER_HALF + 5.0, RIVER_HALF - 1.0, river_dist(pos));
+            if hash2(k, 203) > 0.004 + 0.5 * river + 0.4 * steep || crate::farm::farm().occupied(pos) {
                 continue;
             }
             let s = 0.4 + 1.4 * hash2(k, 204).powi(2) + steep * 0.8;

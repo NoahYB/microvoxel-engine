@@ -132,6 +132,8 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     inst.a = vec4<f32>(c.p.x, h, c.p.y, rnd(c.id, salt + 3u));
     inst.b = vec4<f32>(meadow_colour(c.p, f), band(c.d, e));
     inst.c = vec4<f32>(density, rnd(c.id, salt + 4u), f32(lod), e.x * 0.75);
-    inst.d = vec4<f32>(grad, tallness(c.p, f), 1.0);
+    // shade from the buildings and trees, which the grass can't see in the shadow map
+    let sun = farm_sun(vec3<f32>(c.p.x, h + 0.35, c.p.y), params.sun_dir.xyz);
+    inst.d = vec4<f32>(grad, tallness(c.p, f), sun);
     grass[b.x + slot] = inst;
 }
