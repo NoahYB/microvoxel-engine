@@ -119,6 +119,17 @@ fn meadow_colour(p: vec2<f32>, f: f32) -> vec3<f32> {
     return c * (0.9 + 0.2 * vnoise(p / 7.0, 62u));
 }
 
+// How much of the turf at p is turned over, when its cell is `k` of the way
+// dug: it goes in clumps, not all at once.
+fn dig_mask(p: vec2<f32>, k: f32) -> f32 {
+    if k <= 0.0 {
+        return 0.0;
+    }
+    let n = 0.6 * (vnoise(p * 3.0, 77u) * 0.5 + 0.5) + 0.4 * hash2(vec2<i32>(floor(p * 7.0)), 78u);
+    let e = k * 1.35;
+    return smoothstep(n - 0.12, n + 0.12, e);
+}
+
 const SOIL = vec3<f32>(0.24, 0.15, 0.07);
 const ROCK = vec3<f32>(0.27, 0.25, 0.24);
 

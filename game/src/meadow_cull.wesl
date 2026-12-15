@@ -36,15 +36,15 @@ struct Inst {
 @group(0) @binding(2) var<storage, read_write> grass: array<Inst>;
 // DrawIndexedIndirectArgs, five words per bucket; word 1 is the instance count
 @group(0) @binding(3) var<storage, read_write> args: array<atomic<u32>>;
-// the field map: no grass on dug ground (see crops.rs)
+// the field map: no grass on dug ground, short grass under the table (see crops.rs)
 @group(0) @binding(4) var field: texture_2d<f32>;
 
-fn dug(p: vec2<f32>) -> f32 {
+fn field_at(p: vec2<f32>) -> vec2<f32> {
     let c = vec2<i32>(floor(p)) - FIELD_ORIGIN;
     if any(c < vec2<i32>(0)) || any(c >= vec2<i32>(FIELD)) {
-        return 0.0;
+        return vec2<f32>(0.0);
     }
-    return textureLoad(field, c, 0).r;
+    return textureLoad(field, c, 0).rg;
 }
 
 const BUCKETS: u32 = 4u;
@@ -129,7 +129,8 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     let slope = vec2<f32>(height(c.p + vec2<f32>(s, 0.0)), height(c.p + vec2<f32>(0.0, s))) - h;
     let grad = slope / s;
     let f = deep(c.p);
-    let density = grass_density(c.p, length(grad), f) * (1.0 - dug(c.p));
+    let fm = field_at(c.p);
+    let density = grass_density(c.p, length(grad), f) * (1.0 - dig_mask(c.p, fm.x));
     if density < 0.03 {
         return;
     }
@@ -142,6 +143,6 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     inst.a = vec4<f32>(c.p.x, h, c.p.y, rnd(c.id, salt + 3u));
     inst.b = vec4<f32>(meadow_colour(c.p, f), band(c.d, e));
     inst.c = vec4<f32>(density, rnd(c.id, salt + 4u), f32(lod), e.x * 0.75);
-    inst.d = vec4<f32>(grad, tallness(c.p, f), 1.0);
+    inst.d = vec4<f32>(grad, tallness(c.p, f) * (1.0 - fm.y) * (1.0 - 0.7 * dig_mask(c.p, fm.x * 1.6)), 1.0);
     grass[b.x + slot] = inst;
 }

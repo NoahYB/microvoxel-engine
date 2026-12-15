@@ -26,7 +26,7 @@ fn dug(p: vec2<f32>) -> f32 {
     if any(c < vec2<i32>(0)) || any(c >= vec2<i32>(FIELD)) {
         return 0.0;
     }
-    return textureLoad(field, c, 0).r;
+    return dig_mask(p, textureLoad(field, c, 0).r);
 }
 
 fn ground_colour(p: vec2<f32>, n: vec3<f32>, dist: f32) -> vec3<f32> {

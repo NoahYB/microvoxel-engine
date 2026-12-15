@@ -7,8 +7,10 @@
 //!   P ............ cycle the paint style (clean, pixels, dots)
 //!   [ / ] ........ smaller / larger pixels or dots
 //!   B ............ cycle the bloom (off, soft, strong)
-//!   1 / 2 / 3 .... hoe, radish seeds, sunflower seeds
-//!   click ........ dig, sow, or harvest where you look   T (hold) .. time passes
+//!   1-9 / wheel .. pick a hotbar slot     E / Tab ... the inventory
+//!   click ........ dig, sow, harvest or pick up where you look
+//!   Q ............ put down what you hold (Ctrl+Q all of it)
+//!   T (hold) ..... let time pass quickly
 //!   Esc .......... free the mouse
 //!
 //! `VILLAGE_SHOTS=<dir>` renders a set of views without opening a window,
@@ -17,6 +19,9 @@
 
 mod crops;
 mod farm;
+mod hands;
+mod inventory_ui;
+mod items;
 mod light;
 mod meadow;
 mod paint;
@@ -114,10 +119,15 @@ fn main() {
         }));
     }
     app.add_plugins((meadow::MeadowPlugin, light::LightPlugin, paint::PaintPlugin, terrain::TerrainPlugin, farm::FarmPlugin))
-        .add_plugins(crops::CropsPlugin { interactive: !headless })
+        .add_plugins((
+            crops::CropsPlugin { demo: headless },
+            items::ItemsPlugin { stocked: headless },
+            hands::HandsPlugin,
+            inventory_ui::InventoryUiPlugin { interactive: !headless },
+        ))
         .add_systems(Startup, (terrain::setup_assets, setup_scene))
         .add_systems(Update, apply_brush)
-        .add_systems(Update, (look_around, walk, crops::farm_input.before(controls), controls, update_hud).run_if(|| shots_dir().is_none()))
+        .add_systems(Update, (look_around, walk, controls.after(inventory_ui::InventoryInput), update_hud).run_if(|| shots_dir().is_none()))
         .add_systems(Update, shots.run_if(|| shots_dir().is_some()))
         .run();
 }
@@ -166,6 +176,7 @@ fn setup_scene(
         DistanceFog { color: look.fog, falloff: FogFalloff::Exponential { density: look.fog_density }, ..default() },
         Paint::default(),
         meadow::MeadowCamera,
+        IsDefaultUiCamera,
     ));
     if let Some(handle) = shot_target {
         camera.insert(RenderTarget::Image(handle.into()));
@@ -220,7 +231,10 @@ fn look_around(motion: Res<AccumulatedMouseMotion>, cursor: Single<&CursorOption
     player.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
 }
 
-fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut Transform, &Player)>) {
+fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, inv: Res<items::Inventory>, player: Single<(&mut Transform, &Player)>) {
+    if inv.open {
+        return;
+    }
     let (mut t, player) = player.into_inner();
     let (yaw, _, _) = t.rotation.to_euler(EulerRot::YXZ);
     let fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
@@ -279,12 +293,13 @@ fn controls(
     mut cursor: Single<&mut CursorOptions>,
     mut brush: ResMut<Brush>,
     mut player: Single<&mut Player>,
+    inv: Res<items::Inventory>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
     }
-    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) {
+    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) && !inv.open {
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
     }
@@ -344,6 +359,8 @@ struct View {
 fn views(_look: &Look) -> Vec<View> {
     let on_ground = |x: f32, z: f32, up: f32| Vec3::new(x, terrain::height(Vec2::new(x, z)) + up, z);
     vec![
+        // the table, with the things laid out on it
+        View { name: "table", eye: on_ground(1.6, -0.6, EYE), at: on_ground(-0.6, -1.8, 0.6) },
         // at the gate, the demo plot in the yard
         View { name: "gate", eye: on_ground(4.0, 0.8, EYE), at: on_ground(-8.0, -3.5, 0.3) },
         // down among the crops
