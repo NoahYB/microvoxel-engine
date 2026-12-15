@@ -107,14 +107,18 @@ fn dots(p: vec2<f32>) -> vec3<f32> {
             }
         }
     }
+    // the picture as rendered, under the paint
+    let own = saturate_by(to_srgb(textureLoad(screen, vec2<i32>(p), 0).rgb), paint.saturation);
     if best < 0.0 {
-        // the canvas showing through
-        return mix(area(p - 1.0, 2.0), vec3<f32>(0.95, 0.92, 0.84), 0.4);
+        return own;
     }
     let c = saturate_by(area(best_centre - 0.5 * g, g), paint.saturation);
-    // each dab rounds to a pure-ish colour, at random in proportion
+    // each dab leans a little toward a purer colour, at random in proportion,
+    // so the dabs read as paint but still add up to the colour beneath
     let t = vec3<f32>(rnd(best_cell, 5u), rnd(best_cell, 6u), rnd(best_cell, 7u));
-    return mix(c, quantise(c, t), 0.6) * (1.0 - 0.1 * best_d * best_d);
+    let dab = mix(c, quantise(c, t), 0.3) * (1.0 - 0.06 * best_d * best_d);
+    // and the picture's own detail shows through the dabs
+    return mix(dab, own, 0.4);
 }
 
 @fragment

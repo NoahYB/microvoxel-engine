@@ -4,10 +4,10 @@
 //! - `Pixels`: drawn at a low resolution in big square pixels, each colour
 //!   rounded to a small set of levels with an ordered dither, so in-between
 //!   colours are mixed by the eye from neighbouring pixels.
-//! - `Dots`: pointillism. The picture is rebuilt from round dabs of a few
-//!   strong colours, laid in a loose overlapping grid; each dab picks its
-//!   colour by chance in proportion, so a patch of dabs averages out to the
-//!   colour underneath, as in Seurat.
+//! - `Dots`: a light touch of pointillism. Small round dabs, laid in a loose
+//!   overlapping grid, each leaning by chance toward a purer colour so a patch
+//!   of dabs still averages out to the colour beneath, with the picture's own
+//!   detail showing through.
 //!
 //! P cycles the style, [ and ] change the dot or pixel size.
 
@@ -32,8 +32,8 @@ const PAINT_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Style {
     Clean,
-    #[default]
     Pixels,
+    #[default]
     Dots,
 }
 
@@ -74,7 +74,7 @@ impl Paint {
         match style {
             Style::Clean => Paint { mode: 0.0, size: 1.0, levels: 256.0, saturation: 1.0 },
             Style::Pixels => Paint { mode: 1.0, size: (unit * 1.4).round().max(2.0), levels: 8.0, saturation: 1.15 },
-            Style::Dots => Paint { mode: 2.0, size: (unit * 1.5).max(3.0), levels: 5.0, saturation: 1.2 },
+            Style::Dots => Paint { mode: 2.0, size: unit.max(3.0), levels: 5.0, saturation: 1.1 },
         }
     }
 }

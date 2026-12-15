@@ -83,46 +83,6 @@ fn cell_for(id: vec2<u32>, e: vec4<f32>, salt: u32) -> Cell {
     return c;
 }
 
-// How much sun reaches ground point p past the trees' crowns. The trees are
-// the same ones the CPU plants (tree_at); their ground height is guessed from
-// the slope here, which is close enough within a shadow's length.
-fn tree_shadow(p: vec3<f32>, slope: vec2<f32>, f_here: f32) -> f32 {
-    let l = params.sun_dir.xyz;
-    // the crowns top out near 10 m, so the shadow ray need only go that high
-    let reach = l.xz / max(l.y, 0.15) * 10.0;
-    let a = p.xz;
-    let b = p.xz + reach;
-    let lo = vec2<i32>(floor((min(a, b) - 4.0) / TREE_CELL));
-    let hi = min(vec2<i32>(floor((max(a, b) + 4.0) / TREE_CELL)), lo + vec2<i32>(6));
-    // the forest barely changes over a shadow's length: skip cells that can't hold a tree
-    let most = 0.01 + 0.75 * min(f_here + 0.3, 1.0);
-    var lit = 1.0;
-    for (var j = lo.y; j <= hi.y; j += 1) {
-        for (var i = lo.x; i <= hi.x; i += 1) {
-            let c = vec2<i32>(i, j);
-            if hash2(c, 101u) >= most {
-                continue;
-            }
-            let t = tree_at(c);
-            if t.z < 0.0 {
-                continue;
-            }
-            let cr = crown(t.z, t.w);
-            let ground = p.y + dot(t.xy - p.xz, slope);
-            let v = vec3<f32>(t.x, ground + cr.x, t.y) - p;
-            let along = dot(v, l);
-            if along <= 0.0 {
-                continue;
-            }
-            let d2 = dot(v, v) - along * along;
-            let r2 = cr.y * cr.y;
-            lit = min(lit, smoothstep(r2 * 0.4, r2 * 1.1, d2));
-        }
-    }
-    // a little light comes through the leaves
-    return mix(0.15, 1.0, lit);
-}
-
 @compute @workgroup_size(32)
 fn reset(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x < BUCKETS {
@@ -158,7 +118,7 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     let s = 0.5;
     let slope = vec2<f32>(height(c.p + vec2<f32>(s, 0.0)), height(c.p + vec2<f32>(0.0, s))) - h;
     let grad = slope / s;
-    let f = forest(c.p);
+    let f = deep(c.p);
     let density = grass_density(c.p, length(grad), f);
     if density < 0.03 {
         return;
@@ -172,6 +132,6 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     inst.a = vec4<f32>(c.p.x, h, c.p.y, rnd(c.id, salt + 3u));
     inst.b = vec4<f32>(meadow_colour(c.p, f), band(c.d, e));
     inst.c = vec4<f32>(density, rnd(c.id, salt + 4u), f32(lod), e.x * 0.75);
-    inst.d = vec4<f32>(grad, tallness(c.p, f), tree_shadow(vec3<f32>(c.p.x, h, c.p.y), grad, f));
+    inst.d = vec4<f32>(grad, tallness(c.p, f), 1.0);
     grass[b.x + slot] = inst;
 }

@@ -1,10 +1,11 @@
-//! Meadow: wander an endless painted countryside of grass, woods and hills.
+//! Meadow: wander an endless painted countryside of grass and hills.
 //!
 //! Controls
 //!   mouse ........ look            WASD ...... walk (Shift to hurry)
 //!   F ............ fly / walk      Space / C . up / down while flying
 //!   P ............ cycle the paint style (clean, pixels, dots)
 //!   [ / ] ........ smaller / larger pixels or dots
+//!   B ............ cycle the bloom (off, soft, strong)
 //!   Esc .......... free the mouse
 //!
 //! `VILLAGE_SHOTS=<dir>` renders a set of views without opening a window,
@@ -27,7 +28,7 @@ use bevy::{
     input::mouse::AccumulatedMouseMotion,
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
     pbr::{DistanceFog, FogFalloff},
-    post_process::bloom::Bloom,
+    post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     prelude::*,
     render::{
         render_resource::{TextureFormat, TextureUsages},
@@ -64,12 +65,16 @@ struct Player {
 #[derive(Component)]
 struct HudText;
 
-/// The current paint style and its size multiplier.
+/// The current paint style and its size multiplier, and the bloom.
 #[derive(Resource)]
 struct Brush {
     style: Style,
     scale: f32,
+    bloom: usize,
 }
+
+/// Bloom strengths B cycles through: off, soft, strong.
+const BLOOMS: [f32; 3] = [0.0, 0.12, 0.3];
 
 /// Where renders go, in windowless mode.
 #[derive(Resource)]
@@ -86,6 +91,7 @@ fn main() {
         .insert_resource(Brush {
             style: std::env::var("VILLAGE_STYLE").ok().and_then(|s| Style::parse(&s)).unwrap_or_default(),
             scale: 1.0,
+            bloom: env_or("VILLAGE_BLOOM", 1.0) as usize % BLOOMS.len(),
         });
     if headless {
         app.add_plugins((
@@ -142,7 +148,13 @@ fn setup_scene(
         Msaa::Sample4,
         Exposure { ev100: look.ev100 },
         Tonemapping::TonyMcMapface,
-        Bloom { intensity: 0.06, ..Bloom::NATURAL },
+        // added light, from only the brightest parts: clouds, the sun, sunlit tips
+        Bloom {
+            intensity: BLOOMS[1],
+            prefilter: BloomPrefilter { threshold: 0.65, threshold_softness: 0.45 },
+            composite_mode: BloomCompositeMode::Additive,
+            ..Bloom::NATURAL
+        },
         DistanceFog { color: look.fog, falloff: FogFalloff::Exponential { density: look.fog_density }, ..default() },
         Paint::default(),
         meadow::MeadowCamera,
@@ -172,9 +184,12 @@ fn setup_scene(
     }
 }
 
-/// Keep the camera's paint in step with the brush and the screen size.
-fn apply_brush(brush: Res<Brush>, mut cameras: Query<(&Camera, &mut Paint)>) {
-    for (camera, mut paint) in &mut cameras {
+/// Keep the camera's paint and bloom in step with the brush and the screen size.
+fn apply_brush(brush: Res<Brush>, mut cameras: Query<(&Camera, &mut Paint, &mut Bloom)>) {
+    for (camera, mut paint, mut bloom) in &mut cameras {
+        if bloom.intensity != BLOOMS[brush.bloom] {
+            bloom.intensity = BLOOMS[brush.bloom];
+        }
         let h = camera.physical_viewport_size().map(|s| s.y as f32).unwrap_or(SHOT_SIZE.1 as f32);
         let want = Paint::new(brush.style, h, brush.scale);
         if paint.mode != want.mode || paint.size != want.size || paint.levels != want.levels {
@@ -267,6 +282,9 @@ fn controls(
     if keys.just_pressed(KeyCode::KeyF) {
         player.flying = !player.flying;
     }
+    if keys.just_pressed(KeyCode::KeyB) {
+        brush.bloom = (brush.bloom + 1) % BLOOMS.len();
+    }
 }
 
 fn update_hud(
@@ -280,9 +298,10 @@ fn update_hud(
     let dt = diagnostics.delta_secs().max(1e-4);
     *fps = *fps * 0.95 + 0.05 / dt;
     let mut s = format!(
-        "{}   P style: {}   [ ] size   F {}   {:.0} fps",
+        "{}   P style: {}   [ ] size   B bloom: {}   F {}   {:.0} fps",
         if player.flying { "flying" } else { "walking" },
         brush.style.name(),
+        ["off", "soft", "strong"][brush.bloom],
         if player.flying { "walk" } else { "fly" },
         *fps
     );
@@ -312,52 +331,17 @@ fn views(look: &Look) -> Vec<View> {
     // the meadow where you start, looking across the light
     v.push(View { name: "meadow", eye: on_ground(Vec2::ZERO, EYE), at: on_ground(across * 60.0, 2.0) });
 
-    // the edge of a wood: walk out until the forest thickens, and stand back from it
-    let mut edge = None;
-    'search: for r in (40..1200).step_by(20) {
-        for k in 0..24 {
-            let a = k as f32 / 24.0 * std::f32::consts::TAU;
-            let p = Vec2::new(a.cos(), a.sin()) * r as f32;
-            if terrain::forest(p) > 0.6 {
-                edge = Some(p);
-                break 'search;
+    // down in a hollow, looking up the slope
+    let mut low = Vec2::ZERO;
+    for j in -10..=10 {
+        for i in -10..=10 {
+            let p = Vec2::new(i as f32, j as f32) * 20.0;
+            if terrain::height(p) < terrain::height(low) {
+                low = p;
             }
         }
     }
-    if let Some(p) = edge {
-        // back off toward open ground, looking at the trees
-        let dir = p.normalize();
-        let mut stand = p;
-        for _ in 0..60 {
-            if terrain::forest(stand) < 0.15 {
-                break;
-            }
-            stand -= dir * 4.0;
-        }
-        stand -= dir * 12.0;
-        v.push(View { name: "wood_edge", eye: on_ground(stand, EYE), at: on_ground(p, 4.0) });
-        // inside, facing the way the wood deepens
-        let deeper = (0..16)
-            .map(|k| {
-                let a = k as f32 / 16.0 * std::f32::consts::TAU;
-                Vec2::new(a.cos(), a.sin())
-            })
-            .max_by(|a, b| terrain::forest(p + *a * 40.0).total_cmp(&terrain::forest(p + *b * 40.0)))
-            .unwrap();
-        let mut inside = p + deeper * 25.0;
-        // and not inside a trunk
-        let clear = |q: Vec2| {
-            let c = (q / terrain::TREE_CELL).floor().as_ivec2();
-            (-1..=1).all(|j| (-1..=1).all(|i| terrain::tree_at(c + IVec2::new(i, j)).is_none_or(|t| t.pos.distance(q) > 3.5)))
-        };
-        for k in 0..40 {
-            if clear(inside) {
-                break;
-            }
-            inside += Vec2::new(deeper.y, -deeper.x) * if k % 2 == 0 { 1.5 } else { -1.0 };
-        }
-        v.push(View { name: "in_the_wood", eye: on_ground(inside, EYE), at: on_ground(inside + deeper * 30.0, 2.5) });
-    }
+    v.push(View { name: "hollow", eye: on_ground(low, EYE), at: on_ground(low + across * 80.0, 4.0) });
 
     // the highest ground about, looking out over the land
     let mut top = Vec2::ZERO;
@@ -376,7 +360,9 @@ fn views(look: &Look) -> Vec<View> {
     v.push(View { name: "aerial", eye: on_ground(Vec2::ZERO, 70.0), at: on_ground(across * 400.0, 0.0) });
 
     // into the light: grass lit from behind
-    v.push(View { name: "backlit", eye: on_ground(across * 20.0, EYE), at: on_ground(across * 20.0 + sun_flat * 40.0, 0.5) });
+    // into the light: grass lit from behind, the sun just in view
+    let eye = on_ground(across * 20.0, EYE);
+    v.push(View { name: "backlit", eye, at: eye + Vec3::new(look.to_sun.x, look.to_sun.y * 0.55, look.to_sun.z) * 50.0 });
     v
 }
 
@@ -426,7 +412,7 @@ fn shots(
                 f += 4;
             }
         }
-        plan.push((f + 30, Box::new(|_, _, _| {})));
+        plan.push((f + 150, Box::new(|_, _, _| {})));
         info!("shots: {} steps", plan.len());
     }
     *frame += 1;

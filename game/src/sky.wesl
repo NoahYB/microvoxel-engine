@@ -32,7 +32,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // the sun's glow, warm, and the disc
     let cs = max(dot(d, to_sun), 0.0);
     c += vec3<f32>(1.0, 0.85, 0.6) * (0.25 * pow(cs, 8.0) + 0.6 * pow(cs, 64.0));
-    c = mix(c, vec3<f32>(6.0, 5.6, 5.0), smoothstep(0.9993, 0.9996, cs));
+    // the disc far brighter than anything else, so it blooms
+    c = mix(c, vec3<f32>(90.0, 84.0, 75.0), smoothstep(0.9993, 0.9996, cs));
+    c += vec3<f32>(1.0, 0.9, 0.7) * 3.0 * pow(cs, 900.0);
 
     // clouds on a flat layer overhead, drifting slowly
     if d.y > 0.0 {

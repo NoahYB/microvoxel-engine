@@ -21,15 +21,15 @@ struct GroundPaint {
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> paint: GroundPaint;
 
 fn ground_colour(p: vec2<f32>, n: vec3<f32>, dist: f32) -> vec3<f32> {
-    let f = forest(p);
+    let f = deep(p);
     let slope = slope_of(n);
     let density = grass_density(p, slope, f);
     let turf = meadow_colour(p, f);
     // among the blades near by, the whole blade far off
     let far = smoothstep(paint.grass.x - paint.grass.y, paint.grass.x, dist);
     var c = turf * mix(0.5, 1.0, far);
-    // bare earth where the grass is thin, darker and redder under trees
-    let soil = SOIL * mix(1.0, 0.7, f) * (0.85 + 0.3 * vnoise(p / 3.0, 71u));
+    // bare earth where the grass is thin
+    let soil = SOIL * (0.85 + 0.3 * vnoise(p / 3.0, 71u));
     c = mix(soil, c, smoothstep(0.05, 0.6, density));
     let rock = ROCK * (0.8 + 0.4 * vnoise(p / 2.0, 72u));
     c = mix(c, rock, rockiness(slope));
