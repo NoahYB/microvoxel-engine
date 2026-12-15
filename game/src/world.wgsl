@@ -95,3 +95,9 @@ fn meadow_colour(p: vec2<f32>, f: f32) -> vec3<f32> {
 
 const SOIL = vec3<f32>(0.24, 0.15, 0.07);
 const ROCK = vec3<f32>(0.27, 0.25, 0.24);
+
+// How near a point is for the paint pass, written to alpha: 1 close by, where
+// there's detail for dabs to sit on, falling to 0 far off (the sky is 0).
+fn nearness(dist: f32) -> f32 {
+    return 1.0 - smoothstep(60.0, 200.0, dist);
+}

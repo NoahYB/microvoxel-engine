@@ -42,6 +42,8 @@ struct Inst {
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) colour: vec3<f32>,
+    // how near, for the paint pass (see nearness)
+    @location(1) near: f32,
 }
 
 const TAU: f32 = 6.2831853;
@@ -81,6 +83,7 @@ fn hidden() -> Out {
     // every vertex of a hidden blade lands on the same point outside the view
     out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     out.colour = vec3<f32>(0.0);
+    out.near = 0.0;
     return out;
 }
 
@@ -168,10 +171,11 @@ fn grass_vertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32
     var out: Out;
     out.clip = view.clip_from_world * vec4<f32>(pos, 1.0);
     out.colour = light(colour, normal, pos, 0.6 * t, mix(inst.d.w, 1.0, 0.1 * t));
+    out.near = nearness(distance(pos, view.world_position));
     return out;
 }
 
 @fragment
 fn fragment(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.colour, 1.0);
+    return vec4<f32>(in.colour, in.near);
 }

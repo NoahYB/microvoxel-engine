@@ -108,8 +108,12 @@ fn dots(p: vec2<f32>) -> vec3<f32> {
         }
     }
     // the picture as rendered, under the paint
-    let own = saturate_by(to_srgb(textureLoad(screen, vec2<i32>(p), 0).rgb), paint.saturation);
-    if best < 0.0 {
+    let here = textureLoad(screen, vec2<i32>(p), 0);
+    let own = saturate_by(to_srgb(here.rgb), paint.saturation);
+    // alpha says how near (0 for the sky): far land and sky are smooth washes,
+    // and dabs on them only show their grid, so they fade out with distance
+    let land = here.a;
+    if best < 0.0 || land <= 0.0 {
         return own;
     }
     let c = saturate_by(area(best_centre - 0.5 * g, g), paint.saturation);
@@ -118,7 +122,7 @@ fn dots(p: vec2<f32>) -> vec3<f32> {
     let t = vec3<f32>(rnd(best_cell, 5u), rnd(best_cell, 6u), rnd(best_cell, 7u));
     let dab = mix(c, quantise(c, t), 0.3) * (1.0 - 0.06 * best_d * best_d);
     // and the picture's own detail shows through the dabs
-    return mix(dab, own, 0.4);
+    return mix(own, mix(dab, own, 0.4), land);
 }
 
 @fragment

@@ -49,5 +49,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    // alpha tells the paint pass how near this is: far land is smooth, and
+    // dabs on smooth colour only show their grid
+    out.color.a = nearness(dist);
     return out;
 }

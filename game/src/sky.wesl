@@ -1,7 +1,8 @@
 // A clear afternoon sky: deep blue overhead, paling to the haze at the
 // horizon, a warm glow round the sun, and fair-weather cumulus drifting
 // across, lit gold-white on the sun's side and blue-grey beneath. The values
-// are as seen (after exposure), like the fog's. world.wgsl is appended.
+// are as seen (after exposure), like the fog's. The sky writes alpha 0, which
+// tells the paint pass where it is. world.wgsl is appended.
 
 import bevy_pbr::render::{
     forward_io::VertexOutput,
@@ -51,5 +52,6 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     } else {
         c = sky.horizon.rgb;
     }
-    return vec4<f32>(c, 1.0);
+    // alpha 0 marks the sky, so the paint pass can leave it smooth
+    return vec4<f32>(c, 0.0);
 }
