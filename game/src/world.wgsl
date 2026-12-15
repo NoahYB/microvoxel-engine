@@ -93,7 +93,8 @@ fn rockiness(slope: f32) -> f32 {
 fn grass_density(p: vec2<f32>, slope: f32, f: f32) -> f32 {
     let bare = smoothstep(0.45, 0.65, fbm(p / 18.0 + vec2<f32>(5.0, 9.0), 2u, 63u));
     let wet = smoothstep(RIVER_HALF + 0.2, RIVER_HALF + 1.4, river_dist(p));
-    return (1.0 - rockiness(slope)) * (1.0 - 0.5 * bare) * wet * (1.0 - track_wear(p));
+    let oak = (1.0 - 0.95 * tree_bare(p)) * (1.0 - 0.35 * tree_shade(p));
+    return (1.0 - rockiness(slope)) * (1.0 - 0.5 * bare) * wet * (1.0 - track_wear(p)) * oak;
 }
 
 // how tall it grows, 0 (lawn) to 1 (hay meadow): left to itself, mostly tall
@@ -103,7 +104,8 @@ fn tallness(p: vec2<f32>, f: f32) -> f32 {
     let bank = smoothstep(RIVER_HALF + 6.0, RIVER_HALF + 1.5, river_dist(p));
     // shorter along the track's middle, where wheels still pass now and then
     let trod = smoothstep(2.6, 0.8, track_dist(p));
-    return clamp(mix(0.35, 1.0, wild) + 0.3 * bank - 0.6 * trod, 0.0, 1.0) * (1.0 - 0.3 * f);
+    let shade = 0.45 * tree_shade(p);
+    return clamp(mix(0.35, 1.0, wild) + 0.3 * bank - 0.6 * trod - shade, 0.0, 1.0) * (1.0 - 0.3 * f);
 }
 
 // The colour of the grass here, linear. Lush green and yellow-green in drifts,

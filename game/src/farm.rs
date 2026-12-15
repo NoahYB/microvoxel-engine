@@ -32,7 +32,9 @@ use crate::{Look, world_shader};
 
 pub const PAINTED: usize = 4;
 pub const PLAIN: usize = 8;
-pub const KINDS: usize = 9;
+pub const BARK: usize = 9;
+pub const LEAVES: usize = 10;
+pub const KINDS: usize = 11;
 
 pub fn srgb(r: f32, g: f32, b: f32) -> Vec3 {
     Vec3::new(r, g, b).powf(2.2)
@@ -233,6 +235,212 @@ impl Builder {
     }
 
 
+
+    // ---- the oak ------------------------------------------------------------
+
+    /// A tube along a line of (centre, radius): trunk, limb, twig or root.
+    /// Lumpy, with furrows running along it, a flared foot if `flare` is
+    /// set, moss on its upper sides and near the ground.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tube(&mut self, pts: &[(Vec3, f32)], sides: u32, col: Vec3, gnarl: f32, flare: f32, cap: bool) {
+        let n = pts.len();
+        if n < 2 {
+            return;
+        }
+        let ph: Vec<f32> = (0..4).map(|_| self.range(0.0, 6.283)).collect();
+        // furrows: more of them round a thicker stem
+        let k = (pts[0].1 * 10.0).round().clamp(3.0, 15.0);
+        let tan: Vec<Vec3> = (0..n).map(|i| (pts[(i + 1).min(n - 1)].0 - pts[i.saturating_sub(1)].0).normalize_or(Vec3::Y)).collect();
+        let mut x = tan[0].any_orthonormal_vector();
+        let mut s = 0.0;
+        let base_y = pts[0].0.y;
+        let row = sides as usize + 1;
+        let mut grid: Vec<(Vec3, Vec3, f32)> = Vec::with_capacity(n * row);
+        for i in 0..n {
+            if i > 0 {
+                s += pts[i].0.distance(pts[i - 1].0);
+            }
+            let t = tan[i];
+            x = (x - t * x.dot(t)).normalize_or(t.any_orthonormal_vector());
+            let y = t.cross(x);
+            let h = pts[i].0.y - base_y;
+            for j in 0..=sides {
+                let th = std::f32::consts::TAU * j as f32 / sides as f32;
+                let d = x * th.cos() + y * th.sin();
+                let ridge = (k * th + ph[2] + 0.1 * s).sin().abs().sqrt();
+                let lump = 0.5 * (3.0 * th + ph[0] + 0.35 * s).sin() + 0.3 * (2.0 * th + ph[1] - 0.5 * s).sin();
+                let fl = flare * (0.5 + 0.5 * (5.0 * th + ph[3]).cos()).powi(2) * (-h / 1.1).exp();
+                let r = pts[i].1 * (1.0 + gnarl * lump + 0.08 * (ridge - 0.7) + fl);
+                grid.push((pts[i].0 + d * r, d, ridge));
+            }
+        }
+        let moss = srgb(0.30, 0.46, 0.10);
+        let mut verts = Vec::with_capacity(grid.len());
+        for i in 0..n {
+            for j in 0..row {
+                let jp = if j + 1 == row { 1 } else { j + 1 };
+                let jm = if j == 0 { row - 2 } else { j - 1 };
+                let around = grid[i * row + jp].0 - grid[i * row + jm].0;
+                let along = grid[(i + 1).min(n - 1) * row + j].0 - grid[i.saturating_sub(1) * row + j].0;
+                let (p, d, ridge) = grid[i * row + j];
+                // normals from the surface itself, so the furrows catch the light
+                let mut nn = around.cross(along).normalize_or(d);
+                if nn.dot(d) < 0.0 {
+                    nn = -nn;
+                }
+                let above = p.y - terrain::height(p.xz());
+                let mut c = self.tint(col, 0.25) * (0.5 + 0.5 * ridge);
+                let patchy = terrain::vnoise(Vec2::new(p.x + p.y, p.z - p.y) * 0.9, 121) * 0.5 + 0.5;
+                let m = (0.7 * smoothstep(0.45, 0.9, nn.y) + 0.4 * (1.0 - smoothstep(0.0, 0.9, above))) * smoothstep(0.25, 0.7, patchy);
+                c = c.lerp(self.tint(moss, 0.4) * (0.7 + 0.3 * ridge), m.min(0.75));
+                verts.push((p, nn, c));
+            }
+        }
+        let g = &mut self.geo[BARK];
+        let b0 = g.pos.len() as u32;
+        for (p, nn, c) in verts {
+            g.pos.push(p);
+            g.nrm.push(nn);
+            g.col.push(c);
+        }
+        for i in 0..n - 1 {
+            for j in 0..sides as usize {
+                let a = b0 + (i * row + j) as u32;
+                let b = a + row as u32;
+                g.idx.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        if cap {
+            // the broken or sawn end: pale, split wood
+            let (end, t) = (pts[n - 1].0, tan[n - 1]);
+            let wood = srgb(0.56, 0.47, 0.35);
+            for j in 0..sides as usize {
+                let (a, b) = (grid[(n - 1) * row + j].0, grid[(n - 1) * row + j + 1].0);
+                g.tri([end + t * pts[n - 1].1 * 0.15, a, b], t, wood);
+            }
+        }
+    }
+
+    /// One limb of the oak and all that grows from it. Each step it wanders
+    /// (oak limbs go in zigzags), sags under its own weight mid-way and turns
+    /// up toward the light at the end; it keeps spreading away from `hub`.
+    #[allow(clippy::too_many_arguments)]
+    fn limb(&mut self, start: Vec3, dir: Vec3, len: f32, r: f32, depth: u32, hub: Vec2, col: Vec3, tips: &mut Vec<(Vec3, f32)>) {
+        let n = ((len / 1.1).ceil() as usize).clamp(3, 12);
+        let step = len / n as f32;
+        let (mut p, mut d) = (start, dir);
+        let mut pts = vec![(p, r)];
+        let mut kids = vec![];
+        let flat = 1.0 - d.y.abs();
+        for k in 1..=n {
+            let t = k as f32 / n as f32;
+            let j = Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 0.5;
+            let out = (p.xz() - hub).normalize_or(d.xz().normalize_or(Vec2::X));
+            let lift = (-0.12 + 0.32 * t) * flat;
+            d = (d + j + Vec3::new(out.x, 0.0, out.y) * 0.12 + Vec3::Y * lift).normalize();
+            p += d * step;
+            // never down into the grass
+            p.y = p.y.max(terrain::height(p.xz()) + 2.6);
+            let rr = r * (1.0 - 0.68 * t);
+            pts.push((p, rr));
+            if depth > 0 && k < n && k * 4 >= n && self.rnd() < 0.6 {
+                kids.push((p, d, rr, 1.0 - t));
+            }
+        }
+        let sides = if r > 0.4 { 18 } else if r > 0.15 { 9 } else { 6 };
+        self.tube(&pts, sides, col, 0.05 + 0.03 * depth as f32, 0.0, false);
+        for (q, pd, rr, rest) in kids {
+            let axis = pd.cross(Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5)).normalize_or(pd.any_orthonormal_vector());
+            let mut cd = Quat::from_axis_angle(axis, self.range(0.5, 1.05)) * pd;
+            cd.y = cd.y.max(-0.2);
+            let cl = len * self.range(0.45, 0.62) * (0.55 + 0.45 * rest);
+            self.limb(q, cd.normalize(), cl, rr * 0.72, depth - 1, hub, col, tips);
+        }
+        if depth <= 1 {
+            tips.push((p, if depth == 0 { 1.0 } else { 1.25 }));
+            // and leaves along the last of it
+            if n >= 3 {
+                tips.push((pts[n - 2].0, 0.8));
+            }
+        }
+    }
+
+    /// A great old oak, centuries in the field: a short vast bole on flared
+    /// roots, limbs thrown out wide and low, and a crown thirty-odd metres across.
+    pub fn oak(&mut self, at: Vec2) -> Tree {
+        let gy = terrain::height(at);
+        let base = Vec3::new(at.x, gy - 0.5, at.y);
+        let bark = srgb(0.40, 0.36, 0.31);
+        let lean = Vec3::new(0.07, 1.0, -0.05).normalize();
+        let trunk = 1.45;
+        let bole: Vec<(Vec3, f32)> = [0.0f32, 0.3, 0.7, 1.2, 1.8, 2.5, 3.2, 4.0, 4.8]
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                let wob = if i == 0 { Vec3::ZERO } else { Vec3::new(self.range(-0.1, 0.1), 0.0, self.range(-0.1, 0.1)) };
+                (base + lean * h + wob, trunk * (1.0 - 0.05 * h))
+            })
+            .collect();
+        self.tube(&bole, 54, bark, 0.09, 0.6, true);
+        // roots heaving up out of the ground
+        for i in 0..8 {
+            let a = (i as f32 + self.range(-0.3, 0.3)) / 8.0 * std::f32::consts::TAU;
+            let dir = Vec2::new(a.cos(), a.sin());
+            let side = Vec2::new(-dir.y, dir.x);
+            let reach = self.range(2.5, 5.0);
+            let pts: Vec<(Vec3, f32)> = (0..6)
+                .map(|k| {
+                    let t = k as f32 / 5.0;
+                    let q = at + dir * (trunk * 0.6 + reach * t) + side * self.range(-0.25, 0.25);
+                    let y = terrain::height(q) + 1.0 * (1.0 - t).powi(2) - 0.18 - 0.3 * t;
+                    (Vec3::new(q.x, y, q.y), 0.6 * (1.0 - 0.8 * t))
+                })
+                .collect();
+            self.tube(&pts, 12, bark, 0.12, 0.0, false);
+        }
+        // the limbs: most thrown out wide and low, a few climbing
+        let mut tips = vec![];
+        let limbs = 7;
+        for i in 0..limbs {
+            let a = (i as f32 + self.range(-0.3, 0.3)) / limbs as f32 * std::f32::consts::TAU;
+            let rise = if i % 3 == 0 { self.range(0.8, 1.05) } else { self.range(0.22, 0.45) };
+            let dir = Vec3::new(a.cos() * rise.cos(), rise.sin(), a.sin() * rise.cos());
+            let start = base + lean * self.range(3.0, 4.4) + Vec3::new(dir.x, 0.0, dir.z) * 0.4;
+            let len = if rise > 0.7 { self.range(8.0, 10.0) } else { self.range(10.5, 13.5) };
+            let r = self.range(0.6, 0.78);
+            self.limb(start, dir, len, r, 3, at, bark, &mut tips);
+        }
+        // one lost long ago, a broken stump of it left
+        let a = self.range(0.0, 6.283);
+        let d = Vec3::new(a.cos() * 0.8, 0.6, a.sin() * 0.8).normalize();
+        let s0 = base + lean * 2.6 + d * 0.8;
+        self.tube(&[(s0, 0.55), (s0 + d * 1.2, 0.5), (s0 + d * 2.1 + Vec3::Y * 0.1, 0.46)], 16, bark, 0.08, 0.0, true);
+
+        // the crown: a clump of leaves at every twig, shaded as one great mass
+        let n = tips.len() as f32;
+        let centre = tips.iter().fold(Vec3::ZERO, |s, t| s + t.0) / n;
+        let mass = Vec3::new(at.x, centre.y - 3.0, at.y);
+        let top = tips.iter().map(|t| t.0.y).fold(f32::MIN, f32::max);
+        let (dark, mid, light) = (srgb(0.13, 0.33, 0.07), srgb(0.24, 0.46, 0.10), srgb(0.42, 0.60, 0.13));
+        let mut crown = 0.0f32;
+        for (p, size) in tips {
+            let up = ((p.y - gy) / (top - gy)).clamp(0.0, 1.0);
+            let mut c = if up > 0.6 { mid.lerp(light, (up - 0.6) / 0.4) } else { dark.lerp(mid, up / 0.6) };
+            c = self.tint(c, 0.35);
+            let s = self.range(1.1, 1.6) * size;
+            let at_ = p + Vec3::Y * 0.3;
+            self.blob(LEAVES, at_, Vec3::new(s, s * 0.72, s), 14, 9, c, mass, 0.3, 0.5);
+            for _ in 0..2 {
+                let off = Vec3::new(self.range(-1.0, 1.0), self.range(-0.3, 0.7), self.range(-1.0, 1.0)) * s * 0.85;
+                let c2 = self.tint(c, 0.3);
+                let k = self.range(0.5, 0.75);
+                self.blob(LEAVES, at_ + off, Vec3::new(s, s * 0.7, s) * k, 11, 7, c2, mass, 0.3, 0.5);
+            }
+            crown = crown.max(p.xz().distance(at) + s);
+        }
+        Tree { at, trunk: trunk * 1.2, crown }
+    }
+
     // ---- fences -----------------------------------------------------------
 
     /// A white board fence along a line of points: posts every couple of
@@ -299,9 +507,19 @@ impl Builder {
 // The farm
 // ---------------------------------------------------------------------------
 
+/// A tree, for what goes on round its foot and under it.
+pub struct Tree {
+    pub at: Vec2,
+    /// the trunk's radius at the ground, flare and all
+    pub trunk: f32,
+    /// how far the crown reaches
+    pub crown: f32,
+}
+
 pub struct Farm {
     geo: Vec<Geo>,
     tracks: Vec<Vec<Vec2>>,
+    pub trees: Vec<Tree>,
 }
 
 pub fn farm() -> &'static Farm {
@@ -331,13 +549,17 @@ impl Farm {
         // and along the track's north side
         b.fence(&[Vec2::new(28.0, -1.8), Vec2::new(60.0, -0.5), Vec2::new(95.0, 1.5)], 0.9);
 
+        // the old oak behind the yard, leaning over its back fence
+        let trees = vec![b.oak(Vec2::new(-5.0, 27.0))];
+
         let tracks = vec![vec![Vec2::new(240.0, 14.0), Vec2::new(120.0, 8.0), Vec2::new(60.0, 3.5), Vec2::new(25.0, 1.4), Vec2::new(6.0, 0.6), Vec2::new(2.2, 0.6)]];
-        Farm { geo: b.geo, tracks }
+        Farm { geo: b.geo, tracks, trees }
     }
 
-    /// Is this spot on the track (no rocks there)?
+    /// Is this spot on the track or at a tree's foot (no rocks there)?
     pub fn occupied(&self, p: Vec2) -> bool {
         self.tracks.iter().any(|t| t.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 3.0))
+            || self.trees.iter().any(|t| p.distance(t.at) < t.trunk + 4.0)
     }
 
     /// The farm, as WGSL functions for the GPU's side of the world.
@@ -350,8 +572,24 @@ impl Farm {
             }
         }
         s += "    return d;\n}\n";
+        // bare earth round a tree's foot, trodden by beasts sheltering there
+        s += "fn tree_bare(p: vec2<f32>) -> f32 {\n    var b = 0.0;\n";
+        for t in &self.trees {
+            let _ = writeln!(s, "    b = max(b, 1.0 - smoothstep({:.2}, {:.2}, distance(p, {}) + 1.2 * vnoise(p * 0.6, 120u)));", t.trunk + 0.5, t.trunk + 4.5, v2(t.at));
+        }
+        s += "    return b;\n}\n";
+        // the deep shade under a crown, where grass grows thin and short
+        s += "fn tree_shade(p: vec2<f32>) -> f32 {\n    var d = 0.0;\n";
+        for t in &self.trees {
+            let _ = writeln!(s, "    d = max(d, smoothstep({:.2}, {:.2}, distance(p, {})));", t.crown, t.crown * 0.5, v2(t.at));
+        }
+        s += "    return d;\n}\n";
         s
     }
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    terrain::smoothstep(e0, e1, x)
 }
 
 pub fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {

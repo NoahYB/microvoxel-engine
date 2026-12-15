@@ -163,6 +163,29 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if n.y > 0.6 {
             c = mix(c, srgb(vec3<f32>(0.35, 0.42, 0.15)), 0.5 * smoothstep(0.0, 0.4, fbm(p.xz * 2.0, 2u, 102u)));
         }
+    } else if kind == 9 {
+        // BARK: fine cracks over the furrows (built into the shape), lichen in pale patches
+        let q = p * 3.5;
+        let m = (vnoise(q.xy, 110u) + vnoise(q.yz, 111u) + vnoise(q.zx, 112u)) / 3.0;
+        c *= 0.85 + 0.4 * m * fade;
+        let crack = hash2(vec2<i32>(floor(p.xz * 9.0 + p.y * 2.0)), 113u);
+        c *= 1.0 - 0.3 * step(0.8, crack) * fade;
+        let lichen = smoothstep(0.35, 0.6, fbm(vec2<f32>(p.x + p.y * 0.8, p.z - p.y * 0.6) * 1.4, 3u, 114u));
+        c = mix(c, srgb(vec3<f32>(0.66, 0.70, 0.52)) * (0.85 + 0.3 * m), lichen * 0.45);
+        rough = 0.95;
+    } else if kind == 10 {
+        // LEAVES: dappled light and dark through the clumps, glints off single leaves
+        let q = p * 1.7;
+        let m = 0.5 * (vnoise(q.xz + vec2<f32>(q.y * 0.7, 0.0), 115u) + vnoise(q.zy * 1.3, 116u));
+        c *= 0.62 + 0.55 * (m * 0.5 + 0.5);
+        // single leaves catching the light: small soft dabs, not hard cells
+        let r = p * 5.0;
+        let h1 = vnoise(r.xz + vec2<f32>(r.y * 0.61, 0.0), 117u);
+        let h2 = vnoise(r.zy + vec2<f32>(0.0, r.x * 0.53), 118u);
+        let h3 = vnoise(r.yx + vec2<f32>(r.z * 0.47, 0.0), 119u);
+        c *= 1.0 + 0.22 * h1 * fade;
+        pbr.N = normalize(pbr.N + 0.45 * fade * vec3<f32>(h1, h2, h3));
+        rough = 0.6;
     } else {
         rough = 0.8;
     }

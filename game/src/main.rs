@@ -259,6 +259,14 @@ fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut T
         if xz.length() > BOUNDS {
             xz = xz.normalize() * BOUNDS;
         }
+        // no walking through tree trunks
+        for tree in &farm::farm().trees {
+            let d = xz - tree.at;
+            let min = tree.trunk + 0.35;
+            if d.length() < min {
+                xz = tree.at + d.normalize_or(Vec2::X) * min;
+            }
+        }
         let target = ground(Vec3::new(xz.x, 0.0, xz.y));
         let y = t.translation.y + (target - t.translation.y) * (1.0 - (-14.0 * dt).exp());
         t.translation = Vec3::new(xz.x, y, xz.y);
@@ -344,6 +352,10 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "flowers", eye: on_ground(-4.0, -9.0, 1.5), at: on_ground(-9.0, -5.0, 1.6) },
         // the river
         View { name: "river", eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
+        // the old oak, over the back fence
+        View { name: "oak", eye: on_ground(9.0, 3.0, EYE), at: on_ground(-5.0, 27.0, 7.0) },
+        // under it, by its trunk
+        View { name: "under", eye: on_ground(3.0, 17.0, EYE), at: on_ground(-5.0, 27.0, 3.0) },
         // the yard from the air
         View { name: "aerial", eye: on_ground(25.0, 25.0, 22.0), at: on_ground(-8.0, -4.0, 0.0) },
     ]
