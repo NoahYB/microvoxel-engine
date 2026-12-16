@@ -147,9 +147,14 @@ fn setup_scene(
     ));
 
     // at the yard gate, looking in
-    let start = Vec2::new(4.0, 0.8);
+    let mut start = Vec2::new(4.0, 0.8);
+    let mut ahead = Vec3::new(-1.0, -0.35, -0.1).normalize();
+    // VILLAGE_START=grove: begin looking down the river at the oaks
+    if std::env::var("VILLAGE_START").is_ok_and(|s| s == "grove") {
+        start = Vec2::new(-14.0, 38.0);
+        ahead = Vec3::new(-0.2, 0.0, 1.0).normalize();
+    }
     let eye = Vec3::new(start.x, terrain::height(start) + EYE, start.y);
-    let ahead = Vec3::new(-1.0, -0.35, -0.1).normalize();
 
     let shot_target = shots_dir().map(|_| {
         let mut target = Image::new_target_texture(SHOT_SIZE.0, SHOT_SIZE.1, TextureFormat::Rgba8UnormSrgb, None);
@@ -327,6 +332,10 @@ fn update_hud(
 ) {
     let dt = diagnostics.delta_secs().max(1e-4);
     *fps = *fps * 0.95 + 0.05 / dt;
+    // VILLAGE_FPSLOG=1: the frame rate in the log every few seconds, to measure by
+    if std::env::var("VILLAGE_FPSLOG").is_ok() && (diagnostics.elapsed_secs() % 3.0) < dt {
+        info!("fps {:.0} ({:.1} ms)", *fps, 1000.0 / fps.max(1.0));
+    }
     let mut s = format!(
         "{}   P style: {}   [ ] size   B bloom: {}   F {}   {:.0} fps",
         if player.flying { "flying" } else { "walking" },

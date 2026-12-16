@@ -105,11 +105,14 @@ pub struct Builder {
     seed: u32,
     /// the size of the tree being built, 1 for a great old oak
     scale: f32,
+    /// each tree's own bark, leaf masses and leaves, kept apart from the
+    /// rest so a tree out of view (or out of a shadow's reach) isn't drawn
+    pub trees: Vec<[Geo; 3]>,
 }
 
 impl Builder {
     pub fn new(seed: u32) -> Self {
-        Builder { geo: vec![Geo::default(); KINDS], seed: pcg(seed ^ 0x5eed_f00d), scale: 1.0 }
+        Builder { geo: vec![Geo::default(); KINDS], seed: pcg(seed ^ 0x5eed_f00d), scale: 1.0, trees: vec![] }
     }
 
     pub fn rnd(&mut self) -> f32 {
@@ -382,7 +385,10 @@ impl Builder {
     /// diamond, facing out more or less, hanging a little, darker deeper in.
     pub fn leaves(&mut self, centre: Vec3, radius: Vec3, colour: Vec3, mass: Vec3) {
         let rm = (radius.x + radius.y + radius.z) / 3.0;
-        let count = (4.0 * std::f32::consts::PI * rm * rm * LEAF_DENSITY) as u32;
+        // younger, smaller trees get fewer, larger leaves: the same cover for less drawing
+        let thin = (0.35 + 0.65 * self.scale).min(1.0);
+        let grow = thin.powf(-0.5);
+        let count = (4.0 * std::f32::consts::PI * rm * rm * LEAF_DENSITY * thin) as u32;
         for _ in 0..count {
             // a direction over the sphere, fewer underneath
             let z = self.range(-1.0, 1.0);
@@ -400,7 +406,7 @@ impl Builder {
             let spin = self.range(0.0, std::f32::consts::TAU);
             let mut dir = Quat::from_axis_angle(face, spin) * t - Vec3::Y * 0.45;
             dir = (dir - face * dir.dot(face)).normalize_or(t);
-            let len = self.range(0.26, 0.4);
+            let len = self.range(0.26, 0.4) * grow;
             let w = len * self.range(0.5, 0.65);
             let side = face.cross(dir);
             // an oval leaf, widest past its middle, folded along the midrib
@@ -520,6 +526,8 @@ impl Builder {
             crown = crown.max(p.xz().distance(at) + s);
         }
         self.scale = 1.0;
+        let parts = [std::mem::take(&mut self.geo[BARK]), std::mem::take(&mut self.geo[LEAVES]), std::mem::take(&mut self.geo[FOLIAGE])];
+        self.trees.push(parts);
         Tree { at, trunk: trunk * 1.2, crown }
     }
 
@@ -631,6 +639,8 @@ pub struct Tree {
 
 pub struct Farm {
     geo: Vec<Geo>,
+    /// each tree's bark, leaf masses and leaves
+    tree_geo: Vec<[Geo; 3]>,
     tracks: Vec<Vec<Vec2>>,
     pub trees: Vec<Tree>,
 }
@@ -667,7 +677,8 @@ impl Farm {
         trees.extend(grove(&mut b));
 
         let tracks = vec![vec![Vec2::new(240.0, 14.0), Vec2::new(120.0, 8.0), Vec2::new(60.0, 3.5), Vec2::new(25.0, 1.4), Vec2::new(6.0, 0.6), Vec2::new(2.2, 0.6)]];
-        Farm { geo: b.geo, tracks, trees }
+        let tree_geo = std::mem::take(&mut b.trees);
+        Farm { geo: b.geo, tree_geo, tracks, trees }
     }
 
     /// Is this spot on the track or at a tree's foot (no rocks there)?
@@ -806,32 +817,50 @@ fn spawn_farm(
     look: Res<Look>,
 ) {
     let farm = farm();
-    for (kind, geo) in farm.geo.iter().enumerate() {
+    let leafy = foliage.add(ExtendedMaterial {
+        base: StandardMaterial {
+            perceptual_roughness: 0.6,
+            reflectance: 0.35,
+            diffuse_transmission: 0.45,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        },
+        extension: Leafy { wind: Vec4::new(0.8, 0.6, 0.32, 0.9) },
+    });
+    let worn: Vec<Handle<Weathered>> = (0..KINDS)
+        .map(|kind| {
+            weathered.add(ExtendedMaterial {
+                base: StandardMaterial { perceptual_roughness: 0.9, reflectance: 0.3, ..default() },
+                extension: Wear { kind: Vec4::new(kind as f32, 0.0, 0.0, 0.0) },
+            })
+        })
+        .collect();
+    let mut spawn = |commands: &mut Commands, kind: usize, geo: &Geo| {
         if geo.idx.is_empty() {
-            continue;
+            return;
         }
+        let mesh = Mesh3d(meshes.add(geo.mesh()));
         if kind == FOLIAGE {
-            info!("foliage: {} leaves", geo.idx.len() / 12);
-            let material = foliage.add(ExtendedMaterial {
-                base: StandardMaterial {
-                    perceptual_roughness: 0.6,
-                    reflectance: 0.35,
-                    diffuse_transmission: 0.45,
-                    double_sided: true,
-                    cull_mode: None,
-                    ..default()
-                },
-                extension: Leafy { wind: Vec4::new(0.8, 0.6, 0.32, 0.9) },
-            });
-            commands.spawn((Mesh3d(meshes.add(geo.mesh())), MeshMaterial3d(material), Transform::default()));
-            continue;
+            // single leaves cast no shadow of their own: the leaf masses
+            // inside the crown cast it for them, at a tiny fraction of the cost
+            commands.spawn((mesh, MeshMaterial3d(leafy.clone()), Transform::default(), NotShadowCaster));
+        } else {
+            commands.spawn((mesh, MeshMaterial3d(worn[kind].clone()), Transform::default()));
         }
-        let material = weathered.add(ExtendedMaterial {
-            base: StandardMaterial { perceptual_roughness: 0.9, reflectance: 0.3, ..default() },
-            extension: Wear { kind: Vec4::new(kind as f32, 0.0, 0.0, 0.0) },
-        });
-        commands.spawn((Mesh3d(meshes.add(geo.mesh())), MeshMaterial3d(material), Transform::default()));
+    };
+    for (kind, geo) in farm.geo.iter().enumerate() {
+        spawn(&mut commands, kind, geo);
     }
+    // each tree on its own, so those out of view aren't drawn
+    let mut leaves = 0;
+    for parts in &farm.tree_geo {
+        for (kind, geo) in [BARK, LEAVES, FOLIAGE].into_iter().zip(parts) {
+            spawn(&mut commands, kind, geo);
+        }
+        leaves += parts[2].idx.len() / 12;
+    }
+    info!("foliage: {leaves} leaves on {} trees", farm.tree_geo.len());
     let lin = |c: Color| Vec4::from_array(c.to_linear().to_f32_array());
     let water = waters.add(ExtendedMaterial {
         base: StandardMaterial { perceptual_roughness: 0.06, reflectance: 0.5, ..default() },
