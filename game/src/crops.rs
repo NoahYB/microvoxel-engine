@@ -647,7 +647,7 @@ mod tests {
         f.till(c);
         f.plants.insert(c, Growing { crop: Crop::Radish, age: 1e4 });
         let mut inv = Inventory::default();
-        for _ in 0..crate::items::SLOTS {
+        for _ in 0..crate::items::HOTBAR {
             inv.add(Item::Hoe, 1);
         }
         let (_, got) = f.work(c, &mut inv);

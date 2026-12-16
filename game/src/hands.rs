@@ -263,7 +263,7 @@ fn use_hands(
     mut items: Query<(&mut WorldItem, &Transform)>,
     rig: Query<&GlobalTransform, With<HandRig>>,
 ) {
-    if cursor.grab_mode == CursorGrabMode::None || inv.open || hands.busy() {
+    if cursor.grab_mode == CursorGrabMode::None || hands.busy() {
         return;
     }
     let Some(looks) = looks else { return };
@@ -541,22 +541,6 @@ fn move_hand(
     t.rotation = Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll - 0.3 * r) * Quat::from_rotation_y(hands.sway.x * 2.0);
 }
 
-/// Stacks let go of from the inventory land on the ground in front of you.
-fn drop_from_inventory(mut commands: Commands, mut dropped: ResMut<crate::inventory_ui::Dropped>, looks: Option<Res<ItemLooks>>, cameras: Query<&GlobalTransform, With<Camera3d>>, rig: Query<&GlobalTransform, With<HandRig>>) {
-    if dropped.0.is_empty() {
-        return;
-    }
-    let (Some(looks), Some(cam)) = (looks, cameras.iter().next()) else { return };
-    let ahead = cam.forward().as_vec3().with_y(0.0).normalize_or(Vec3::X);
-    let from = rig.iter().next().map(|g| g.translation()).unwrap_or(cam.translation());
-    for (k, stack) in dropped.0.drain(..).enumerate() {
-        let p = cam.translation().xz() + ahead.xz() * (1.3 + 0.2 * k as f32) + Vec2::new(rnd() - 0.5, rnd() - 0.5) * 0.3;
-        let at = Vec3::new(p.x, terrain::height(p), p.y);
-        let e = spawn_world_item(&mut commands, &looks, stack, at, rnd() * std::f32::consts::TAU);
-        commands.entity(e).insert(Dropping { t: 0.0, from });
-    }
-}
-
 /// Things picked up fly into your hands; things put down drop from them.
 fn fly_items(mut commands: Commands, time: Res<Time>, cameras: Query<&GlobalTransform, With<Camera3d>>, mut fly: Query<(Entity, &mut Fly, &mut Transform), Without<Dropping>>, mut drop: Query<(Entity, &mut Dropping, &WorldItem, &mut Transform), Without<Fly>>) {
     let Some(cam) = cameras.iter().next() else { return };
@@ -758,7 +742,7 @@ impl Plugin for HandsPlugin {
         app.init_resource::<Aim>()
             .init_resource::<Hands>()
             .add_systems(Startup, setup_fx)
-            .add_systems(Update, (spawn_rig, aim, use_hands, run_motion, move_hand, drop_from_inventory, fly_items, fly_bits).chain());
+            .add_systems(Update, (spawn_rig, aim, use_hands, run_motion, move_hand, fly_items, fly_bits).chain());
         if std::env::var("VILLAGE_AUTODIG").is_ok() {
             app.add_systems(Update, autodig.before(run_motion));
         }

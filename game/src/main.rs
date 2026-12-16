@@ -7,7 +7,7 @@
 //!   P ............ cycle the paint style (clean, pixels, dots)
 //!   [ / ] ........ smaller / larger pixels or dots
 //!   B ............ cycle the bloom (off, soft, strong)
-//!   1-9 / wheel .. pick a hotbar slot     E / Tab ... the inventory
+//!   1-9 / wheel .. pick a hotbar slot
 //!   click ........ dig, sow, harvest or pick up where you look
 //!   Q ............ put down what you hold (Ctrl+Q all of it)
 //!   T (hold) ..... let time pass quickly
@@ -127,7 +127,7 @@ fn main() {
         ))
         .add_systems(Startup, (terrain::setup_assets, setup_scene))
         .add_systems(Update, apply_brush)
-        .add_systems(Update, (look_around, walk, controls.after(inventory_ui::InventoryInput), update_hud).run_if(|| shots_dir().is_none()))
+        .add_systems(Update, (look_around, walk, controls, update_hud).run_if(|| shots_dir().is_none()))
         .add_systems(Update, shots.run_if(|| shots_dir().is_some()))
         .run();
 }
@@ -231,10 +231,7 @@ fn look_around(motion: Res<AccumulatedMouseMotion>, cursor: Single<&CursorOption
     player.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
 }
 
-fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, inv: Res<items::Inventory>, player: Single<(&mut Transform, &Player)>) {
-    if inv.open {
-        return;
-    }
+fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut Transform, &Player)>) {
     let (mut t, player) = player.into_inner();
     let (yaw, _, _) = t.rotation.to_euler(EulerRot::YXZ);
     let fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
@@ -293,13 +290,12 @@ fn controls(
     mut cursor: Single<&mut CursorOptions>,
     mut brush: ResMut<Brush>,
     mut player: Single<&mut Player>,
-    inv: Res<items::Inventory>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
     }
-    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) && !inv.open {
+    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) {
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
     }

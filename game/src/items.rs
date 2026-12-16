@@ -1,6 +1,6 @@
 //! Things you can carry: the hoe, seed pouches, and what you harvest. What you
-//! carry is an `Inventory` of 36 slots, the first nine a hotbar; the selected
-//! hotbar slot is what's in your hand.
+//! carry is an `Inventory` of nine slots, a hotbar; the selected slot is
+//! what's in your hand.
 //!
 //! Things not carried lie about the world as `WorldItem`s: on the old table in
 //! the yard to begin with, and wherever you put things down after.
@@ -66,22 +66,18 @@ impl Stack {
 }
 
 pub const HOTBAR: usize = 9;
-pub const SLOTS: usize = 36;
 
-/// What you carry. Slots 0..9 are the hotbar, 9..36 the pack.
+/// What you carry: nine slots along the bottom of the screen.
 #[derive(Resource)]
 pub struct Inventory {
-    pub slots: [Option<Stack>; SLOTS],
-    /// the hotbar slot in your hand
+    pub slots: [Option<Stack>; HOTBAR],
+    /// the slot in your hand
     pub selected: usize,
-    /// a stack picked up with the mouse, while the inventory is open
-    pub cursor: Option<Stack>,
-    pub open: bool,
 }
 
 impl Default for Inventory {
     fn default() -> Self {
-        Inventory { slots: [None; SLOTS], selected: 0, cursor: None, open: false }
+        Inventory { slots: [None; HOTBAR], selected: 0 }
     }
 }
 
@@ -96,18 +92,18 @@ impl Inventory {
         self.slots.iter().flatten().filter(|s| s.item == item).map(|s| s.count).sum()
     }
 
-    /// Put `n` of an item into the slots in `range`: onto stacks of it first,
-    /// then into empty slots. Returns how many didn't fit.
-    fn insert(&mut self, item: Item, mut n: u32, range: std::ops::Range<usize>) -> u32 {
+    /// Pick up `n` of an item: onto stacks of it first, then into empty
+    /// slots. Returns how many didn't fit.
+    pub fn add(&mut self, item: Item, mut n: u32) -> u32 {
         let max = item.max_stack();
-        for s in self.slots[range.clone()].iter_mut().flatten() {
+        for s in self.slots.iter_mut().flatten() {
             if s.item == item && n > 0 {
                 let k = (max - s.count.min(max)).min(n);
                 s.count += k;
                 n -= k;
             }
         }
-        for s in self.slots[range].iter_mut() {
+        for s in self.slots.iter_mut() {
             if n == 0 {
                 break;
             }
@@ -118,21 +114,6 @@ impl Inventory {
             }
         }
         n
-    }
-
-    /// Pick up `n` of an item: hotbar first, then the pack. Returns how many didn't fit.
-    pub fn add(&mut self, item: Item, n: u32) -> u32 {
-        // onto existing stacks anywhere before filling new slots
-        let max = item.max_stack();
-        let mut n = n;
-        for s in self.slots.iter_mut().flatten() {
-            if s.item == item && n > 0 {
-                let k = (max - s.count.min(max)).min(n);
-                s.count += k;
-                n -= k;
-            }
-        }
-        self.insert(item, n, 0..SLOTS)
     }
 
     /// Take up to `n` from the stack in your hand.
@@ -146,63 +127,6 @@ impl Inventory {
             *slot = None;
         }
         Some(out)
-    }
-
-    /// A click on a slot with the inventory open, as in the usual block games:
-    /// left picks up, puts down, merges or swaps whole stacks; right takes half
-    /// or puts down one.
-    pub fn click(&mut self, i: usize, right: bool) {
-        let slot = self.slots[i];
-        match (self.cursor, slot, right) {
-            (None, None, _) => {}
-            (None, Some(s), false) => {
-                self.cursor = Some(s);
-                self.slots[i] = None;
-            }
-            (None, Some(s), true) => {
-                let take = s.count.div_ceil(2);
-                self.cursor = Some(Stack::new(s.item, take));
-                self.slots[i] = (s.count > take).then(|| Stack::new(s.item, s.count - take));
-            }
-            (Some(c), None, false) => {
-                self.slots[i] = Some(c);
-                self.cursor = None;
-            }
-            (Some(c), None, true) => {
-                self.slots[i] = Some(Stack::new(c.item, 1));
-                self.cursor = (c.count > 1).then(|| Stack::new(c.item, c.count - 1));
-            }
-            (Some(c), Some(s), right) if c.item == s.item => {
-                let room = c.item.max_stack().saturating_sub(s.count);
-                let k = if right { 1.min(c.count) } else { c.count }.min(room);
-                self.slots[i] = Some(Stack::new(s.item, s.count + k));
-                self.cursor = (c.count > k).then(|| Stack::new(c.item, c.count - k));
-            }
-            (Some(c), Some(s), _) => {
-                self.slots[i] = Some(c);
-                self.cursor = Some(s);
-            }
-        }
-    }
-
-    /// Shift-click: send a stack between the hotbar and the pack.
-    pub fn quick_move(&mut self, i: usize) {
-        let Some(s) = self.slots[i] else { return };
-        self.slots[i] = None;
-        let to = if i < HOTBAR { HOTBAR..SLOTS } else { 0..HOTBAR };
-        let left = self.insert(s.item, s.count, to);
-        if left > 0 {
-            self.slots[i] = Some(Stack::new(s.item, left));
-        }
-    }
-
-    /// Close the inventory, putting back whatever's on the mouse. Returns
-    /// anything that wouldn't fit.
-    pub fn close(&mut self) -> Option<Stack> {
-        self.open = false;
-        let c = self.cursor.take()?;
-        let left = self.add(c.item, c.count);
-        (left > 0).then(|| Stack::new(c.item, left))
     }
 }
 
@@ -546,48 +470,10 @@ mod tests {
     #[test]
     fn full_pack_hands_back_the_rest() {
         let mut inv = Inventory::default();
-        for _ in 0..SLOTS {
+        for _ in 0..HOTBAR {
             inv.add(Item::Hoe, 1);
         }
         assert_eq!(inv.add(Item::Produce(Crop::Radish), 3), 3);
-    }
-
-    #[test]
-    fn mouse_moves_stacks() {
-        let mut inv = Inventory::default();
-        inv.add(Item::Seeds(Crop::Sunflower), 9);
-        inv.add(Item::Hoe, 1);
-        // right-click takes half, rounded up
-        inv.click(0, true);
-        assert_eq!(inv.cursor, Some(Stack::new(Item::Seeds(Crop::Sunflower), 5)));
-        assert_eq!(inv.slots[0].unwrap().count, 4);
-        // right-click on an empty slot puts down one
-        inv.click(20, true);
-        assert_eq!(inv.slots[20].unwrap().count, 1);
-        assert_eq!(inv.cursor.unwrap().count, 4);
-        // left-click on the same kind merges
-        inv.click(0, false);
-        assert_eq!(inv.slots[0].unwrap().count, 8);
-        assert_eq!(inv.cursor, None);
-        // pick up the hoe and swap it with the seeds
-        inv.click(1, false);
-        inv.click(0, false);
-        assert_eq!(inv.slots[0].unwrap().item, Item::Hoe);
-        assert_eq!(inv.cursor.unwrap().item, Item::Seeds(Crop::Sunflower));
-        // closing puts the mouse's stack back
-        assert_eq!(inv.close(), None);
-        assert_eq!(inv.count(Item::Seeds(Crop::Sunflower)), 9);
-    }
-
-    #[test]
-    fn shift_click_crosses_over() {
-        let mut inv = Inventory::default();
-        inv.add(Item::Hoe, 1);
-        inv.quick_move(0);
-        assert!(inv.slots[0].is_none());
-        assert_eq!(inv.slots[HOTBAR].unwrap().item, Item::Hoe);
-        inv.quick_move(HOTBAR);
-        assert_eq!(inv.slots[0].unwrap().item, Item::Hoe);
     }
 
     #[test]

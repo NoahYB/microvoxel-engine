@@ -1,13 +1,8 @@
-//! The inventory on screen, in the block-game way: a hotbar of nine slots
-//! along the bottom, the one in your hand framed, and with E the whole pack
-//! laid out over the world, its stacks moved about with the mouse.
+//! The inventory on screen: a hotbar of nine slots along the bottom, the one
+//! in your hand framed.
 //!
 //! Controls
 //!   1 - 9 / wheel .. pick a hotbar slot
-//!   E / Tab ........ open and close the inventory
-//!   in it: click picks up / puts down / swaps a stack; right-click takes
-//!   half or puts down one; Shift+click sends a stack between the hotbar and
-//!   the pack; click outside the panel with a stack to drop it
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -15,12 +10,11 @@ use bevy::{
     input::mouse::AccumulatedMouseScroll,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    ui::UiGlobalTransform,
-    window::{CursorGrabMode, CursorOptions, PrimaryWindow},
+    window::{CursorGrabMode, CursorOptions},
 };
 
 use crate::hands::Aim;
-use crate::items::{HOTBAR, Inventory, Item, Stack};
+use crate::items::{HOTBAR, Inventory, Item};
 
 // ---------------------------------------------------------------------------
 // Icons: little pictures, one pixel to a character
@@ -163,33 +157,15 @@ struct Icons(Vec<Handle<Image>>);
 
 const SLOT: f32 = 46.0;
 const ICON: f32 = 32.0;
-/// The slot index the stack on the mouse is drawn by.
-const ON_MOUSE: usize = usize::MAX;
 
 #[derive(Component)]
-struct SlotBox {
-    index: usize,
-    /// in the open inventory (true) or the hotbar along the bottom
-    screen: bool,
-}
+struct SlotBox(usize);
 
 #[derive(Component)]
 struct SlotIcon(usize);
 
 #[derive(Component)]
 struct SlotCount(usize);
-
-#[derive(Component)]
-struct Screen;
-
-#[derive(Component)]
-struct Panel;
-
-#[derive(Component)]
-struct OnMouse;
-
-#[derive(Component)]
-struct Tooltip;
 
 #[derive(Component)]
 struct HintText;
@@ -204,10 +180,6 @@ struct NameFlash {
     t: f32,
 }
 
-/// Stacks let go of from the inventory, to be dropped in front of you.
-#[derive(Resource, Default)]
-pub struct Dropped(pub Vec<Stack>);
-
 fn text(s: &str, size: f32, colour: Color) -> impl Bundle {
     (Text::new(s), TextFont { font_size: FontSize::Px(size), ..default() }, TextColor(colour), TextShadow::default())
 }
@@ -221,32 +193,24 @@ fn slot_contents(p: &mut ChildSpawnerCommands, index: usize, icons: &Icons) {
     ));
 }
 
-fn spawn_slot(p: &mut ChildSpawnerCommands, index: usize, screen: bool, icons: &Icons) {
-    let (bg, border) = if screen {
-        // sunk into the panel: dark above and to the left, light below and right
-        let dark = Color::srgb(0.24, 0.22, 0.20);
-        let light = Color::srgb(0.98, 0.96, 0.92);
-        (Color::srgb(0.55, 0.52, 0.48), BorderColor { top: dark, left: dark, bottom: light, right: light })
-    } else {
-        (Color::srgba(0.07, 0.06, 0.05, 0.55), BorderColor::all(Color::srgba(0.30, 0.27, 0.24, 0.8)))
-    };
+fn spawn_slot(p: &mut ChildSpawnerCommands, index: usize, icons: &Icons) {
     p.spawn((
-        SlotBox { index, screen },
+        SlotBox(index),
         Node {
             width: px(SLOT),
             height: px(SLOT),
-            border: UiRect::all(px(if screen { 2.0 } else { 3.0 })),
+            border: UiRect::all(px(3)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             ..default()
         },
-        BackgroundColor(bg),
-        border,
+        BackgroundColor(Color::srgba(0.07, 0.06, 0.05, 0.55)),
+        BorderColor::all(Color::srgba(0.30, 0.27, 0.24, 0.8)),
     ))
     .with_children(|p| slot_contents(p, index, icons));
 }
 
-fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>, open: Option<Res<StartOpen>>) {
+fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let icons = Icons(Item::ALL.iter().map(|i| images.add(icon_image(*i))).collect());
 
     // the crosshair
@@ -275,70 +239,11 @@ fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>, open: Opt
             ))
             .with_children(|p| {
                 for i in 0..HOTBAR {
-                    spawn_slot(p, i, false, &icons);
+                    spawn_slot(p, i, &icons);
                 }
             });
         });
 
-    // the inventory, over a dimmed world
-    let shown = open.is_some();
-    commands
-        .spawn((
-            Screen,
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                display: if shown { Display::Flex } else { Display::None },
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
-            GlobalZIndex(10),
-        ))
-        .with_children(|p| {
-            let light = Color::srgb(1.0, 0.99, 0.95);
-            let dark = Color::srgb(0.33, 0.31, 0.28);
-            p.spawn((
-                Panel,
-                Node { flex_direction: FlexDirection::Column, padding: UiRect::all(px(14)), border: UiRect::all(px(4)), row_gap: px(4), ..default() },
-                BackgroundColor(Color::srgb(0.78, 0.75, 0.70)),
-                BorderColor { top: light, left: light, bottom: dark, right: dark },
-            ))
-            .with_children(|p| {
-                p.spawn((Text::new("Inventory"), TextFont { font_size: FontSize::Px(18.0), ..default() }, TextColor(Color::srgb(0.25, 0.23, 0.21)), Node { margin: UiRect::bottom(px(6)), ..default() }));
-                for row in 0..3 {
-                    p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|p| {
-                        for col in 0..HOTBAR {
-                            spawn_slot(p, HOTBAR + row * HOTBAR + col, true, &icons);
-                        }
-                    });
-                }
-                p.spawn(Node { flex_direction: FlexDirection::Row, margin: UiRect::top(px(12)), ..default() }).with_children(|p| {
-                    for i in 0..HOTBAR {
-                        spawn_slot(p, i, true, &icons);
-                    }
-                });
-            });
-        });
-
-    // the stack on the mouse, and the name of what's under it
-    commands
-        .spawn((
-            OnMouse,
-            Node { position_type: PositionType::Absolute, width: px(SLOT), height: px(SLOT), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
-            GlobalZIndex(20),
-        ))
-        .with_children(|p| slot_contents(p, ON_MOUSE, &icons));
-    commands.spawn((
-        Tooltip,
-        text("", 16.0, Color::WHITE),
-        Node { position_type: PositionType::Absolute, padding: UiRect::axes(px(6), px(3)), ..default() },
-        BackgroundColor(Color::srgba(0.10, 0.04, 0.14, 0.9)),
-        GlobalZIndex(30),
-        Visibility::Hidden,
-    ));
     commands.insert_resource(icons);
 }
 
@@ -350,9 +255,8 @@ fn refresh_slots(inv: Res<Inventory>, icons: Res<Icons>, mut slot_icons: Query<(
     if !inv.is_changed() {
         return;
     }
-    let stack_at = |i: usize| if i == ON_MOUSE { inv.cursor } else { inv.slots[i] };
     for (s, mut img, mut vis) in &mut slot_icons {
-        match stack_at(s.0) {
+        match inv.slots[s.0] {
             Some(st) => {
                 img.image = icons.0[st.item.index()].clone();
                 *vis = Visibility::Inherited;
@@ -361,13 +265,11 @@ fn refresh_slots(inv: Res<Inventory>, icons: Res<Icons>, mut slot_icons: Query<(
         }
     }
     for (s, mut t) in &mut counts {
-        let n = stack_at(s.0).map(|s| s.count).unwrap_or(0);
+        let n = inv.slots[s.0].map(|s| s.count).unwrap_or(0);
         t.0 = if n > 1 { n.to_string() } else { String::new() };
     }
     for (b, mut border) in &mut boxes {
-        if !b.screen {
-            *border = if b.index == inv.selected { BorderColor::all(Color::srgb(1.0, 0.97, 0.86)) } else { BorderColor::all(Color::srgba(0.30, 0.27, 0.24, 0.8)) };
-        }
+        *border = if b.0 == inv.selected { BorderColor::all(Color::srgb(1.0, 0.97, 0.86)) } else { BorderColor::all(Color::srgba(0.30, 0.27, 0.24, 0.8)) };
     }
 }
 
@@ -379,137 +281,28 @@ fn refresh_text(time: Res<Time>, inv: Res<Inventory>, aim: Option<Res<Aim>>, mut
     }
     flash.t += time.delta_secs();
     let (mut name_text, mut name_colour, mut shadow) = name.into_inner();
-    let a = if inv.open { 0.0 } else { (1.0 - (flash.t - 1.5) / 0.6).clamp(0.0, 1.0) };
+    let a = (1.0 - (flash.t - 1.5) / 0.6).clamp(0.0, 1.0);
     name_text.0 = held.map(|i| i.name().to_string()).unwrap_or_default();
     name_colour.0 = Color::srgba(1.0, 1.0, 1.0, a);
     shadow.color = Color::srgba(0.0, 0.0, 0.0, 0.8 * a);
-    let want = if inv.open { String::new() } else { aim.map(|a| a.hint.clone()).unwrap_or_default() };
+    let want = aim.map(|a| a.hint.clone()).unwrap_or_default();
     if hint.0 != want {
         hint.0 = want;
     }
 }
 
-/// The slot under the mouse, in the open inventory.
-fn slot_under(window: &Window, slots: &Query<(&SlotBox, &ComputedNode, &UiGlobalTransform, &mut BackgroundColor)>) -> Option<usize> {
-    let p = window.physical_cursor_position()?;
-    slots.iter().find(|(b, node, t, _)| b.screen && node.contains_point(**t, p)).map(|(b, ..)| b.index)
-}
-
-/// Hotbar picks, opening and closing, and moving stacks with the mouse.
-#[allow(clippy::too_many_arguments)]
-fn inventory_input(
-    mut keys: ResMut<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    scroll: Res<AccumulatedMouseScroll>,
-    mut inv: ResMut<Inventory>,
-    mut dropped: ResMut<Dropped>,
-    cursor: Single<&mut CursorOptions>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut slots: Query<(&SlotBox, &ComputedNode, &UiGlobalTransform, &mut BackgroundColor)>,
-    panel: Single<(&ComputedNode, &UiGlobalTransform), With<Panel>>,
-    mut screen: Single<&mut Node, With<Screen>>,
-    mut on_mouse: Single<&mut Node, (With<OnMouse>, Without<Screen>, Without<Tooltip>)>,
-    tooltip: Single<(&mut Node, &mut Text, &mut Visibility), (With<Tooltip>, Without<Screen>, Without<OnMouse>)>,
-) {
-    let mut cursor = cursor.into_inner();
-    let toggle = keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::Tab);
-    if !inv.open {
-        for (i, k) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].into_iter().enumerate() {
-            if keys.just_pressed(k) {
-                inv.selected = i;
-            }
-        }
-        if scroll.delta.y.abs() > 0.0 && cursor.grab_mode != CursorGrabMode::None {
-            let step = if scroll.delta.y > 0.0 { HOTBAR - 1 } else { 1 };
-            inv.selected = (inv.selected + step) % HOTBAR;
-        }
-        if toggle {
-            inv.open = true;
-            cursor.grab_mode = CursorGrabMode::None;
-            cursor.visible = true;
-            screen.display = Display::Flex;
-        }
-        let (_, _, mut vis) = tooltip.into_inner();
-        *vis = Visibility::Hidden;
-        return;
-    }
-
-    let esc = keys.just_pressed(KeyCode::Escape);
-    if toggle || esc {
-        if esc {
-            // so it doesn't also let go of the mouse
-            keys.clear_just_pressed(KeyCode::Escape);
-        }
-        if let Some(left) = inv.close() {
-            dropped.0.push(left);
-        }
-        cursor.grab_mode = CursorGrabMode::Locked;
-        cursor.visible = false;
-        screen.display = Display::None;
-        let (_, _, mut vis) = tooltip.into_inner();
-        *vis = Visibility::Hidden;
-        return;
-    }
-
-    let under = slot_under(&window, &slots);
-    // light the slot under the mouse
-    for (b, _, _, mut bg) in &mut slots {
-        if b.screen {
-            let want = if Some(b.index) == under { Color::srgb(0.72, 0.69, 0.64) } else { Color::srgb(0.55, 0.52, 0.48) };
-            if bg.0 != want {
-                bg.0 = want;
-            }
+/// Picking a hotbar slot with the number keys or the wheel.
+fn hotbar_input(keys: Res<ButtonInput<KeyCode>>, scroll: Res<AccumulatedMouseScroll>, mut inv: ResMut<Inventory>, cursor: Single<&CursorOptions>) {
+    for (i, k) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].into_iter().enumerate() {
+        if keys.just_pressed(k) {
+            inv.selected = i;
         }
     }
-    let left = mouse.just_pressed(MouseButton::Left);
-    let right = mouse.just_pressed(MouseButton::Right);
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    if left || right {
-        match under {
-            Some(i) if shift && left => inv.quick_move(i),
-            Some(i) => inv.click(i, right),
-            None => {
-                let (node, t) = *panel;
-                let inside = window.physical_cursor_position().is_some_and(|p| node.contains_point(*t, p));
-                if !inside && let Some(c) = inv.cursor {
-                    // let go outside the panel: drop it (right-click drops just one)
-                    if right {
-                        dropped.0.push(Stack::new(c.item, 1));
-                        inv.cursor = (c.count > 1).then(|| Stack::new(c.item, c.count - 1));
-                    } else {
-                        dropped.0.push(c);
-                        inv.cursor = None;
-                    }
-                }
-            }
-        }
-    }
-
-    // the stack on the mouse follows it; the name of what's under it beside
-    let at = window.cursor_position().unwrap_or_default();
-    on_mouse.left = px(at.x - SLOT * 0.5);
-    on_mouse.top = px(at.y - SLOT * 0.5);
-    let (mut tip_node, mut tip_text, mut vis) = tooltip.into_inner();
-    match under.and_then(|i| inv.slots[i]).filter(|_| inv.cursor.is_none()) {
-        Some(s) => {
-            *vis = Visibility::Inherited;
-            if tip_text.0 != s.item.name() {
-                tip_text.0 = s.item.name().to_string();
-            }
-            tip_node.left = px(at.x + 14.0);
-            tip_node.top = px(at.y - 28.0);
-        }
-        None => *vis = Visibility::Hidden,
+    if scroll.delta.y.abs() > 0.0 && cursor.grab_mode != CursorGrabMode::None {
+        let step = if scroll.delta.y > 0.0 { HOTBAR - 1 } else { 1 };
+        inv.selected = (inv.selected + step) % HOTBAR;
     }
 }
-
-/// The inventory's input: runs before anything else reading the keys.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct InventoryInput;
-
-/// For the windowless renders: start with the inventory open (VILLAGE_INVENTORY=1).
-#[derive(Resource)]
-pub struct StartOpen;
 
 pub struct InventoryUiPlugin {
     pub interactive: bool,
@@ -517,11 +310,9 @@ pub struct InventoryUiPlugin {
 
 impl Plugin for InventoryUiPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<NameFlash>().init_resource::<Dropped>().add_systems(Startup, setup_ui).add_systems(Update, (refresh_slots, refresh_text));
+        app.init_resource::<NameFlash>().add_systems(Startup, setup_ui).add_systems(Update, (refresh_slots, refresh_text));
         if self.interactive {
-            app.add_systems(Update, inventory_input.in_set(InventoryInput).before(refresh_slots));
-        } else if std::env::var("VILLAGE_INVENTORY").is_ok() {
-            app.insert_resource(StartOpen);
+            app.add_systems(Update, hotbar_input.before(refresh_slots));
         }
     }
 }
