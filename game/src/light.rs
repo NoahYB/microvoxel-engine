@@ -51,7 +51,11 @@ impl Default for Look {
             to_sun: Vec3::new(0.52, 0.56, -0.64).normalize(),
             sun_colour: Color::srgb(1.0, 0.92, 0.80),
             sun_lux: 32_000.0,
-            sky_light: Color::srgb(0.62, 0.76, 1.0),
+            // only a little cooler than white: a truly blue fill turns every
+            // shadow (oak crown, trunk, the shade side of things) blue-grey,
+            // a different colour from its lit side. Shade should stay in its
+            // own colour family, just deeper.
+            sky_light: Color::srgb(0.80, 0.86, 0.94),
             sky_brightness: 3_400.0,
             fog: Color::srgb(0.68, 0.80, 0.94),
             fog_density: 0.0019,

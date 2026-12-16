@@ -597,12 +597,6 @@ impl Builder {
 // The farm
 // ---------------------------------------------------------------------------
 
-/// How big a twig's clump of leaves is on an oak of this size: young
-/// trees' clumps are smaller, but not in proportion, or they'd look bare.
-fn size_tip(size: f32) -> f32 {
-    size.powf(-0.45)
-}
-
 /// Down the river from the farm: a stand of oaks on both banks, old and
 /// young, a couple leaning out over the water, and one great one alone in
 /// the meadow beyond, as a place to walk to.
