@@ -57,7 +57,10 @@ impl Default for Look {
             // own colour family, just deeper.
             sky_light: Color::srgb(0.80, 0.86, 0.94),
             sky_brightness: 3_400.0,
-            fog: Color::srgb(0.68, 0.80, 0.94),
+            // a soft green-grey haze rather than sky blue: blue fog over
+            // dark things (the oak's crown) tints them teal, apart from the
+            // grass they stand in
+            fog: Color::srgb(0.76, 0.84, 0.88),
             fog_density: 0.0019,
             zenith: Color::srgb(0.20, 0.46, 0.86),
             ev100: 12.9,

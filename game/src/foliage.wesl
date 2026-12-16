@@ -17,6 +17,7 @@ import bevy_pbr::render::{
 
 struct Leafy {
     wind: vec4<f32>,
+    sun: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> leafy: Leafy;
 
@@ -62,9 +63,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // fine variation leaf to leaf, fading out before it would shimmer
     let fade = 1.0 - smoothstep(14.0, 50.0, dist);
     c *= 1.0 + 0.15 * fade * (vnoise(p.xz * 3.0 + vec2<f32>(p.y * 2.3, 0.0), 131u));
+    // the crown's sunny side warm and yellow, its far side cool and blue
+    let to_sun = normalize(leafy.sun.xyz);
+    let n = normalize(in.world_normal);
+    let sunny = smoothstep(-0.3, 0.8, dot(n, to_sun));
+    c *= mix(vec3<f32>(0.86, 0.96, 1.14), vec3<f32>(1.14, 1.04, 0.72), sunny);
     pbr.material.base_color = vec4<f32>(c, 1.0);
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
+    // looking toward the sun through the crown's edge, leaves glow
+    let to_eye = normalize(view.world_position - p);
+    let against = pow(max(dot(-to_eye, to_sun), 0.0), 3.0);
+    let edge = 1.0 - abs(dot(n, to_eye));
+    out.color = vec4<f32>(out.color.rgb * (vec3<f32>(1.0) + against * (0.35 + 0.65 * edge) * vec3<f32>(1.5, 1.4, 0.5)), out.color.a);
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     out.color.a = nearness(dist);
     return out;

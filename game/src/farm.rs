@@ -10,6 +10,7 @@
 //! The layout also tells the GPU's side of the world where the track runs,
 //! as generated WGSL (`track_dist`), so the grass wears away along it.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -36,10 +37,55 @@ pub const BARK: usize = 9;
 pub const LEAVES: usize = 10;
 /// Single leaves, drawn with their own material (`foliage.wesl`), which sways them.
 pub const FOLIAGE: usize = 11;
-pub const KINDS: usize = 12;
+/// Seen by the sun only: the masses inside a crown that cast its shadow,
+/// so its thousands of single leaves needn't (`weathered.wesl` discards it).
+pub const SHADOW_ONLY: usize = 12;
+pub const KINDS: usize = 13;
 
-/// Leaves per square metre of clump surface.
-const LEAF_DENSITY: f32 = 26.0;
+/// Leaves on a great oak (size 1), before the hidden ones are left out.
+const LEAF_BUDGET: f32 = 62000.0;
+
+/// A point on a growing oak's branches: where it is, the one it grew from,
+/// those that grew from it, and (once growth stops) how thick it is there.
+struct Twig {
+    pos: Vec3,
+    parent: Option<usize>,
+    r: f32,
+    kids: Vec<usize>,
+    dead: bool,
+}
+
+/// An oak crown's outline: a broad dome, lobed, flattened beneath and cut
+/// off flat at `floor`, where beasts browse.
+struct Envelope {
+    centre: Vec3,
+    axes: Vec3,
+    floor: f32,
+    seed: u32,
+}
+
+impl Envelope {
+    /// How far out a point is (0 middle, 1 edge), if it's inside.
+    fn inside(&self, q: Vec3) -> Option<f32> {
+        if q.y < self.floor {
+            return None;
+        }
+        let rel = (q - self.centre) / self.axes;
+        let ang = rel.z.atan2(rel.x);
+        let lobe = 1.0
+            + 0.2 * terrain::vnoise(Vec2::new(ang * 1.6 + 10.0, rel.y * 2.0), self.seed)
+            + 0.08 * terrain::vnoise(Vec2::new(ang * 5.0, rel.y * 5.0), self.seed + 1);
+        // the lower half hangs further down than the top rises: a skirt to the grass
+        let squash = if rel.y < 0.0 { 0.6 } else { 1.0 };
+        let rho = (rel.x * rel.x + rel.z * rel.z + rel.y * rel.y * squash).sqrt();
+        (rho < lobe).then_some(rho / lobe)
+    }
+
+    /// Outward from the crown at a point.
+    fn normal(&self, q: Vec3) -> Vec3 {
+        ((q - self.centre) / (self.axes * self.axes)).normalize_or(Vec3::Y)
+    }
+}
 
 pub fn srgb(r: f32, g: f32, b: f32) -> Vec3 {
     Vec3::new(r, g, b).powf(2.2)
@@ -337,104 +383,194 @@ impl Builder {
         }
     }
 
-    /// One limb of the oak and all that grows from it. Each step it wanders
-    /// (oak limbs go in zigzags), sags under its own weight mid-way and turns
-    /// up toward the light at the end; it keeps spreading away from `hub`.
-    #[allow(clippy::too_many_arguments)]
-    fn limb(&mut self, start: Vec3, dir: Vec3, len: f32, r: f32, depth: u32, hub: Vec2, col: Vec3, tips: &mut Vec<(Vec3, f32)>) {
-        let n = ((len / 1.1).ceil() as usize).clamp(3, 12);
-        let step = len / n as f32;
-        let (mut p, mut d) = (start, dir);
-        let mut pts = vec![(p, r)];
-        let mut kids = vec![];
-        let flat = 1.0 - d.y.abs();
-        for k in 1..=n {
-            let t = k as f32 / n as f32;
-            let j = Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 0.5;
-            let out = (p.xz() - hub).normalize_or(d.xz().normalize_or(Vec2::X));
-            let lift = (-0.12 + 0.32 * t) * flat;
-            d = (d + j + Vec3::new(out.x, 0.0, out.y) * 0.12 + Vec3::Y * lift).normalize();
-            p += d * step;
-            // never down into the grass
-            p.y = p.y.max(terrain::height(p.xz()) + 2.6 * self.scale);
-            let rr = r * (1.0 - 0.68 * t);
-            pts.push((p, rr));
-            if depth > 0 && k < n && k * 4 >= n && self.rnd() < 0.6 {
-                kids.push((p, d, rr, 1.0 - t));
+    /// Grows branches out from the nodes already there toward points scattered
+    /// through the crown's outline (space colonisation): each point pulls on
+    /// the nearest twig within `reach`, each pulled twig grows a step toward
+    /// the points pulling it, and points are used up once a twig comes within
+    /// `kill`. Branches end up spread through the crown the way real ones
+    /// share out the light.
+    fn colonise(&mut self, nodes: &mut Vec<Twig>, env: &Envelope, count: usize, step: f32, reach: f32, kill: f32) {
+        // more points toward the crown's edge, where the leaves are
+        let (lo, hi) = (env.centre - env.axes * 1.3, env.centre + env.axes * 1.3);
+        let mut pts = vec![];
+        let mut tries = 0;
+        while pts.len() < count && tries < count * 60 {
+            tries += 1;
+            let q = Vec3::new(self.range(lo.x, hi.x), self.range(env.floor, hi.y), self.range(lo.z, hi.z));
+            if let Some(rho) = env.inside(q) {
+                if self.rnd() < 0.15 + 0.85 * rho * rho {
+                    pts.push(q);
+                }
             }
         }
-        let sides = if r > 0.4 { 18 } else if r > 0.15 { 9 } else { 6 };
-        self.tube(&pts, sides, col, 0.05 + 0.03 * depth as f32, 0.0, false);
-        for (q, pd, rr, rest) in kids {
-            let axis = pd.cross(Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5)).normalize_or(pd.any_orthonormal_vector());
-            let mut cd = Quat::from_axis_angle(axis, self.range(0.5, 1.05)) * pd;
-            cd.y = cd.y.max(-0.2);
-            let cl = len * self.range(0.45, 0.62) * (0.55 + 0.45 * rest);
-            self.limb(q, cd.normalize(), cl, rr * 0.72, depth - 1, hub, col, tips);
+        let key = |p: Vec3| (p / reach).floor().as_ivec3();
+        let mut grid: HashMap<IVec3, Vec<usize>> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            grid.entry(key(n.pos)).or_default().push(i);
         }
-        if depth <= 1 {
-            tips.push((p, if depth == 0 { 1.0 } else { 1.25 }));
-            // and leaves along the last of it
-            if n >= 3 {
-                tips.push((pts[n - 2].0, 0.8));
+        let mut alive = vec![true; pts.len()];
+        for _ in 0..400 {
+            let mut pull: BTreeMap<usize, Vec3> = BTreeMap::new();
+            for (k, q) in pts.iter().enumerate() {
+                if !alive[k] {
+                    continue;
+                }
+                let c = key(*q);
+                let (mut best, mut bd) = (None, reach * reach);
+                for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            for &i in grid.get(&(c + IVec3::new(dx, dy, dz))).map(|v| v.as_slice()).unwrap_or(&[]) {
+                                let d2 = nodes[i].pos.distance_squared(*q);
+                                if d2 < bd {
+                                    bd = d2;
+                                    best = Some(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(i) = best {
+                    if bd < kill * kill {
+                        alive[k] = false;
+                    } else {
+                        *pull.entry(i).or_insert(Vec3::ZERO) += (*q - nodes[i].pos).normalize_or_zero();
+                    }
+                }
+            }
+            let mut grown = vec![];
+            for (i, sum) in pull {
+                // oak twigs zigzag, and lean a little toward the light
+                let j = Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 0.4;
+                let d = (sum.normalize_or(Vec3::Y) + j + Vec3::Y * 0.06).normalize();
+                let mut p = nodes[i].pos + d * step;
+                p.y = p.y.max(env.floor - step);
+                // not a second twig where one already went
+                if nodes[i].kids.iter().any(|&c| nodes[c].pos.distance(p) < step * 0.5) {
+                    continue;
+                }
+                grown.push((i, p));
+            }
+            if grown.is_empty() {
+                break;
+            }
+            for (i, p) in grown {
+                let id = nodes.len();
+                nodes.push(Twig { pos: p, parent: Some(i), r: 0.0, kids: vec![], dead: false });
+                nodes[i].kids.push(id);
+                grid.entry(key(p)).or_default().push(id);
             }
         }
     }
 
-    /// Leaves scattered through the shell round a clump: each a small folded
-    /// diamond, facing out more or less, hanging a little, darker deeper in.
-    pub fn leaves(&mut self, centre: Vec3, radius: Vec3, colour: Vec3, mass: Vec3) {
-        let rm = (radius.x + radius.y + radius.z) / 3.0;
-        // younger, smaller trees get fewer, larger leaves: the same cover for less drawing
-        let thin = (0.35 + 0.65 * self.scale).min(1.0);
-        let grow = thin.powf(-0.5);
-        let count = (4.0 * std::f32::consts::PI * rm * rm * LEAF_DENSITY * thin) as u32;
-        for _ in 0..count {
-            // a direction over the sphere, fewer underneath
-            let z = self.range(-1.0, 1.0);
-            if z < -0.4 && self.rnd() < 0.5 {
+    /// Leaves in sprays along the last few steps of every live twig, faced up
+    /// and out to the light. Each is shaded by how much of the crown lies
+    /// between it and the open sky; those buried deep, which no one would
+    /// see, are mostly left out. Dark masses inside cast the crown's shadow.
+    #[allow(clippy::too_many_arguments)]
+    fn sprays(&mut self, nodes: &[Twig], tipdist: &[u32], env: &Envelope, at: Vec2, budget: f32, gy: f32) -> f32 {
+        struct Leaf {
+            p: Vec3,
+            face: Vec3,
+            dir: Vec3,
+            flex: f32,
+        }
+        let grow = (0.35 + 0.65 * self.scale).min(1.0).powf(-0.5);
+        let bearing: Vec<usize> = (0..nodes.len()).filter(|&i| tipdist[i] <= 4 && !nodes[i].dead && nodes[i].parent.is_some()).collect();
+        // most leaves out on the crown's skin, where the light is; few inside
+        let weight: Vec<f32> = bearing.iter().map(|&i| env.inside(nodes[i].pos).unwrap_or(1.0).powi(3) + 0.05).collect();
+        let total: f32 = weight.iter().sum();
+        let reach = env.axes.x;
+        let mut cands = vec![];
+        let mut carry = 0.0;
+        for (&i, w) in bearing.iter().zip(&weight) {
+            let (a, b) = (nodes[nodes[i].parent.unwrap()].pos, nodes[i].pos);
+            let along = (b - a).normalize_or(Vec3::Y);
+            carry += budget * w / total;
+            while carry >= 1.0 {
+                carry -= 1.0;
+                let off = Vec3::new(self.rnd() - 0.5, self.rnd() - 0.4, self.rnd() - 0.5) * 1.1 * self.scale.max(0.6);
+                let p = a.lerp(b, self.rnd()) + off;
+                let out = (p.xz() - at).normalize_or(Vec2::X);
+                let out = Vec3::new(out.x, 0.0, out.y);
+                let face = (Vec3::Y * 0.9 + out * 0.45 + Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 1.1).normalize_or(Vec3::Y);
+                let t = face.any_orthonormal_vector();
+                let spin = self.range(0.0, std::f32::consts::TAU);
+                let mut dir = Quat::from_axis_angle(face, spin) * t + along * 0.7 - Vec3::Y * 0.35;
+                dir = (dir - face * dir.dot(face)).normalize_or(t);
+                let flex = 0.35 + 0.65 * (p.xz().distance(at) / reach).min(1.0);
+                cands.push(Leaf { p, face, dir, flex });
+            }
+        }
+        // how crowded the crown is, in cells about a metre across
+        let cell = 0.9 * self.scale.max(0.5);
+        let key = |p: Vec3| (p / cell).floor().as_ivec3();
+        let mut dense: HashMap<IVec3, u32> = HashMap::new();
+        for l in &cands {
+            *dense.entry(key(l.p)).or_default() += 1;
+        }
+        let typical = cands.len() as f32 / dense.len().max(1) as f32;
+        let top = env.centre.y + env.axes.y;
+        // cool blue-green deep in the shade, warm yellow-green out in the sun
+        let (shade, mid, light) = (srgb(0.08, 0.25, 0.19), srgb(0.33, 0.55, 0.11), srgb(0.66, 0.76, 0.17));
+        let mut kept: Vec<(Vec3, f32)> = vec![];
+        let mut crown = 0.0f32;
+        for l in cands {
+            // looking up and out toward the sky, how much crown is in the way?
+            let sky = (env.normal(l.p) + Vec3::Y * 1.2).normalize();
+            let mut over = 0.0;
+            for k in 1..=7 {
+                over += *dense.get(&key(l.p + sky * cell * k as f32)).unwrap_or(&0) as f32;
+            }
+            let open = (-over / (4.0 * typical)).exp();
+            if open < 0.2 && self.rnd() > open * 3.0 {
                 continue;
             }
-            let a = self.range(0.0, std::f32::consts::TAU);
-            let rr = (1.0 - z * z).max(0.0).sqrt();
-            let d = Vec3::new(rr * a.cos(), z, rr * a.sin());
-            // most near the surface, some deeper in
-            let depth = self.rnd().sqrt();
-            let p = centre + d * radius * (0.78 + 0.32 * depth);
-            let face = (d + Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 1.6).normalize_or(d);
-            let t = face.any_orthonormal_vector();
-            let spin = self.range(0.0, std::f32::consts::TAU);
-            let mut dir = Quat::from_axis_angle(face, spin) * t - Vec3::Y * 0.45;
-            dir = (dir - face * dir.dot(face)).normalize_or(t);
-            let len = self.range(0.26, 0.4) * grow;
+            let up = ((l.p.y - gy) / (top - gy)).clamp(0.0, 1.0);
+            let lit = self.tint(mid.lerp(light, up.powf(1.5)), 0.3);
+            let col = shade.lerp(lit, open.powf(0.6)) * self.range(0.8, 1.15) * Vec3::new(self.range(0.9, 1.12), 1.0, self.range(0.88, 1.08));
+            let n = l.face.lerp(env.normal(l.p), 0.6).normalize();
+            let len = self.range(0.34, 0.52) * grow;
             let w = len * self.range(0.5, 0.65);
-            let side = face.cross(dir);
+            let side = l.face.cross(l.dir);
             // an oval leaf, widest past its middle, folded along the midrib
-            let stem = p - dir * len * 0.5;
-            let tip = p + dir * len * 0.5;
-            let fold = face * w * 0.18;
-            let l1 = p - dir * len * 0.15 + side * w * 0.42 - fold;
-            let l2 = p + dir * len * 0.22 + side * w * 0.5 - fold;
-            let r1 = p - dir * len * 0.15 - side * w * 0.42 - fold;
-            let r2 = p + dir * len * 0.22 - side * w * 0.5 - fold;
-            // shaded as part of the whole crown, like the grass is part of the meadow
-            let n = face.lerp((p - mass).normalize_or(Vec3::Y), 0.55).normalize();
-            let ao = 0.6 + 0.4 * depth;
-            let under = 0.7 + 0.3 * smoothstep(-0.6, 0.6, (p - mass).normalize_or(Vec3::Y).y);
-            let k = self.range(0.72, 1.22);
-            let hue = Vec3::new(self.range(0.88, 1.15), 1.0, self.range(0.85, 1.1));
-            let col = colour * k * hue * ao * under;
-            let flex = (0.4 + 0.6 * depth) * self.range(0.7, 1.3);
+            let stem = l.p - l.dir * len * 0.5;
+            let tip = l.p + l.dir * len * 0.5;
+            let fold = l.face * w * 0.18;
+            let l1 = l.p - l.dir * len * 0.15 + side * w * 0.42 - fold;
+            let l2 = l.p + l.dir * len * 0.22 + side * w * 0.5 - fold;
+            let r1 = l.p - l.dir * len * 0.15 - side * w * 0.42 - fold;
+            let r2 = l.p + l.dir * len * 0.22 - side * w * 0.5 - fold;
             let phase = self.rnd() * 0.999;
             let g = &mut self.geo[FOLIAGE];
             let b = g.pos.len() as u32;
             g.pos.extend([stem, l1, l2, tip, r2, r1]);
             g.nrm.extend([n; 6]);
             g.col.extend([col * 0.85, col, col * 1.04, col * 1.08, col * 1.04, col]);
-            let tip_uv = Vec2::new(flex, phase + 2.0);
-            g.uv.extend([Vec2::new(flex, phase), tip_uv, tip_uv, tip_uv, tip_uv, tip_uv]);
+            let tip_uv = Vec2::new(l.flex, phase + 2.0);
+            g.uv.extend([Vec2::new(l.flex, phase), tip_uv, tip_uv, tip_uv, tip_uv, tip_uv]);
             g.idx.extend([b, b + 1, b + 5, b + 1, b + 2, b + 4, b + 1, b + 4, b + 5, b + 2, b + 3, b + 4]);
+            kept.push((l.p, open));
+            crown = crown.max(l.p.xz().distance(at));
         }
+        // dark masses inside, where the leaves are thick, to cast the shadow
+        let big = 2.2 * self.scale.max(0.5);
+        let mut mass: BTreeMap<(i32, i32, i32), (Vec3, u32)> = BTreeMap::new();
+        for (p, _) in &kept {
+            let c = (*p / big).floor().as_ivec3();
+            let e = mass.entry((c.x, c.y, c.z)).or_insert((Vec3::ZERO, 0));
+            e.0 += *p;
+            e.1 += 1;
+        }
+        let avg = kept.len() as f32 / mass.len().max(1) as f32;
+        for (_, (sum, n)) in mass {
+            if (n as f32) < avg {
+                continue;
+            }
+            let r = big * 0.45 * (n as f32 / avg).min(1.5).powf(0.33);
+            self.blob(LEAVES, sum / n as f32, Vec3::new(r, r * 0.75, r), 8, 5, srgb(0.12, 0.25, 0.08), env.centre, 0.3, 0.3);
+        }
+        crown + 0.5
     }
 
     /// An oak: at `size` 1 a great old one, centuries in the field, with a
@@ -458,39 +594,128 @@ impl Builder {
             })
             .collect();
         let sides = (54.0 * size).clamp(14.0, 54.0) as u32;
-        self.tube(&bole, sides, bark, 0.09, 0.6 * size, true);
+        self.tube(&bole, sides, bark, 0.09, 0.28 * size, true);
         // roots heaving up out of the ground
         let roots = if size > 0.6 { 8 } else { 5 };
         for i in 0..roots {
             let a = (i as f32 + self.range(-0.3, 0.3)) / roots as f32 * std::f32::consts::TAU;
             let dir = Vec2::new(a.cos(), a.sin());
             let side = Vec2::new(-dir.y, dir.x);
-            let reach = self.range(2.5, 5.0) * size;
+            let reach = self.range(1.8, 3.6) * size;
             let pts: Vec<(Vec3, f32)> = (0..6)
                 .map(|k| {
                     let t = k as f32 / 5.0;
                     let q = at + dir * (trunk * 0.6 + reach * t) + side * self.range(-0.25, 0.25);
-                    let y = terrain::height(q) + size * (1.0 * (1.0 - t).powi(2) - 0.18 - 0.3 * t);
-                    (Vec3::new(q.x, y, q.y), 0.6 * size.powf(1.3) * (1.0 - 0.8 * t))
+                    let y = terrain::height(q) + size * (0.55 * (1.0 - t).powi(2) - 0.2 - 0.3 * t);
+                    (Vec3::new(q.x, y, q.y), 0.42 * size.powf(1.3) * (1.0 - 0.8 * t))
                 })
                 .collect();
             self.tube(&pts, 12, bark, 0.12, 0.0, false);
         }
-        // the limbs: most thrown out wide and low, a few climbing
-        let mut tips = vec![];
-        let limbs = 7;
+        // the crown's outline: a broad low dome, lobed, browsed flat beneath
+        let lean_h = Vec2::new(lean.x, lean.z) * 4.0 * size;
+        let env = Envelope {
+            centre: Vec3::new(at.x + lean_h.x, gy + 7.6 * size, at.y + lean_h.y),
+            axes: Vec3::new(15.0, 7.2, 15.0) * size,
+            floor: gy + 1.5 * size.powf(0.7),
+            seed: pcg(self.seed) % 1000,
+        };
+        let step = 0.55 * size.sqrt();
+        // the great scaffold limbs, laid down first: most thrown out wide
+        // and low, sweeping down toward the grass and up again, a few climbing
+        let mut nodes: Vec<Twig> = vec![];
+        let limbs = if size < 0.55 { 5 } else { 7 };
         for i in 0..limbs {
             let a = (i as f32 + self.range(-0.3, 0.3)) / limbs as f32 * std::f32::consts::TAU;
-            let rise = if i % 3 == 0 { self.range(0.8, 1.05) } else { self.range(0.22, 0.45) };
-            let dir = Vec3::new(a.cos() * rise.cos(), rise.sin(), a.sin() * rise.cos());
-            let start = base + lean * self.range(3.0, 4.4) * size + Vec3::new(dir.x, 0.0, dir.z) * 0.4 * size;
-            let len = if rise > 0.7 { self.range(8.0, 10.0) } else { self.range(10.5, 13.5) } * size;
-            let r = self.range(0.6, 0.78) * size.powf(1.3);
-            // young trees haven't so many forks yet
-            let depth = if size < 0.55 { 2 } else { 3 };
-            self.limb(start, dir, len, r, depth, at, bark, &mut tips);
+            let sweep = i % 3 != 0;
+            let rise = if sweep { self.range(-0.18, 0.12) } else { self.range(0.75, 1.0) };
+            let mut d = Vec3::new(a.cos() * rise.cos(), rise.sin(), a.sin() * rise.cos());
+            let h = if sweep { self.range(2.5, 3.4) } else { self.range(3.0, 4.4) };
+            let mut p = base + lean * h * size + Vec3::new(d.x, 0.0, d.z) * 0.3 * size;
+            let len = env.axes.x * if sweep { self.range(0.52, 0.66) } else { self.range(0.28, 0.38) };
+            let n = (len / step).ceil() as usize;
+            nodes.push(Twig { pos: p, parent: None, r: 0.0, kids: vec![], dead: false });
+            for k in 1..=n {
+                let t = k as f32 / n as f32;
+                let j = Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 0.25;
+                // down under their own weight toward the grass, then up again at the ends
+                let lift = if sweep { -0.1 + 0.34 * t * t } else { 0.0 };
+                let out = (p.xz() - at).normalize_or(Vec2::X);
+                d = (d + j + Vec3::Y * lift + Vec3::new(out.x, 0.0, out.y) * 0.08).normalize();
+                p += d * step;
+                p.y = p.y.max(terrain::height(p.xz()) + 1.6 * size.max(0.6));
+                let id = nodes.len();
+                nodes.push(Twig { pos: p, parent: Some(id - 1), r: 0.0, kids: vec![], dead: false });
+                nodes[id - 1].kids.push(id);
+            }
         }
-        // one lost long ago, a broken stump of it left
+        // then everything else grown out from them into the crown
+        let points = (3200.0 * size.powf(1.5)) as usize;
+        self.colonise(&mut nodes, &env, points, step, (3.2 + 2.0 * size) * size.sqrt().max(0.7), step * 2.2);
+
+        // thickness: what flows into a fork is shared out by the branches leaving it
+        let count = nodes.len();
+        let mut tipdist = vec![0u32; count];
+        let r_tip = 0.028 * size.sqrt().max(0.6);
+        for i in (0..count).rev() {
+            if nodes[i].kids.is_empty() {
+                nodes[i].r = r_tip;
+            } else {
+                nodes[i].r = nodes[i].kids.iter().map(|&c| nodes[c].r.powf(2.5)).sum::<f32>().powf(0.4);
+                tipdist[i] = nodes[i].kids.iter().map(|&c| tipdist[c] + 1).min().unwrap();
+            }
+        }
+        // ...with the scaffold limbs made as massive as an old tree's are
+        let roots: Vec<usize> = (0..count).filter(|&i| nodes[i].parent.is_none()).collect();
+        let rmax = roots.iter().map(|&i| nodes[i].r).sum::<f32>() / roots.len() as f32;
+        let f = 0.66 * size.powf(1.3) / rmax;
+        for n in nodes.iter_mut() {
+            n.r *= f.powf((n.r / rmax).min(1.0));
+        }
+        // a stag's head: a couple of the topmost branches dead, bare and grey
+        if size > 0.8 {
+            let mut tops: Vec<usize> = (0..count).filter(|&i| nodes[i].kids.is_empty()).collect();
+            tops.sort_by(|a, b| nodes[*b].pos.y.total_cmp(&nodes[*a].pos.y));
+            for &t in tops.iter().take(40).step_by(20) {
+                let mut a = t;
+                for _ in 0..6 {
+                    a = nodes[a].parent.unwrap_or(a);
+                }
+                let mut stack = vec![a];
+                while let Some(i) = stack.pop() {
+                    nodes[i].dead = true;
+                    stack.extend(nodes[i].kids.iter().copied());
+                }
+            }
+        }
+        // the wood: each branch a tube, carried on through its thickest fork
+        let dead_wood = srgb(0.58, 0.55, 0.50);
+        let mut starts: Vec<(usize, Option<usize>)> = roots.iter().map(|&i| (i, None)).collect();
+        while let Some((first, from)) = starts.pop() {
+            let mut pts = vec![];
+            if let Some(f) = from {
+                pts.push((nodes[f].pos, nodes[first].r * 1.08));
+            }
+            let mut i = first;
+            loop {
+                pts.push((nodes[i].pos, nodes[i].r));
+                let Some(&next) = nodes[i].kids.iter().max_by(|a, b| nodes[**a].r.total_cmp(&nodes[**b].r)) else { break };
+                for &k in &nodes[i].kids {
+                    if k != next {
+                        starts.push((k, Some(i)));
+                    }
+                }
+                i = next;
+            }
+            if pts.len() < 2 {
+                continue;
+            }
+            let r0 = pts[0].1;
+            let sides = if r0 > 0.4 { 16 } else if r0 > 0.15 { 10 } else if r0 > 0.06 { 6 } else { 4 };
+            let col = if nodes[first].dead { dead_wood } else { bark };
+            self.tube(&pts, sides, col, 0.07, 0.0, false);
+        }
+        // one limb lost long ago, a broken stump of it left
         if size > 0.75 {
             let a = self.range(0.0, 6.283);
             let d = Vec3::new(a.cos() * 0.8, 0.6, a.sin() * 0.8).normalize();
@@ -498,33 +723,8 @@ impl Builder {
             let k = size.powf(1.3);
             self.tube(&[(s0, 0.55 * k), (s0 + d * 1.2 * size, 0.5 * k), (s0 + d * 2.1 * size + Vec3::Y * 0.1, 0.46 * k)], 16, bark, 0.08, 0.0, true);
         }
-
-        // the crown: a clump of leaves at every twig, shaded as one great mass
-        let n = tips.len() as f32;
-        let centre = tips.iter().fold(Vec3::ZERO, |s, t| s + t.0) / n;
-        let mass = Vec3::new(centre.x, centre.y - 3.0 * size, centre.z);
-        let top = tips.iter().map(|t| t.0.y).fold(f32::MIN, f32::max);
-        let (dark, mid, light) = (srgb(0.17, 0.40, 0.08), srgb(0.31, 0.56, 0.12), srgb(0.52, 0.70, 0.16));
-        let mut crown = 0.0f32;
-        for (p, size) in tips {
-            let up = ((p.y - gy) / (top - gy)).clamp(0.0, 1.0);
-            let mut c = if up > 0.6 { mid.lerp(light, (up - 0.6) / 0.4) } else { dark.lerp(mid, up / 0.6) };
-            c = self.tint(c, 0.35);
-            let s = self.range(1.1, 1.6) * size_tip(size) * size;
-            let at_ = p + Vec3::Y * 0.3 * self.scale;
-            // each clump: a shadowy core, and leaves by the hundred round it
-            let mut clumps = vec![(at_, Vec3::new(s, s * 0.72, s), c)];
-            for _ in 0..2 {
-                let off = Vec3::new(self.range(-1.0, 1.0), self.range(-0.3, 0.7), self.range(-1.0, 1.0)) * s * 0.85;
-                let k = self.range(0.5, 0.75);
-                clumps.push((at_ + off, Vec3::new(s, s * 0.7, s) * k, self.tint(c, 0.3)));
-            }
-            for (q, r, col) in clumps {
-                self.blob(LEAVES, q, r * 0.8, 11, 7, col * 0.45, mass, 0.25, 0.4);
-                self.leaves(q, r, col, mass);
-            }
-            crown = crown.max(p.xz().distance(at) + s);
-        }
+        // and the leaves, on the twigs
+        let crown = self.sprays(&nodes, &tipdist, &env, at, LEAF_BUDGET * size * size, gy);
         self.scale = 1.0;
         let parts = [std::mem::take(&mut self.geo[BARK]), std::mem::take(&mut self.geo[LEAVES]), std::mem::take(&mut self.geo[FOLIAGE])];
         self.trees.push(parts);
@@ -733,6 +933,9 @@ pub struct Leafy {
     /// the wind: direction (xy), strength (z), gustiness (w), as for the grass
     #[uniform(100)]
     pub wind: Vec4,
+    /// toward the sun (xyz)
+    #[uniform(100)]
+    pub sun: Vec4,
 }
 
 impl MaterialExtension for Leafy {
@@ -813,14 +1016,17 @@ fn spawn_farm(
     let farm = farm();
     let leafy = foliage.add(ExtendedMaterial {
         base: StandardMaterial {
-            perceptual_roughness: 0.6,
-            reflectance: 0.35,
+            // matte, with little sky reflection: with hundreds of thousands of
+            // cards at every angle, a glossy leaf mirrors the blue sky off half
+            // of them and the crown reads blue-grey instead of green
+            perceptual_roughness: 0.85,
+            reflectance: 0.12,
             diffuse_transmission: 0.45,
             double_sided: true,
             cull_mode: None,
             ..default()
         },
-        extension: Leafy { wind: Vec4::new(0.8, 0.6, 0.32, 0.9) },
+        extension: Leafy { wind: Vec4::new(0.8, 0.6, 0.32, 0.9), sun: look.to_sun.extend(0.0) },
     });
     let worn: Vec<Handle<Weathered>> = (0..KINDS)
         .map(|kind| {
@@ -849,7 +1055,7 @@ fn spawn_farm(
     // each tree on its own, so those out of view aren't drawn
     let mut leaves = 0;
     for parts in &farm.tree_geo {
-        for (kind, geo) in [BARK, LEAVES, FOLIAGE].into_iter().zip(parts) {
+        for (kind, geo) in [BARK, SHADOW_ONLY, FOLIAGE].into_iter().zip(parts) {
             spawn(&mut commands, kind, geo);
         }
         leaves += parts[2].idx.len() / 12;

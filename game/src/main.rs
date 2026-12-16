@@ -380,6 +380,8 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "river", eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
         // the old oak, over the back fence
         View { name: "oak", eye: on_ground(9.0, 3.0, EYE), at: on_ground(-5.0, 27.0, 7.0) },
+        // the old oak against the sun, its edges lit through
+        View { name: "backlit", eye: on_ground(-16.0, 42.0, EYE), at: on_ground(-5.0, 27.0, 6.0) },
         // under it, by its trunk
         View { name: "under", eye: on_ground(3.0, 17.0, EYE), at: on_ground(-5.0, 27.0, 3.0) },
         // the yard from the air
