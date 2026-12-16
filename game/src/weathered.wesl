@@ -45,6 +45,10 @@ fn masonry(u: f32, v: f32, w: f32, h: f32, seed: u32) -> vec2<f32> {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
     let kind = i32(wear.kind.x + 0.5);
+    // SHADOW_ONLY: cast a shadow (drawn without this shader), never seen
+    if kind == 12 {
+        discard;
+    }
     let p = in.world_position.xyz;
     let n = normalize(in.world_normal);
     let an = abs(n);
@@ -164,15 +168,101 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             c = mix(c, srgb(vec3<f32>(0.35, 0.42, 0.15)), 0.5 * smoothstep(0.0, 0.4, fbm(p.xz * 2.0, 2u, 102u)));
         }
     } else if kind == 9 {
-        // BARK: fine cracks over the furrows (built into the shape), lichen in pale patches
-        let q = p * 3.5;
-        let m = (vnoise(q.xy, 110u) + vnoise(q.yz, 111u) + vnoise(q.zx, 112u)) / 3.0;
-        c *= 0.85 + 0.4 * m * fade;
-        let crack = hash2(vec2<i32>(floor(p.xz * 9.0 + p.y * 2.0)), 113u);
-        c *= 1.0 - 0.3 * step(0.8, crack) * fade;
-        let lichen = smoothstep(0.35, 0.6, fbm(vec2<f32>(p.x + p.y * 0.8, p.z - p.y * 0.6) * 1.4, 3u, 114u));
-        c = mix(c, srgb(vec3<f32>(0.66, 0.70, 0.52)) * (0.85 + 0.3 * m), lichen * 0.45);
-        rough = 0.95;
+        // BARK: seamless cylindrical-along-branch painterly bark in 4 species styles
+        // (0: furrowed, 1: smooth beech/apple, 2: plated pine/poplar, 3: ringed birch)
+        // Contrast values are authored in linear space so fissures & plates read crisply after tonemapping.
+        var style = 0;
+        var along = p.y;
+@if(VERTEX_UVS_A)
+        {
+            style = i32(in.uv.x + 0.5);
+            along = in.uv.y;
+        }
+        let w = n * n;
+        let uv_x = vec2<f32>(p.z, along);
+        let uv_z = vec2<f32>(p.x, along);
+        let uv_y = vec2<f32>(p.x + p.z * 0.71, along);
+        // Circumferential tangent around trunk for raking bark normal relief
+        let tang = normalize(vec3<f32>(-n.z, 0.0, n.x) + vec3<f32>(0.0001, 0.0, 0.0));
+        let bark_fade = 1.0 - smoothstep(18.0, 65.0, dist);
+
+        if style == 1 {
+            // SMOOTH (beech, apple): sculptural satin elephant-skin bark, broad painterly mottling, horizontal rings & pale lichen
+            let m = w.x * fbm(uv_x * vec2<f32>(2.4, 1.3), 3u, 110u)
+                + w.z * fbm(uv_z * vec2<f32>(2.4, 1.3), 3u, 111u)
+                + w.y * fbm(uv_y * vec2<f32>(2.4, 1.3), 3u, 112u);
+            let ring = w.x * vnoise(uv_x * vec2<f32>(1.2, 8.5), 113u)
+                + w.z * vnoise(uv_z * vec2<f32>(1.2, 8.5), 113u)
+                + w.y * vnoise(uv_y * vec2<f32>(1.2, 8.5), 113u);
+            let band = smoothstep(0.35, 0.78, abs(ring));
+            c *= mix(1.0, (0.84 + 0.42 * (m * 0.5 + 0.5)) * mix(0.76, 1.06, band), bark_fade);
+            pbr.N = normalize(pbr.N + 0.14 * bark_fade * (tang * m + vec3<f32>(0.0, ring * 0.45, 0.0)));
+            let lichen = smoothstep(0.24, 0.58, fbm(vec2<f32>(p.x + p.y * 0.5, p.z - p.y * 0.4) * 1.4, 3u, 114u));
+            c = mix(c, srgb(vec3<f32>(0.74, 0.76, 0.65)), lichen * 0.42);
+            rough = 0.82;
+        } else if style == 2 {
+            // PLATED (Scots pine, poplar): distinct flaky bark plates separated by deep dark fissures
+            let f1 = w.x * vnoise(uv_x * vec2<f32>(8.5, 1.9), 110u)
+                + w.z * vnoise(uv_z * vec2<f32>(8.5, 1.9), 111u)
+                + w.y * vnoise(uv_y * vec2<f32>(8.5, 1.9), 112u);
+            let f2 = w.x * vnoise(uv_x * vec2<f32>(15.0, 3.8) + vec2<f32>(2.7, 1.1), 113u)
+                + w.z * vnoise(uv_z * vec2<f32>(15.0, 3.8) + vec2<f32>(2.7, 1.1), 113u)
+                + w.y * vnoise(uv_y * vec2<f32>(15.0, 3.8) + vec2<f32>(2.7, 1.1), 113u);
+            let hcrack = w.x * vnoise(uv_x * vec2<f32>(3.2, 5.2), 118u)
+                + w.z * vnoise(uv_z * vec2<f32>(3.2, 5.2), 118u)
+                + w.y * vnoise(uv_y * vec2<f32>(3.2, 5.2), 118u);
+            // Narrow dark cracks where noise crosses zero; broad warm plates in between
+            let v_plate = smoothstep(0.06, 0.34, abs(f1 + 0.32 * f2));
+            let h_plate = smoothstep(0.04, 0.22, abs(hcrack));
+            let plate = v_plate * (0.45 + 0.55 * h_plate);
+            let tone = 0.85 + 0.35 * (f1 * 0.5 + 0.5);
+            c *= mix(1.0, mix(0.28, 1.28, plate) * tone, bark_fade);
+            pbr.N = normalize(pbr.N + 0.42 * bark_fade * tang * (f1 + 0.5 * f2));
+            rough = 0.94;
+        } else if style == 3 {
+            // BIRCH: luminous papery ivory bark with crisp dark horizontal lenticels, peeling bands & base fissures
+            let paper = w.x * fbm(uv_x * vec2<f32>(2.2, 3.0), 2u, 110u)
+                + w.z * fbm(uv_z * vec2<f32>(2.2, 3.0), 2u, 111u)
+                + w.y * fbm(uv_y * vec2<f32>(2.2, 3.0), 2u, 112u);
+            c *= 1.0 + 0.10 * paper * bark_fade;
+            let l1 = w.x * vnoise(uv_x * vec2<f32>(1.9, 22.0), 115u)
+                + w.z * vnoise(uv_z * vec2<f32>(1.9, 22.0), 115u)
+                + w.y * vnoise(uv_y * vec2<f32>(1.9, 22.0), 115u);
+            let l2 = w.x * vnoise(uv_x * vec2<f32>(1.1, 11.5) + vec2<f32>(3.1, 1.7), 116u)
+                + w.z * vnoise(uv_z * vec2<f32>(1.1, 11.5) + vec2<f32>(3.1, 1.7), 116u)
+                + w.y * vnoise(uv_y * vec2<f32>(1.1, 11.5) + vec2<f32>(3.1, 1.7), 116u);
+            let dash = smoothstep(0.24, 0.56, l1) * smoothstep(-0.25, 0.35, l2);
+            let band = smoothstep(0.42, 0.68, fbm(vec2<f32>(p.x * 1.4 + p.z * 1.4, along * 5.2), 2u, 117u));
+            let pale = smoothstep(0.16, 0.44, dot(c, vec3<f32>(0.3, 0.6, 0.1)));
+            let dark_mark = srgb(vec3<f32>(0.20, 0.18, 0.16));
+            c = mix(c, dark_mark, min(dash * 0.85 + band * 0.70, 0.92) * pale * bark_fade);
+            // Lower dark trunk gets vertical rough fissures
+            let base_f = w.x * vnoise(uv_x * vec2<f32>(12.0, 1.6), 119u)
+                + w.z * vnoise(uv_z * vec2<f32>(12.0, 1.6), 119u)
+                + w.y * vnoise(uv_y * vec2<f32>(12.0, 1.6), 119u);
+            c *= mix(1.0, mix(0.45, 1.20, smoothstep(0.06, 0.35, abs(base_f))), (1.0 - pale) * bark_fade);
+            pbr.N = normalize(pbr.N + 0.18 * bark_fade * vec3<f32>(0.0, l1, 0.0));
+            rough = 0.82;
+        } else {
+            // FURROWED (ash, elm, willow, linden, oak): crisp longitudinal painterly bark ridges & dark crevices
+            let f1 = w.x * vnoise(uv_x * vec2<f32>(9.5, 0.85), 110u)
+                + w.z * vnoise(uv_z * vec2<f32>(9.5, 0.85), 111u)
+                + w.y * vnoise(uv_y * vec2<f32>(9.5, 0.85), 112u);
+            let f2 = w.x * vnoise(uv_x * vec2<f32>(19.0, 2.0) + vec2<f32>(4.1, 0.7), 113u)
+                + w.z * vnoise(uv_z * vec2<f32>(19.0, 2.0) + vec2<f32>(4.1, 0.7), 113u)
+                + w.y * vnoise(uv_y * vec2<f32>(19.0, 2.0) + vec2<f32>(4.1, 0.7), 113u);
+            let broad = w.x * fbm(uv_x * vec2<f32>(3.0, 0.45), 2u, 118u)
+                + w.z * fbm(uv_z * vec2<f32>(3.0, 0.45), 2u, 119u)
+                + w.y * fbm(uv_y * vec2<f32>(3.0, 0.45), 2u, 120u);
+            // Ridged pattern: crisp dark longitudinal crevices (abs near 0) between bright warm bark ridges
+            let ridge = smoothstep(0.05, 0.42, abs(f1 + 0.35 * f2));
+            let dab = 0.86 + 0.30 * (broad * 0.5 + 0.5);
+            c *= mix(1.0, mix(0.32, 1.32, ridge) * dab, bark_fade);
+            pbr.N = normalize(pbr.N + 0.46 * bark_fade * tang * (f1 + 0.55 * f2));
+            let lichen = smoothstep(0.34, 0.62, fbm(vec2<f32>(p.x + p.y * 0.7, p.z - p.y * 0.5) * 1.4, 3u, 114u));
+            c = mix(c, srgb(vec3<f32>(0.68, 0.72, 0.56)) * (0.85 + 0.3 * ridge), lichen * 0.36);
+            rough = 0.94;
+        }
     } else if kind == 10 {
         // LEAVES: dappled light and dark through the clumps, glints off single leaves
         let q = p * 1.7;

@@ -14,27 +14,45 @@ use std::path::PathBuf;
 use bevy::prelude::*;
 
 use crate::terrain;
+use crate::trees::TreeKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    Oak,
+    Tree(TreeKind),
     Rock,
 }
 
 impl Kind {
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
-            Kind::Oak => "oak",
+            Kind::Tree(tk) => tk.word(),
             Kind::Rock => "rock",
         }
     }
 
-    fn parse(w: &str) -> Option<Kind> {
-        match w {
-            "oak" => Some(Kind::Oak),
-            "rock" => Some(Kind::Rock),
-            _ => None,
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Tree(tk) => tk.label(),
+            Kind::Rock => "Rock",
         }
+    }
+
+    pub fn is_tree(self) -> bool {
+        matches!(self, Kind::Tree(_))
+    }
+
+    pub fn tree_kind(self) -> Option<TreeKind> {
+        match self {
+            Kind::Tree(tk) => Some(tk),
+            Kind::Rock => None,
+        }
+    }
+
+    fn parse(w: &str) -> Option<Kind> {
+        if w == "rock" {
+            return Some(Kind::Rock);
+        }
+        TreeKind::parse(w).map(Kind::Tree)
     }
 }
 
@@ -59,7 +77,7 @@ impl Item {
     /// How far it reaches across the ground.
     pub fn reach(&self) -> f32 {
         match self.kind {
-            Kind::Oak => 15.0 * self.size + 1.0,
+            Kind::Tree(tk) => tk.reach(self.size),
             Kind::Rock => 0.6 * self.size,
         }
     }
@@ -67,7 +85,7 @@ impl Item {
     /// How tall it stands.
     pub fn height(&self) -> f32 {
         match self.kind {
-            Kind::Oak => 16.0 * self.size,
+            Kind::Tree(tk) => tk.height(self.size),
             Kind::Rock => 0.6 * self.size,
         }
     }
@@ -150,7 +168,7 @@ pub fn save(items: &[Item]) {
 /// young, a couple leaning out over the water, one great one alone in the
 /// meadow beyond.
 fn defaults() -> Vec<Item> {
-    let mut items = vec![Item { id: 0, kind: Kind::Oak, at: Vec2::new(-5.0, 27.0), size: 1.0, lean: Vec2::new(0.07, -0.05), turn: 0.0, seed: 1 }];
+    let mut items = vec![Item { id: 0, kind: Kind::Tree(TreeKind::PastureOak), at: Vec2::new(-5.0, 27.0), size: 1.0, lean: Vec2::new(0.07, -0.05), turn: 0.0, seed: 1 }];
     // (how far down the river, how far off its middle (+ east), size, lean toward the water)
     let plan: [(f32, f32, f32, f32); 8] = [
         (60.0, 8.0, 0.8, 0.16),
@@ -166,7 +184,7 @@ fn defaults() -> Vec<Item> {
         let at = Vec2::new(terrain::river_x(z) + off, z);
         // leaning toward the river, and a little downstream
         let lean = Vec2::new(-off.signum(), 0.25) * tip + Vec2::new(0.02, -0.02);
-        items.push(Item { id: i as u32 + 1, kind: Kind::Oak, at, size, lean, turn: 0.0, seed: i as u32 + 2 });
+        items.push(Item { id: i as u32 + 1, kind: Kind::Tree(TreeKind::PastureOak), at, size, lean, turn: 0.0, seed: i as u32 + 2 });
     }
     items
 }
@@ -192,15 +210,19 @@ impl Entry {
     }
 }
 
-/// The oaks we've grown and rocks, then saved favourites.
+/// All 10 landscape tree species and rocks, then saved favourites.
 pub fn catalogue() -> Vec<Entry> {
     let mut c = vec![
-        Entry::new("Great oak", Kind::Oak, 1.0, Vec2::new(0.05, 0.0)),
-        Entry::new("Old oak", Kind::Oak, 0.8, Vec2::new(0.04, 0.0)),
-        Entry::new("Oak", Kind::Oak, 0.62, Vec2::new(0.03, 0.0)),
-        Entry::new("Young oak", Kind::Oak, 0.45, Vec2::ZERO),
-        Entry::new("Sapling", Kind::Oak, 0.3, Vec2::ZERO),
-        Entry::new("Leaning oak", Kind::Oak, 0.7, Vec2::new(0.2, 0.0)),
+        Entry::new("Meadow ash", Kind::Tree(TreeKind::MeadowAsh), 1.0, Vec2::new(0.02, 0.0)),
+        Entry::new("Valley elm", Kind::Tree(TreeKind::ValleyElm), 1.0, Vec2::new(0.02, 0.0)),
+        Entry::new("Silver birch", Kind::Tree(TreeKind::SilverBirch), 1.0, Vec2::ZERO),
+        Entry::new("Lombardy poplar", Kind::Tree(TreeKind::Poplar), 1.0, Vec2::ZERO),
+        Entry::new("River willow", Kind::Tree(TreeKind::Willow), 1.0, Vec2::new(0.08, 0.0)),
+        Entry::new("Woodland beech", Kind::Tree(TreeKind::Beech), 1.0, Vec2::new(0.02, 0.0)),
+        Entry::new("Scots pine", Kind::Tree(TreeKind::ScotsPine), 1.0, Vec2::new(0.04, 0.0)),
+        Entry::new("Orchard apple", Kind::Tree(TreeKind::OrchardApple), 1.0, Vec2::ZERO),
+        Entry::new("Field linden", Kind::Tree(TreeKind::Linden), 1.0, Vec2::new(0.02, 0.0)),
+        Entry::new("Pasture oak", Kind::Tree(TreeKind::PastureOak), 1.0, Vec2::new(0.03, 0.0)),
         Entry::new("Boulder", Kind::Rock, 1.8, Vec2::ZERO),
         Entry::new("Stone", Kind::Rock, 0.7, Vec2::ZERO),
     ];

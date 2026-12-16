@@ -120,9 +120,9 @@ fn dots(p: vec2<f32>) -> vec3<f32> {
     // each dab leans a little toward a purer colour, at random in proportion,
     // so the dabs read as paint but still add up to the colour beneath
     let t = vec3<f32>(rnd(best_cell, 5u), rnd(best_cell, 6u), rnd(best_cell, 7u));
-    let dab = mix(c, quantise(c, t), 0.15) * (1.0 - 0.06 * best_d * best_d);
+    let dab = mix(c, quantise(c, t), 0.2) * (1.0 - 0.06 * best_d * best_d);
     // and the picture's own detail shows through the dabs
-    return mix(own, mix(dab, own, 0.6), land);
+    return mix(own, mix(dab, own, 0.45), land);
 }
 
 @fragment

@@ -70,11 +70,11 @@ pub struct Paint {
 impl Paint {
     pub fn new(style: Style, screen_height: f32, scale: f32) -> Paint {
         // sized to the screen, so the picture reads the same in a window or a render
-        let unit = (screen_height / 520.0).max(1.0) * scale;
+        let unit = (screen_height / 420.0).max(1.0) * scale;
         match style {
             Style::Clean => Paint { mode: 0.0, size: 1.0, levels: 256.0, saturation: 1.0 },
             Style::Pixels => Paint { mode: 1.0, size: (unit * 1.2).round().max(2.0), levels: 14.0, saturation: 1.1 },
-            Style::Dots => Paint { mode: 2.0, size: unit.max(2.5), levels: 8.0, saturation: 1.08 },
+            Style::Dots => Paint { mode: 2.0, size: unit.max(3.0), levels: 7.0, saturation: 1.08 },
         }
     }
 }

@@ -157,7 +157,7 @@ pub fn diggable(cell: IVec2) -> bool {
         return false;
     }
     let c = cell.as_vec2() + 0.5;
-    if terrain::river_dist(c) < RIVER_HALF + 1.5 || under_table(c) {
+    if terrain::river_dist(c) < RIVER_HALF + 1.5 || under_table(c) || crate::house::under_house(c) {
         return false;
     }
     let dx = terrain::height(c + Vec2::X * 0.5) - terrain::height(c - Vec2::X * 0.5);

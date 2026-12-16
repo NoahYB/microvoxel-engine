@@ -94,7 +94,8 @@ fn grass_density(p: vec2<f32>, slope: f32, f: f32) -> f32 {
     let bare = smoothstep(0.45, 0.65, fbm(p / 18.0 + vec2<f32>(5.0, 9.0), 2u, 63u));
     let wet = smoothstep(RIVER_HALF + 0.2, RIVER_HALF + 1.4, river_dist(p));
     let oak = (1.0 - 0.95 * tree_bare(p)) * (1.0 - 0.35 * tree_shade(p));
-    return (1.0 - rockiness(slope)) * (1.0 - 0.5 * bare) * wet * (1.0 - track_wear(p)) * oak;
+    let worn = max(track_wear(p), path_wear(p) * 0.88);
+    return (1.0 - rockiness(slope)) * (1.0 - 0.5 * bare) * wet * (1.0 - worn) * oak * house_clear(p);
 }
 
 // how tall it grows, 0 (lawn) to 1 (hay meadow): left to itself, mostly tall
@@ -102,8 +103,8 @@ fn tallness(p: vec2<f32>, f: f32) -> f32 {
     let wild = smoothstep(-0.45, 0.2, fbm(p / 45.0 + vec2<f32>(11.0, 5.0), 2u, 64u));
     // rank by the water
     let bank = smoothstep(RIVER_HALF + 6.0, RIVER_HALF + 1.5, river_dist(p));
-    // shorter along the track's middle, where wheels still pass now and then
-    let trod = smoothstep(2.6, 0.8, track_dist(p));
+    // shorter along the track's middle and the house footpath
+    let trod = max(smoothstep(2.6, 0.8, track_dist(p)), smoothstep(1.3, 0.35, path_dist(p)));
     let shade = 0.45 * tree_shade(p);
     return clamp(mix(0.35, 1.0, wild) + 0.3 * bank - 0.6 * trod - shade, 0.0, 1.0) * (1.0 - 0.3 * f);
 }
@@ -162,4 +163,9 @@ fn track_wear(p: vec2<f32>) -> f32 {
     let hump = 0.35 * (1.0 - smoothstep(0.25, 0.5, d));
     let w = max(rut * 0.95, hump);
     return clamp(w * (0.85 + 0.3 * vnoise(p / 1.7, 66u)), 0.0, 1.0);
+}
+
+fn path_wear(p: vec2<f32>) -> f32 {
+    let d = path_dist(p) + 0.14 * vnoise(p * 1.1, 67u);
+    return (1.0 - smoothstep(0.18, 0.52, d)) * (0.85 + 0.25 * vnoise(p / 1.3, 68u));
 }

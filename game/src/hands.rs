@@ -63,11 +63,19 @@ fn aim(
     mut aim: ResMut<Aim>,
     field: Res<Field>,
     inv: Res<Inventory>,
+    piano: Option<Res<crate::piano::PianoState>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut items: Query<(Entity, &WorldItem, &mut Transform), Without<Dropping>>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
+    if let Some(p) = piano.as_ref().filter(|p| !p.hint.is_empty()) {
+        *aim = Aim { hint: p.hint.clone(), ..default() };
+        for (_, w, mut t) in &mut items {
+            t.translation = t.translation.lerp(w.rest.translation, 0.3);
+        }
+        return;
+    }
     let Some(cam) = cameras.iter().next() else { return };
     let o = cam.translation();
     let d = cam.forward().as_vec3();
@@ -80,15 +88,23 @@ fn aim(
         }
     }
     let table = table_hit(o, d, REACH);
+    let house = crate::house::ray_hit(o, d, REACH);
     let ground = ray_ground(o, d);
     let held = inv.held();
     *aim = Aim::default();
-    let nearest = [best_item.map(|b| b.1), table, ground].into_iter().flatten().fold(f32::MAX, f32::min);
+    let nearest = [best_item.map(|b| b.1), table, house.map(|h| h.0), ground]
+        .into_iter()
+        .flatten()
+        .fold(f32::MAX, f32::min);
     if let Some((e, t)) = best_item.filter(|b| b.1 <= nearest) {
         aim.item = Some(e);
         aim.spot = Some(o + d * t);
     } else if table.is_some_and(|t| t <= nearest) {
         aim.spot = Some(o + d * table.unwrap());
+    } else if let Some((t, on_floor)) = house.filter(|h| h.0 <= nearest) {
+        if on_floor {
+            aim.spot = Some(o + d * t);
+        }
     } else if let Some(t) = ground {
         let p = o + d * t;
         let cell = p.xz().floor().as_ivec2();
@@ -194,8 +210,9 @@ pub struct Hands {
     /// the item on show in the hand, and how far raised (0 down out of sight, 1 up)
     shown: Option<Item>,
     raise: f32,
-    /// walking bob, and the lag of the hand behind the look
+    /// walking bob, and the lag of the hand behind the look and jump
     bob: f32,
+    ground: f32,
     sway: Vec2,
     last_eye: Vec3,
     /// a held pose for the windowless renders: VILLAGE_HAND=swing:0.2
@@ -208,7 +225,7 @@ impl Default for Hands {
             let (m, t) = v.split_once(':').unwrap_or((&v, "0"));
             Some((Motion::parse(m)?, t.parse().ok()?))
         });
-        Hands { motion: Motion::Idle, t: 0.0, fired: false, cell: IVec2::ZERO, spot: Vec3::ZERO, shown: None, raise: 0.0, bob: 0.0, sway: Vec2::ZERO, last_eye: Vec3::ZERO, frozen }
+        Hands { motion: Motion::Idle, t: 0.0, fired: false, cell: IVec2::ZERO, spot: Vec3::ZERO, shown: None, raise: 0.0, bob: 0.0, ground: 1.0, sway: Vec2::ZERO, last_eye: Vec3::ZERO, frozen }
     }
 }
 
@@ -257,12 +274,16 @@ fn use_hands(
     mouse: Res<ButtonInput<MouseButton>>,
     cursor: Single<&CursorOptions>,
     aim: Res<Aim>,
+    piano: Option<Res<crate::piano::PianoState>>,
     mut hands: ResMut<Hands>,
     mut inv: ResMut<Inventory>,
     looks: Option<Res<ItemLooks>>,
     mut items: Query<(&mut WorldItem, &Transform)>,
     rig: Query<&GlobalTransform, With<HandRig>>,
 ) {
+    if piano.as_ref().is_some_and(|p| p.hovered.is_some() || p.consumed_click) {
+        return;
+    }
     if cursor.grab_mode == CursorGrabMode::None || hands.busy() {
         return;
     }
@@ -498,6 +519,7 @@ fn move_hand(
     mut hands: ResMut<Hands>,
     looks: Option<Res<ItemLooks>>,
     motion: Option<Res<AccumulatedMouseMotion>>,
+    player: Option<Single<&crate::Player>>,
     mut rig: Query<(Entity, &mut Transform, &GlobalTransform), With<HandRig>>,
     held: Query<Entity, With<HeldMesh>>,
 ) {
@@ -522,17 +544,20 @@ fn move_hand(
         hands.raise = (hands.raise + dt * 5.0).min(1.0);
     }
 
-    // walking bob, from how fast the eye moves over the ground
+    // walking bob, from how fast the eye moves over the ground while on foot
+    let on_foot = player.as_ref().is_none_or(|p| !p.flying && p.grounded);
+    let vy = player.as_ref().map_or(0.0, |p| p.vertical_speed());
+    hands.ground += ((if on_foot { 1.0 } else { 0.0 }) - hands.ground) * (1.0 - (-12.0 * dt).exp());
     let eye = g.translation() - g.rotation() * HAND_AT;
     let speed = ((eye - hands.last_eye).xz().length() / dt.max(1e-4)).min(10.0);
     hands.last_eye = eye;
-    hands.bob += dt * speed * 2.2;
-    let stride = (speed / 3.2).min(1.5);
+    hands.bob += dt * speed * 2.2 * hands.ground;
+    let stride = (speed / 3.2).min(1.5) * hands.ground;
     let bob = Vec3::new(hands.bob.sin() * 0.012, -(hands.bob.sin().abs()) * 0.016, 0.0) * stride;
-    // and the hand lagging behind the look a touch
+    // and the hand lagging behind the look and any jump or landing
     let look = motion.map(|m| m.delta).unwrap_or_default();
-    let target = Vec2::new(-look.x, look.y) * 0.0004;
-    hands.sway = hands.sway.lerp(target.clamp(Vec2::splat(-0.04), Vec2::splat(0.04)), 1.0 - (-10.0 * dt).exp());
+    let target = Vec2::new(-look.x, look.y) * 0.0004 + Vec2::new(0.0, -vy * 0.0035);
+    hands.sway = hands.sway.lerp(target.clamp(Vec2::splat(-0.045), Vec2::splat(0.045)), 1.0 - (-10.0 * dt).exp());
 
     let (off, pitch, roll) = motion_pose(hands.motion, hands.t);
     let r = 1.0 - hands.raise;
@@ -667,7 +692,7 @@ fn fly_bits(mut commands: Commands, time: Res<Time>, mut bits: Query<(Entity, &m
         let v = b.vel + GRAVITY * dt;
         b.vel = v * (1.0 - drag * dt * 0.5);
         let mut p = t.translation + b.vel * dt;
-        let g = terrain::height(p.xz()) + 0.01;
+        let g = crate::house::floor_at(p.xz(), p.y) + 0.01;
         if p.y < g {
             p.y = g;
             if b.sticks {

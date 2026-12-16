@@ -3,7 +3,7 @@
 //!
 //! Controls
 //!   mouse ........ look            WASD ...... walk (Shift to hurry)
-//!   F ............ fly / walk      Space / C . up / down while flying
+//!   Space ........ jump            F ......... fly / walk (Space / C up / down)
 //!   P ............ cycle the paint style (clean, pixels, dots)
 //!   [ / ] ........ smaller / larger pixels or dots
 //!   B ............ cycle the bloom (off, soft, strong)
@@ -22,14 +22,17 @@ mod crops;
 mod editor;
 mod farm;
 mod hands;
+mod house;
 mod inventory_ui;
 mod items;
 mod light;
 mod map;
 mod meadow;
 mod paint;
+mod piano;
 mod props;
 mod terrain;
+mod trees;
 
 use std::f32::consts::FRAC_PI_2;
 use std::time::{Duration, Instant};
@@ -55,6 +58,10 @@ use light::Look;
 use paint::{Paint, Style};
 
 const EYE: f32 = 1.65;
+const GRAVITY: f32 = 20.0;
+const JUMP_SPEED: f32 = 6.3;
+const MAX_FALL: f32 = 45.0;
+const JUMP_BUFFER: f32 = 0.12;
 /// How far from the farm you can walk.
 const BOUNDS: f32 = 170.0;
 const SHOT_SIZE: (u32, u32) = (1600, 900);
@@ -75,6 +82,149 @@ fn shots_dir() -> Option<String> {
 #[derive(Component)]
 pub struct Player {
     pub flying: bool,
+    pub grounded: bool,
+    vel_xz: Vec2,
+    vel_y: f32,
+    jump_buf: f32,
+    /// how far the eye still lags a rise or fall in the ground
+    smooth: f32,
+    /// a brief give in the knees on landing, and its rate
+    dip: f32,
+    dip_vel: f32,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Player {
+            flying: false,
+            grounded: true,
+            vel_xz: Vec2::ZERO,
+            vel_y: 0.0,
+            jump_buf: 0.0,
+            smooth: 0.0,
+            dip: 0.0,
+            dip_vel: 0.0,
+        }
+    }
+}
+
+impl Player {
+    /// Vertical speed of the eye from jumping, falling and landing.
+    pub fn vertical_speed(&self) -> f32 {
+        self.vel_y + self.dip_vel
+    }
+
+    fn step(&mut self, t: &mut Transform, dir: Vec3, hurry: bool, jump_pressed: bool, dt: f32) {
+        let dt = dt.clamp(0.0, 0.05);
+        if self.flying {
+            let speed = if hurry { 80.0 } else { 22.0 };
+            let mut p = t.translation + dir.normalize_or_zero() * speed * dt;
+            let floor = house::floor_at(p.xz(), p.y - EYE) + EYE;
+            p.y = p.y.max(floor);
+            t.translation = p;
+            self.grounded = p.y <= floor + 0.01;
+            self.vel_xz = Vec2::ZERO;
+            self.vel_y = 0.0;
+            self.jump_buf = 0.0;
+            self.smooth = 0.0;
+            self.dip = 0.0;
+            self.dip_vel = 0.0;
+            return;
+        }
+
+        if jump_pressed {
+            self.jump_buf = JUMP_BUFFER;
+        } else {
+            self.jump_buf = (self.jump_buf - dt).max(0.0);
+        }
+        if dt <= 0.0 {
+            return;
+        }
+
+        let old_xz = t.translation.xz();
+        let mut phys_y = t.translation.y - self.smooth - self.dip;
+        let feet = phys_y - EYE;
+        let old_target = house::floor_at(old_xz, feet) + EYE;
+        if self.grounded && phys_y > old_target + 0.05 {
+            self.grounded = false;
+        }
+
+        let speed = if hurry { 7.0 } else { 3.2 };
+        let wish = (dir.normalize_or_zero() * speed).xz();
+        if self.grounded {
+            self.vel_xz = wish;
+        } else {
+            let rate = if wish != Vec2::ZERO { 8.0 } else { 1.8 };
+            self.vel_xz = self.vel_xz.lerp(wish, 1.0 - (-rate * dt).exp());
+        }
+
+        let mut xz = old_xz + self.vel_xz * dt;
+        if xz.length() > BOUNDS {
+            let n = xz.normalize();
+            xz = n * BOUNDS;
+            let out = self.vel_xz.dot(n);
+            if out > 0.0 {
+                self.vel_xz -= n * out;
+            }
+        }
+        let pushed = house::push_out(xz, feet);
+        if pushed != xz {
+            let n = (pushed - xz).normalize_or_zero();
+            let into = self.vel_xz.dot(n);
+            if into < 0.0 {
+                self.vel_xz -= n * into;
+            }
+            xz = pushed;
+        }
+        // no walking through tree trunks
+        for tree in &farm::farm().trees {
+            let d = xz - tree.at;
+            let min = tree.trunk + 0.35;
+            if d.length() < min {
+                let n = d.normalize_or(Vec2::X);
+                xz = tree.at + n * min;
+                let into = self.vel_xz.dot(n);
+                if into < 0.0 {
+                    self.vel_xz -= n * into;
+                }
+            }
+        }
+
+        let target = house::floor_at(xz, feet) + EYE;
+        let v_ground = ((target - old_target) / dt).clamp(-6.0, 4.0);
+
+        if self.grounded && self.jump_buf > 0.0 {
+            self.grounded = false;
+            self.jump_buf = 0.0;
+            self.vel_y = JUMP_SPEED.max(v_ground + 2.5);
+        }
+
+        if self.grounded {
+            self.smooth = ((self.smooth + phys_y - target) * (-14.0 * dt).exp()).clamp(-0.4, 0.4);
+            phys_y = target;
+        } else {
+            self.smooth *= (-14.0 * dt).exp();
+            let next_vel = (self.vel_y - GRAVITY * dt).max(-MAX_FALL);
+            phys_y += 0.5 * (self.vel_y + next_vel) * dt;
+            self.vel_y = next_vel;
+            if phys_y <= target {
+                let impact = (v_ground - self.vel_y).clamp(0.0, 12.0);
+                phys_y = target;
+                self.vel_y = 0.0;
+                self.grounded = true;
+                self.dip_vel = (self.dip_vel - impact * 0.35).max(-4.5);
+            }
+        }
+
+        // critically damped give in the knees on landing
+        let w = 18.0;
+        let e = (-w * dt).exp();
+        let c = self.dip_vel + w * self.dip;
+        self.dip = (self.dip + c * dt) * e;
+        self.dip_vel = (self.dip_vel - w * c * dt) * e;
+
+        t.translation = Vec3::new(xz.x, phys_y + self.smooth + self.dip, xz.y);
+    }
 }
 
 #[derive(Component)]
@@ -108,30 +258,41 @@ fn main() {
             scale: 1.0,
             bloom: env_or("VILLAGE_BLOOM", 1.0) as usize % BLOOMS.len(),
         });
+    let asset_plugin = AssetPlugin {
+        file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
+        ..default()
+    };
     if headless {
         app.add_plugins((
             DefaultPlugins
+                .set(asset_plugin)
                 .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
                 .disable::<WinitPlugin>(),
             ScheduleRunnerPlugin::run_loop(Duration::ZERO),
         ));
     } else {
-        app.add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "Farm".into(), ..default() }),
-            ..default()
-        }));
+        app.add_plugins(
+            DefaultPlugins
+                .set(asset_plugin)
+                .set(WindowPlugin {
+                    primary_window: Some(Window { title: "Farm".into(), ..default() }),
+                    ..default()
+                }),
+        );
     }
     app.add_plugins((meadow::MeadowPlugin, light::LightPlugin, paint::PaintPlugin, terrain::TerrainPlugin, farm::FarmPlugin))
         .add_plugins((
+            house::HousePlugin,
+            piano::PianoPlugin { interactive: !headless },
             crops::CropsPlugin { demo: headless },
-            items::ItemsPlugin { stocked: headless },
+            items::ItemsPlugin { stocked: headless && std::env::var("VILLAGE_SHOWCASE").is_err() },
             hands::HandsPlugin,
             inventory_ui::InventoryUiPlugin { interactive: !headless },
             editor::EditorPlugin { interactive: !headless },
         ))
         .add_systems(Startup, (terrain::setup_assets, setup_scene))
         .add_systems(Update, apply_brush)
-        .add_systems(Update, (look_around, walk, controls, update_hud).run_if(|| shots_dir().is_none()))
+        .add_systems(Update, (controls.after(piano::interact_piano), look_around, walk, update_hud).chain().run_if(|| shots_dir().is_none()))
         .add_systems(Update, shots.run_if(|| shots_dir().is_some()))
         .run();
 }
@@ -150,15 +311,30 @@ fn setup_scene(
         CascadeShadowConfigBuilder { first_cascade_far_bound: 16.0, maximum_distance: 240.0, ..default() }.build(),
     ));
 
-    // at the yard gate, looking in
+    // at the yard gate, looking in toward the table, yard, and farmhouse
     let mut start = Vec2::new(4.0, 0.8);
-    let mut ahead = Vec3::new(-1.0, -0.35, -0.1).normalize();
-    // VILLAGE_START=grove: begin looking down the river at the oaks
-    if std::env::var("VILLAGE_START").is_ok_and(|s| s == "grove") {
-        start = Vec2::new(-14.0, 38.0);
-        ahead = Vec3::new(-0.2, 0.0, 1.0).normalize();
+    let mut start_floor = terrain::height(start);
+    let mut ahead = Vec3::new(-1.0, -0.22, -0.35).normalize();
+    // VILLAGE_START=grove|house|piano
+    match std::env::var("VILLAGE_START").ok().as_deref() {
+        Some("grove") => {
+            start = Vec2::new(-14.0, 38.0);
+            start_floor = terrain::height(start);
+            ahead = Vec3::new(-0.2, 0.0, 1.0).normalize();
+        }
+        Some("house") => {
+            start = Vec2::new(-8.2, -13.6);
+            start_floor = house::interior_floor_y();
+            ahead = Vec3::new(0.22, -0.05, -1.0).normalize();
+        }
+        Some("piano") => {
+            start = Vec2::new(house::PIANO_ORIGIN.x, house::PIANO_ORIGIN.z + 0.68);
+            start_floor = house::interior_floor_y();
+            ahead = Vec3::new(0.0, -0.82, -0.58).normalize();
+        }
+        _ => {}
     }
-    let eye = Vec3::new(start.x, terrain::height(start) + EYE, start.y);
+    let eye = Vec3::new(start.x, start_floor + EYE, start.y);
 
     let shot_target = shots_dir().map(|_| {
         let mut target = Image::new_target_texture(SHOT_SIZE.0, SHOT_SIZE.1, TextureFormat::Rgba8UnormSrgb, None);
@@ -193,7 +369,7 @@ fn setup_scene(
     let camera = camera.id();
     commands
         .spawn((
-            Player { flying: false },
+            Player::default(),
             terrain::Streamer,
             Transform::from_translation(eye).looking_to(ahead, Vec3::Y),
             Visibility::default(),
@@ -240,8 +416,8 @@ fn look_around(motion: Res<AccumulatedMouseMotion>, cursor: Single<&CursorOption
     player.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
 }
 
-fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut Transform, &Player)>) {
-    let (mut t, player) = player.into_inner();
+fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut Transform, &mut Player)>) {
+    let (mut t, mut player) = player.into_inner();
     let (yaw, _, _) = t.rotation.to_euler(EulerRot::YXZ);
     let fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
     let right = Vec3::new(-fwd.z, 0.0, fwd.x);
@@ -260,8 +436,6 @@ fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut T
             dir += v;
         }
     }
-    let dt = time.delta_secs();
-    let ground = |p: Vec3| terrain::height(p.xz()) + EYE;
     if player.flying {
         if keys.pressed(KeyCode::Space) {
             dir += Vec3::Y;
@@ -269,28 +443,10 @@ fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut T
         if keys.pressed(KeyCode::KeyC) {
             dir -= Vec3::Y;
         }
-        let speed = if keys.pressed(KeyCode::ShiftLeft) { 80.0 } else { 22.0 };
-        let mut p = t.translation + dir.normalize_or_zero() * speed * dt;
-        p.y = p.y.max(ground(p));
-        t.translation = p;
-    } else {
-        let speed = if keys.pressed(KeyCode::ShiftLeft) { 7.0 } else { 3.2 };
-        let mut xz = t.translation.xz() + (dir.normalize_or_zero() * speed * dt).xz();
-        if xz.length() > BOUNDS {
-            xz = xz.normalize() * BOUNDS;
-        }
-        // no walking through tree trunks
-        for tree in &farm::farm().trees {
-            let d = xz - tree.at;
-            let min = tree.trunk + 0.35;
-            if d.length() < min {
-                xz = tree.at + d.normalize_or(Vec2::X) * min;
-            }
-        }
-        let target = ground(Vec3::new(xz.x, 0.0, xz.y));
-        let y = t.translation.y + (target - t.translation.y) * (1.0 - (-14.0 * dt).exp());
-        t.translation = Vec3::new(xz.x, y, xz.y);
     }
+    let hurry = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let jump = keys.just_pressed(KeyCode::Space);
+    player.step(&mut t, dir, hurry, jump, time.delta_secs());
 }
 
 fn controls(
@@ -300,13 +456,15 @@ fn controls(
     mut brush: ResMut<Brush>,
     mut player: Single<&mut Player>,
     editing: Res<editor::Editing>,
+    piano: Option<Res<piano::PianoState>>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
     }
-    // in the editor the pointer stays free, to point at things
-    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) && !editing.0 {
+    // in the editor (or while clicking piano keys) the pointer stays free
+    let on_piano = piano.as_ref().is_some_and(|p| p.consumed_click);
+    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) && !editing.0 && !on_piano {
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
     }
@@ -351,7 +509,7 @@ fn update_hud(
         *fps
     );
     if cursor.grab_mode == CursorGrabMode::None {
-        s += "\nclick to look around";
+        s += "\nclick to look around (or click piano keys to play)";
     }
     hud.0 = s;
 }
@@ -361,37 +519,81 @@ fn update_hud(
 // ---------------------------------------------------------------------------
 
 struct View {
-    name: &'static str,
+    name: String,
     eye: Vec3,
     at: Vec3,
 }
 
-/// Some places worth looking at round the farm.
+/// Some places worth looking at round the farm (or the 10-tree showcase when `VILLAGE_SHOWCASE=1`).
 fn views(_look: &Look) -> Vec<View> {
     let on_ground = |x: f32, z: f32, up: f32| Vec3::new(x, terrain::height(Vec2::new(x, z)) + up, z);
+    if std::env::var("VILLAGE_SHOWCASE").is_ok() {
+        let mut out = vec![];
+        let items = farm::showcase_items();
+        for (i, it) in items.iter().enumerate() {
+            let tk = it.kind.tree_kind().unwrap();
+            let h = tk.height(it.size);
+            let r = tk.reach(it.size);
+            // Distance so the entire tree fills ~75% of the frame nicely
+            let dist = (h * 0.92).max(r * 2.15).max(12.0);
+            let eye = on_ground(it.at.x + dist, it.at.y - dist * 0.25, EYE + (h * 0.08).min(1.5));
+            let at = on_ground(it.at.x, it.at.y, h * 0.46);
+            out.push(View { name: format!("opt{:02}_{}", i + 1, tk.word()), eye, at });
+
+            // Closer trunk & branching structure shot (for willow, step cleanly beneath its hanging curtain)
+            let tdist = if tk == trees::TreeKind::Willow { 4.2 } else { (h * 0.42).clamp(6.0, 11.5) };
+            let teye = on_ground(it.at.x + tdist, it.at.y - tdist * 0.35, EYE);
+            let tat = on_ground(it.at.x, it.at.y, (h * 0.26).max(2.6));
+            out.push(View { name: format!("trunk{:02}_{}", i + 1, tk.word()), eye: teye, at: tat });
+        }
+        // Two wide meadow panoramas showing 5 trees together in the landscape
+        let z_a = -45.0 - 2.0 * 28.0;
+        out.push(View {
+            name: "lineup_a".into(),
+            eye: on_ground(12.0 + 68.0, z_a - 14.0, 4.5),
+            at: on_ground(12.0, z_a, 8.0),
+        });
+        let z_b = -45.0 - 7.0 * 28.0;
+        out.push(View {
+            name: "lineup_b".into(),
+            eye: on_ground(12.0 + 68.0, z_b - 14.0, 4.5),
+            at: on_ground(12.0, z_b, 8.0),
+        });
+        return out;
+    }
+    let in_house = |x: f32, z: f32, up: f32| Vec3::new(x, house::interior_floor_y() + up, z);
+    let p = house::PIANO_ORIGIN;
     vec![
         // down the river: the oaks, from the farm's end of the meadow
-        View { name: "grove", eye: on_ground(-14.0, 38.0, EYE), at: on_ground(-24.0, 85.0, 4.0) },
+        View { name: "grove".into(), eye: on_ground(-14.0, 38.0, EYE), at: on_ground(-24.0, 85.0, 4.0) },
         // in among them, on the bank
-        View { name: "bank", eye: on_ground(-17.0, 72.0, EYE), at: on_ground(-30.0, 98.0, 2.5) },
+        View { name: "bank".into(), eye: on_ground(-17.0, 72.0, EYE), at: on_ground(-30.0, 98.0, 2.5) },
         // the table, with the things laid out on it
-        View { name: "table", eye: on_ground(1.6, -0.6, EYE), at: on_ground(-0.6, -1.8, 0.6) },
-        // at the gate, the demo plot in the yard
-        View { name: "gate", eye: on_ground(4.0, 0.8, EYE), at: on_ground(-8.0, -3.5, 0.3) },
+        View { name: "table".into(), eye: on_ground(1.6, -0.6, EYE), at: on_ground(-0.6, -1.8, 0.6) },
+        // at the gate, the demo plot and farmhouse in the yard
+        View { name: "gate".into(), eye: on_ground(4.0, 0.8, EYE), at: on_ground(-8.0, -9.5, 1.4) },
+        // the old Pennsylvania farmhouse and its sagging front porch, from the yard
+        View { name: "house".into(), eye: on_ground(1.5, -3.5, EYE), at: Vec3::new(-8.5, 2.3, -14.5) },
+        // inside the open vaulted farmhouse, looking across the wide floorboards to the stone hearth
+        View { name: "interior".into(), eye: in_house(-3.2, -13.6, EYE), at: in_house(-13.8, -16.8, 1.55) },
+        // looking across the sunlit open hall toward the upright piano
+        View { name: "hall_piano".into(), eye: in_house(-11.2, -14.5, EYE), at: p + Vec3::new(-0.15, 0.85, 0.0) },
+        // standing right at the upright piano, ready to click the keys
+        View { name: "piano".into(), eye: p + Vec3::new(0.10, 1.48, 0.74), at: p + Vec3::new(-0.02, 0.76, 0.06) },
         // down among the crops
-        View { name: "plot", eye: on_ground(-3.2, -1.0, 1.2), at: on_ground(-9.0, -4.5, 0.5) },
+        View { name: "plot".into(), eye: on_ground(-3.2, -1.0, 1.2), at: on_ground(-9.0, -4.5, 0.5) },
         // the sunflowers, with the sun on their faces
-        View { name: "flowers", eye: on_ground(-4.0, -9.0, 1.5), at: on_ground(-9.0, -5.0, 1.6) },
+        View { name: "flowers".into(), eye: on_ground(-4.0, -8.5, 1.5), at: on_ground(-9.0, -5.0, 1.6) },
         // the river
-        View { name: "river", eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
+        View { name: "river".into(), eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
         // the old oak, over the back fence
-        View { name: "oak", eye: on_ground(9.0, 3.0, EYE), at: on_ground(-5.0, 27.0, 7.0) },
+        View { name: "oak".into(), eye: on_ground(9.0, 3.0, EYE), at: on_ground(-5.0, 27.0, 7.0) },
         // the old oak against the sun, its edges lit through
-        View { name: "backlit", eye: on_ground(-16.0, 42.0, EYE), at: on_ground(-5.0, 27.0, 6.0) },
+        View { name: "backlit".into(), eye: on_ground(-16.0, 42.0, EYE), at: on_ground(-5.0, 27.0, 6.0) },
         // under it, by its trunk
-        View { name: "under", eye: on_ground(3.0, 17.0, EYE), at: on_ground(-5.0, 27.0, 3.0) },
-        // the yard from the air
-        View { name: "aerial", eye: on_ground(25.0, 25.0, 22.0), at: on_ground(-8.0, -4.0, 0.0) },
+        View { name: "under".into(), eye: on_ground(3.0, 17.0, EYE), at: on_ground(-5.0, 27.0, 3.0) },
+        // the yard and farmhouse from the air
+        View { name: "aerial".into(), eye: on_ground(25.0, 25.0, 22.0), at: on_ground(-8.0, -8.0, 0.0) },
     ]
 }
 
@@ -429,7 +631,7 @@ fn shots(
             info!("view {name}: eye {eye} looking at {at}");
             plan.push((f, Box::new(move |_, t, _| *t = Transform::from_translation(eye).looking_at(at, Vec3::Y))));
             // let the land stream in round the new spot
-            f += 120;
+            f += if std::env::var("VILLAGE_SHOWCASE").is_ok() { 45 } else { 120 };
             for style in styles.clone() {
                 plan.push((f, Box::new(move |_, _, b| b.style = style)));
                 f += 4;
@@ -464,5 +666,108 @@ fn shots(
         }
         info!("shots done in {:.1}s", start.elapsed().as_secs_f32());
         exit.write(AppExit::Success);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_at(xz: Vec2) -> (Player, Transform) {
+        let y = terrain::height(xz) + EYE;
+        (Player::default(), Transform::from_xyz(xz.x, y, xz.y))
+    }
+
+    #[test]
+    fn jump_arcs_and_lands() {
+        let (mut p, mut t) = spawn_at(Vec2::new(4.0, 0.8));
+        let base_y = t.translation.y;
+        let dt = 1.0 / 60.0;
+
+        p.step(&mut t, Vec3::ZERO, false, true, dt);
+        assert!(!p.grounded);
+
+        let mut peak = base_y;
+        let mut landed_at = None;
+        for f in 1..90 {
+            p.step(&mut t, Vec3::ZERO, false, false, dt);
+            peak = peak.max(t.translation.y);
+            if p.grounded && landed_at.is_none() {
+                landed_at = Some(f);
+            }
+        }
+        let rise = peak - base_y;
+        assert!((0.9..=1.1).contains(&rise), "unexpected jump height {rise}");
+        assert!(landed_at.is_some_and(|f| (34..=42).contains(&f)), "unexpected airtime {landed_at:?}");
+        assert!((t.translation.y - base_y).abs() < 0.005, "didn't settle back to eye height");
+    }
+
+    #[test]
+    fn no_double_jump_but_landing_buffer_fires() {
+        let (mut p, mut t) = spawn_at(Vec2::new(4.0, 0.8));
+        let base_y = t.translation.y;
+        let dt = 1.0 / 60.0;
+
+        p.step(&mut t, Vec3::ZERO, false, true, dt);
+        // pressing Space near the apex must not boost into a double jump
+        for f in 1..22 {
+            p.step(&mut t, Vec3::ZERO, false, f == 15, dt);
+        }
+        assert!(t.translation.y - base_y < 1.1, "mid-air press boosted height");
+
+        // wait until just before touchdown, press Space early, and confirm it chains
+        while !p.grounded {
+            let near_ground = t.translation.y - base_y < 0.18 && p.vel_y < 0.0;
+            p.step(&mut t, Vec3::ZERO, false, near_ground && p.jump_buf == 0.0, dt);
+        }
+        p.step(&mut t, Vec3::ZERO, false, false, dt);
+        assert!(!p.grounded, "buffered jump should launch on the next step after touchdown");
+    }
+
+    #[test]
+    fn uphill_and_downhill_runs_jump_cleanly() {
+        // run down into the river bed and jump mid-slope; run back up the bank and jump
+        let (mut p, mut t) = spawn_at(Vec2::new(-24.0, 0.0));
+        let dt = 1.0 / 60.0;
+        for _ in 0..20 {
+            p.step(&mut t, -Vec3::X, true, false, dt);
+            assert!(p.grounded, "running downhill shouldn't float off the slope");
+        }
+        p.step(&mut t, -Vec3::X, true, true, dt);
+        assert!(!p.grounded, "should jump while running downhill");
+        for _ in 0..80 {
+            p.step(&mut t, Vec3::ZERO, false, false, dt);
+        }
+        assert!(p.grounded);
+
+        // sprint up the river bank and jump mid-climb
+        let (mut p, mut t) = spawn_at(Vec2::new(terrain::river_x(0.0) + 1.5, 0.0));
+        for _ in 0..10 {
+            p.step(&mut t, Vec3::X, true, false, dt);
+        }
+        p.step(&mut t, Vec3::X, true, true, dt);
+        assert!(!p.grounded, "uphill jump must not cancel on takeoff");
+        p.step(&mut t, Vec3::X, true, false, dt);
+        assert!(t.translation.y > terrain::height(t.translation.xz()) + EYE - 0.3);
+    }
+
+    #[test]
+    fn dropping_out_of_flight_falls_to_ground() {
+        let (mut p, mut t) = spawn_at(Vec2::new(4.0, 0.8));
+        let dt = 1.0 / 60.0;
+        p.flying = true;
+        for _ in 0..20 {
+            p.step(&mut t, Vec3::Y, false, false, dt);
+        }
+        assert!(!p.grounded);
+        p.flying = false;
+        p.step(&mut t, Vec3::ZERO, false, false, dt);
+        assert!(!p.grounded);
+        for _ in 0..120 {
+            p.step(&mut t, Vec3::ZERO, false, false, dt);
+        }
+        assert!(p.grounded);
+        let floor = terrain::height(t.translation.xz()) + EYE;
+        assert!((t.translation.y - floor).abs() < 0.01);
     }
 }

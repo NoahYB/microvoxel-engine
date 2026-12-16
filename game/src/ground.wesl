@@ -40,8 +40,8 @@ fn ground_colour(p: vec2<f32>, n: vec3<f32>, dist: f32) -> vec3<f32> {
     // bare earth where the grass is thin
     let soil = SOIL * (0.85 + 0.3 * vnoise(p / 3.0, 71u));
     c = mix(soil, c, smoothstep(0.05, 0.6, density));
-    // the track's packed earth, dusty in the ruts
-    let wear = track_wear(p);
+    // the track's packed earth and the footpath to the farmhouse
+    let wear = max(track_wear(p), path_wear(p) * 0.82);
     let dirt = srgb(vec3<f32>(0.46, 0.38, 0.27)) * (0.8 + 0.35 * vnoise(p / 0.9, 74u));
     c = mix(c, dirt, wear * 0.85);
     // wet mud along the river, and the bed beneath the water

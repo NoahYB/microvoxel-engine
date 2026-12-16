@@ -173,8 +173,8 @@ fn fill_catalogue(mut commands: Commands, mut doc: ResMut<Doc>, list: Single<Ent
         for (i, e) in doc.catalogue.iter().enumerate() {
             let tag = match (e.kind, e.seed) {
                 (Kind::Rock, _) => "rock".to_string(),
-                (Kind::Oak, Some(s)) => format!("oak {:.2}  #{s}", e.size),
-                (Kind::Oak, None) => format!("oak {:.2}", e.size),
+                (Kind::Tree(tk), Some(s)) => format!("{} {:.2}  #{s}", tk.word(), e.size),
+                (Kind::Tree(tk), None) => format!("{} {:.2}", tk.word(), e.size),
             };
             p.spawn((
                 CatalogueButton(i),
@@ -231,7 +231,7 @@ fn show_status(doc: Res<Doc>, shown: Res<Shown>, mut status: Single<&mut Text, W
         s += &format!("placing: {}\n", e.name);
     }
     if let Some(it) = doc.selected.and_then(|id| doc.get(id)) {
-        s += &format!("selected: {} {:.2}  #{}\nat {:.0}, {:.0}\n", if it.kind == Kind::Oak { "oak" } else { "rock" }, it.size, it.seed, it.at.x, it.at.y);
+        s += &format!("selected: {} {:.2}  #{}\nat {:.0}, {:.0}\n", it.kind.word(), it.size, it.seed, it.at.x, it.at.y);
     }
     if !shown.growing.is_empty() {
         s += &format!("growing {} tree{}...\n", shown.growing.len(), if shown.growing.len() == 1 { "" } else { "s" });
@@ -353,7 +353,7 @@ fn point(
         let base = Vec3::new(it.at.x, terrain::height(it.at), it.at.y);
         let (d, t) = ray_to_upright(ray, base, it.height());
         let reach = match it.kind {
-            Kind::Oak => it.reach() * 0.55,
+            Kind::Tree(_) => it.reach() * 0.65,
             Kind::Rock => it.reach() + 0.4,
         };
         if d < reach && best.is_none_or(|(bt, _)| t < bt) {
@@ -458,7 +458,7 @@ fn edit(
         let it = doc.get_mut(id).unwrap();
         let k = (1.0 + 0.04 * notches.signum() * notches.abs().min(3.0)).max(0.5);
         it.size = match it.kind {
-            Kind::Oak => (it.size * k).clamp(0.25, 1.4),
+            Kind::Tree(_) => (it.size * k).clamp(0.25, 1.4),
             Kind::Rock => (it.size * k).clamp(0.3, 5.0),
         };
         doc.status = String::new();
@@ -479,7 +479,7 @@ fn edit(
     }
     if keys.just_pressed(KeyCode::KeyK) {
         let it = *doc.get(id).unwrap();
-        let name = format!("{} #{}", if it.kind == Kind::Oak { "Oak" } else { "Rock" }, it.seed);
+        let name = format!("{} #{}", it.kind.label(), it.seed);
         let e = map::add_favourite(&it, &name);
         doc.catalogue.push(e);
         doc.catalogue_changed = true;
@@ -548,7 +548,7 @@ fn sync_world(
                     .id();
                 shown.now.insert(it.id, (*it, vec![e]));
             }
-            Kind::Oak => {
+            Kind::Tree(_) => {
                 // while it's dragged about, carry the old tree along with it
                 if let Some((was, ents)) = shown.now.get(&it.id) {
                     let d = it.at - was.at;
@@ -564,7 +564,7 @@ fn sync_world(
                 let dragging = doc.drag.as_ref().is_some_and(|d| d.id == it.id);
                 if settled && !already && !dragging {
                     let item = *it;
-                    let task = pool.spawn(async move { farm::tree_meshes(&farm::build_oak(&item).1) });
+                    let task = pool.spawn(async move { farm::tree_meshes(&farm::build_tree(&item).1) });
                     shown.growing.insert(it.id, (item, task));
                 }
             }
@@ -670,7 +670,7 @@ fn test_edits(mut doc: ResMut<Doc>, mut done: Local<bool>) {
     *done = true;
     let id = doc.next_id;
     doc.next_id += 2;
-    doc.items.push(Item { id, kind: Kind::Oak, at: Vec2::new(-12.0, 4.0), size: 0.45, lean: Vec2::ZERO, turn: 0.0, seed: 4242 });
+    doc.items.push(Item { id, kind: Kind::Tree(crate::trees::TreeKind::PastureOak), at: Vec2::new(-12.0, 4.0), size: 0.45, lean: Vec2::ZERO, turn: 0.0, seed: 4242 });
     doc.items.push(Item { id: id + 1, kind: Kind::Rock, at: Vec2::new(-4.0, 0.5), size: 1.8, lean: Vec2::ZERO, turn: 0.0, seed: 7 });
     doc.selected = Some(id);
     info!("editor test: placed an oak and a boulder");
