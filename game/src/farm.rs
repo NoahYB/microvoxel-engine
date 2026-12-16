@@ -25,7 +25,7 @@ use bevy::{
 };
 
 use crate::terrain::{self, RIVER_HALF, WATER_Y, pcg};
-use crate::{Look, world_shader};
+use crate::{Look, map, world_shader};
 
 // ---------------------------------------------------------------------------
 // Surface kinds (numbered as in weathered.wesl)
@@ -797,31 +797,6 @@ impl Builder {
 // The farm
 // ---------------------------------------------------------------------------
 
-/// Down the river from the farm: a stand of oaks on both banks, old and
-/// young, a couple leaning out over the water, and one great one alone in
-/// the meadow beyond, as a place to walk to.
-fn grove(b: &mut Builder) -> Vec<Tree> {
-    // (how far down the river, how far off its middle (+ east), size, lean toward the water)
-    let plan: [(f32, f32, f32, f32); 8] = [
-        (60.0, 8.0, 0.8, 0.16),
-        (68.0, -9.5, 0.62, 0.05),
-        (77.0, -17.0, 0.45, 0.0),
-        (88.0, 24.0, 1.0, 0.0),
-        (95.0, -8.0, 0.7, 0.2),
-        (103.0, -13.5, 0.42, 0.0),
-        (110.0, 9.5, 0.58, 0.08),
-        (118.0, -10.0, 0.52, 0.04),
-    ];
-    plan.iter()
-        .map(|&(z, off, size, tip)| {
-            let at = Vec2::new(terrain::river_x(z) + off, z);
-            // leaning toward the river, and a little downstream
-            let to_water = Vec2::new(-off.signum(), 0.25) * tip;
-            b.oak(at, size, to_water + Vec2::new(0.02, -0.02))
-        })
-        .collect()
-}
-
 /// A tree, for what goes on round its foot and under it.
 pub struct Tree {
     pub at: Vec2,
@@ -834,7 +809,9 @@ pub struct Tree {
 pub struct Farm {
     geo: Vec<Geo>,
     /// each tree's bark, leaf masses and leaves
-    tree_geo: Vec<[Geo; 3]>,
+    tree_geo: Vec<(u32, [Geo; 3])>,
+    /// what was placed on the map when the game started
+    pub items: Vec<map::Item>,
     tracks: Vec<Vec<Vec2>>,
     pub trees: Vec<Tree>,
 }
@@ -866,13 +843,18 @@ impl Farm {
         // and along the track's north side
         b.fence(&[Vec2::new(28.0, -1.8), Vec2::new(60.0, -0.5), Vec2::new(95.0, 1.5)], 0.9);
 
-        // the old oak behind the yard, leaning over its back fence
-        let mut trees = vec![b.oak(Vec2::new(-5.0, 27.0), 1.0, Vec2::new(0.07, -0.05))];
-        trees.extend(grove(&mut b));
+        // the trees, as placed on the map (map.txt, made with the editor)
+        let items = map::load();
+        let mut trees = vec![];
+        let mut tree_geo = vec![];
+        for it in items.iter().filter(|it| it.kind == map::Kind::Oak) {
+            let (tree, geo) = build_oak(it);
+            trees.push(tree);
+            tree_geo.push((it.id, geo));
+        }
 
         let tracks = vec![vec![Vec2::new(240.0, 14.0), Vec2::new(120.0, 8.0), Vec2::new(60.0, 3.5), Vec2::new(25.0, 1.4), Vec2::new(6.0, 0.6), Vec2::new(2.2, 0.6)]];
-        let tree_geo = std::mem::take(&mut b.trees);
-        Farm { geo: b.geo, tree_geo, tracks, trees }
+        Farm { geo: b.geo, tree_geo, tracks, trees, items }
     }
 
     /// Is this spot on the track or at a tree's foot (no rocks there)?
@@ -909,6 +891,44 @@ impl Farm {
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     terrain::smoothstep(e0, e1, x)
+}
+
+/// An oak as placed on the map, grown from its own seed: the same seed,
+/// the same tree, wherever it stands and whatever else is placed.
+pub fn build_oak(it: &map::Item) -> (Tree, [Geo; 3]) {
+    let mut b = Builder::new(it.seed);
+    let tree = b.oak(it.at, it.size, it.leaning());
+    (tree, b.trees.pop().unwrap_or_default())
+}
+
+/// A tree's three meshes: bark, the masses that cast its shadow, its leaves.
+pub fn tree_meshes(geo: &[Geo; 3]) -> [Option<Mesh>; 3] {
+    [0, 1, 2].map(|i| (!geo[i].idx.is_empty()).then(|| geo[i].mesh()))
+}
+
+/// The materials trees are drawn with.
+#[derive(Resource, Clone)]
+pub struct TreeLooks {
+    leafy: Handle<Foliage>,
+    worn: Vec<Handle<Weathered>>,
+}
+
+/// Puts a tree's meshes in the world, each marked as part of placed thing `id`.
+pub fn spawn_tree(commands: &mut Commands, meshes: &mut Assets<Mesh>, looks: &TreeLooks, id: u32, parts: [Option<Mesh>; 3], at: Transform) -> Vec<Entity> {
+    let mut out = vec![];
+    for (kind, mesh) in [BARK, SHADOW_ONLY, FOLIAGE].into_iter().zip(parts) {
+        let Some(mesh) = mesh else { continue };
+        let mesh = Mesh3d(meshes.add(mesh));
+        let e = if kind == FOLIAGE {
+            // single leaves cast no shadow of their own: the leaf masses
+            // inside the crown cast it for them, at a tiny fraction of the cost
+            commands.spawn((mesh, MeshMaterial3d(looks.leafy.clone()), at, NotShadowCaster, map::Placed(id))).id()
+        } else {
+            commands.spawn((mesh, MeshMaterial3d(looks.worn[kind].clone()), at, map::Placed(id))).id()
+        };
+        out.push(e);
+    }
+    out
 }
 
 pub fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
@@ -1036,31 +1056,22 @@ fn spawn_farm(
             })
         })
         .collect();
-    let mut spawn = |commands: &mut Commands, kind: usize, geo: &Geo| {
-        if geo.idx.is_empty() {
-            return;
-        }
-        let mesh = Mesh3d(meshes.add(geo.mesh()));
-        if kind == FOLIAGE {
-            // single leaves cast no shadow of their own: the leaf masses
-            // inside the crown cast it for them, at a tiny fraction of the cost
-            commands.spawn((mesh, MeshMaterial3d(leafy.clone()), Transform::default(), NotShadowCaster));
-        } else {
-            commands.spawn((mesh, MeshMaterial3d(worn[kind].clone()), Transform::default()));
-        }
-    };
     for (kind, geo) in farm.geo.iter().enumerate() {
-        spawn(&mut commands, kind, geo);
-    }
-    // each tree on its own, so those out of view aren't drawn
-    let mut leaves = 0;
-    for parts in &farm.tree_geo {
-        for (kind, geo) in [BARK, SHADOW_ONLY, FOLIAGE].into_iter().zip(parts) {
-            spawn(&mut commands, kind, geo);
+        if geo.idx.is_empty() {
+            continue;
         }
+        commands.spawn((Mesh3d(meshes.add(geo.mesh())), MeshMaterial3d(worn[kind].clone()), Transform::default()));
+    }
+    // each tree on its own, so those out of view aren't drawn (and the
+    // editor can rebuild it)
+    let looks = TreeLooks { leafy, worn };
+    let mut leaves = 0;
+    for (id, parts) in &farm.tree_geo {
+        spawn_tree(&mut commands, &mut meshes, &looks, *id, tree_meshes(parts), Transform::default());
         leaves += parts[2].idx.len() / 12;
     }
     info!("foliage: {leaves} leaves on {} trees", farm.tree_geo.len());
+    commands.insert_resource(looks);
     let lin = |c: Color| Vec4::from_array(c.to_linear().to_f32_array());
     let water = waters.add(ExtendedMaterial {
         base: StandardMaterial { perceptual_roughness: 0.06, reflectance: 0.5, ..default() },

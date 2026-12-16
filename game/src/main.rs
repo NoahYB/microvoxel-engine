@@ -12,17 +12,20 @@
 //!   Q ............ put down what you hold (Ctrl+Q all of it)
 //!   T (hold) ..... let time pass quickly
 //!   Esc .......... free the mouse
+//!   E ............ the map editor: place trees and rocks (see editor.rs)
 //!
 //! `VILLAGE_SHOTS=<dir>` renders a set of views without opening a window,
 //! saves them to <dir> and quits. `VILLAGE_STYLE=clean|pixels|dots` picks the
 //! starting style; `VILLAGE_EV` overrides the exposure.
 
 mod crops;
+mod editor;
 mod farm;
 mod hands;
 mod inventory_ui;
 mod items;
 mod light;
+mod map;
 mod meadow;
 mod paint;
 mod props;
@@ -70,8 +73,8 @@ fn shots_dir() -> Option<String> {
 }
 
 #[derive(Component)]
-struct Player {
-    flying: bool,
+pub struct Player {
+    pub flying: bool,
 }
 
 #[derive(Component)]
@@ -124,6 +127,7 @@ fn main() {
             items::ItemsPlugin { stocked: headless },
             hands::HandsPlugin,
             inventory_ui::InventoryUiPlugin { interactive: !headless },
+            editor::EditorPlugin { interactive: !headless },
         ))
         .add_systems(Startup, (terrain::setup_assets, setup_scene))
         .add_systems(Update, apply_brush)
@@ -295,12 +299,14 @@ fn controls(
     mut cursor: Single<&mut CursorOptions>,
     mut brush: ResMut<Brush>,
     mut player: Single<&mut Player>,
+    editing: Res<editor::Editing>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
     }
-    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) {
+    // in the editor the pointer stays free, to point at things
+    if cursor.grab_mode == CursorGrabMode::None && mouse.just_pressed(MouseButton::Left) && !editing.0 {
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
     }
