@@ -34,7 +34,12 @@ pub const PAINTED: usize = 4;
 pub const PLAIN: usize = 8;
 pub const BARK: usize = 9;
 pub const LEAVES: usize = 10;
-pub const KINDS: usize = 11;
+/// Single leaves, drawn with their own material (`foliage.wesl`), which sways them.
+pub const FOLIAGE: usize = 11;
+pub const KINDS: usize = 12;
+
+/// Leaves per square metre of clump surface.
+const LEAF_DENSITY: f32 = 26.0;
 
 pub fn srgb(r: f32, g: f32, b: f32) -> Vec3 {
     Vec3::new(r, g, b).powf(2.2)
@@ -50,6 +55,8 @@ pub struct Geo {
     nrm: Vec<Vec3>,
     col: Vec<Vec3>,
     idx: Vec<u32>,
+    /// only for foliage: how freely each leaf moves, and its phase (+2 at the leaf's far end)
+    uv: Vec<Vec2>,
 }
 
 impl Geo {
@@ -80,11 +87,15 @@ impl Geo {
             }
         }
         let col: Vec<[f32; 4]> = self.col.iter().map(|c| c.extend(1.0).to_array()).collect();
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos.iter().map(|p| p.to_array()).collect::<Vec<_>>())
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm.iter().map(|p| p.to_array()).collect::<Vec<_>>())
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-            .with_inserted_indices(Indices::U32(idx))
+            .with_inserted_indices(Indices::U32(idx));
+        if !self.uv.is_empty() && self.uv.len() == self.pos.len() {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv.iter().map(|p| p.to_array()).collect::<Vec<_>>());
+        }
+        mesh
     }
 }
 
@@ -365,6 +376,59 @@ impl Builder {
         }
     }
 
+    /// Leaves scattered through the shell round a clump: each a small folded
+    /// diamond, facing out more or less, hanging a little, darker deeper in.
+    pub fn leaves(&mut self, centre: Vec3, radius: Vec3, colour: Vec3, mass: Vec3) {
+        let rm = (radius.x + radius.y + radius.z) / 3.0;
+        let count = (4.0 * std::f32::consts::PI * rm * rm * LEAF_DENSITY) as u32;
+        for _ in 0..count {
+            // a direction over the sphere, fewer underneath
+            let z = self.range(-1.0, 1.0);
+            if z < -0.4 && self.rnd() < 0.5 {
+                continue;
+            }
+            let a = self.range(0.0, std::f32::consts::TAU);
+            let rr = (1.0 - z * z).max(0.0).sqrt();
+            let d = Vec3::new(rr * a.cos(), z, rr * a.sin());
+            // most near the surface, some deeper in
+            let depth = self.rnd().sqrt();
+            let p = centre + d * radius * (0.78 + 0.32 * depth);
+            let face = (d + Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 1.6).normalize_or(d);
+            let t = face.any_orthonormal_vector();
+            let spin = self.range(0.0, std::f32::consts::TAU);
+            let mut dir = Quat::from_axis_angle(face, spin) * t - Vec3::Y * 0.45;
+            dir = (dir - face * dir.dot(face)).normalize_or(t);
+            let len = self.range(0.26, 0.4);
+            let w = len * self.range(0.5, 0.65);
+            let side = face.cross(dir);
+            // an oval leaf, widest past its middle, folded along the midrib
+            let stem = p - dir * len * 0.5;
+            let tip = p + dir * len * 0.5;
+            let fold = face * w * 0.18;
+            let l1 = p - dir * len * 0.15 + side * w * 0.42 - fold;
+            let l2 = p + dir * len * 0.22 + side * w * 0.5 - fold;
+            let r1 = p - dir * len * 0.15 - side * w * 0.42 - fold;
+            let r2 = p + dir * len * 0.22 - side * w * 0.5 - fold;
+            // shaded as part of the whole crown, like the grass is part of the meadow
+            let n = face.lerp((p - mass).normalize_or(Vec3::Y), 0.55).normalize();
+            let ao = 0.6 + 0.4 * depth;
+            let under = 0.7 + 0.3 * smoothstep(-0.6, 0.6, (p - mass).normalize_or(Vec3::Y).y);
+            let k = self.range(0.72, 1.22);
+            let hue = Vec3::new(self.range(0.88, 1.15), 1.0, self.range(0.85, 1.1));
+            let col = colour * k * hue * ao * under;
+            let flex = (0.4 + 0.6 * depth) * self.range(0.7, 1.3);
+            let phase = self.rnd() * 0.999;
+            let g = &mut self.geo[FOLIAGE];
+            let b = g.pos.len() as u32;
+            g.pos.extend([stem, l1, l2, tip, r2, r1]);
+            g.nrm.extend([n; 6]);
+            g.col.extend([col * 0.85, col, col * 1.04, col * 1.08, col * 1.04, col]);
+            let tip_uv = Vec2::new(flex, phase + 2.0);
+            g.uv.extend([Vec2::new(flex, phase), tip_uv, tip_uv, tip_uv, tip_uv, tip_uv]);
+            g.idx.extend([b, b + 1, b + 5, b + 1, b + 2, b + 4, b + 1, b + 4, b + 5, b + 2, b + 3, b + 4]);
+        }
+    }
+
     /// A great old oak, centuries in the field: a short vast bole on flared
     /// roots, limbs thrown out wide and low, and a crown thirty-odd metres across.
     pub fn oak(&mut self, at: Vec2) -> Tree {
@@ -421,7 +485,7 @@ impl Builder {
         let centre = tips.iter().fold(Vec3::ZERO, |s, t| s + t.0) / n;
         let mass = Vec3::new(at.x, centre.y - 3.0, at.y);
         let top = tips.iter().map(|t| t.0.y).fold(f32::MIN, f32::max);
-        let (dark, mid, light) = (srgb(0.13, 0.33, 0.07), srgb(0.24, 0.46, 0.10), srgb(0.42, 0.60, 0.13));
+        let (dark, mid, light) = (srgb(0.17, 0.40, 0.08), srgb(0.31, 0.56, 0.12), srgb(0.52, 0.70, 0.16));
         let mut crown = 0.0f32;
         for (p, size) in tips {
             let up = ((p.y - gy) / (top - gy)).clamp(0.0, 1.0);
@@ -429,12 +493,16 @@ impl Builder {
             c = self.tint(c, 0.35);
             let s = self.range(1.1, 1.6) * size;
             let at_ = p + Vec3::Y * 0.3;
-            self.blob(LEAVES, at_, Vec3::new(s, s * 0.72, s), 14, 9, c, mass, 0.3, 0.5);
+            // each clump: a shadowy core, and leaves by the hundred round it
+            let mut clumps = vec![(at_, Vec3::new(s, s * 0.72, s), c)];
             for _ in 0..2 {
                 let off = Vec3::new(self.range(-1.0, 1.0), self.range(-0.3, 0.7), self.range(-1.0, 1.0)) * s * 0.85;
-                let c2 = self.tint(c, 0.3);
                 let k = self.range(0.5, 0.75);
-                self.blob(LEAVES, at_ + off, Vec3::new(s, s * 0.7, s) * k, 11, 7, c2, mass, 0.3, 0.5);
+                clumps.push((at_ + off, Vec3::new(s, s * 0.7, s) * k, self.tint(c, 0.3)));
+            }
+            for (q, r, col) in clumps {
+                self.blob(LEAVES, q, r * 0.8, 11, 7, col * 0.45, mass, 0.25, 0.4);
+                self.leaves(q, r, col, mass);
             }
             crown = crown.max(p.xz().distance(at) + s);
         }
@@ -604,6 +672,26 @@ pub fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 
 const WEATHERED_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2b8c1d06");
 const WATER_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2b8c1d07");
+const FOLIAGE_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2b8c1d08");
+
+/// Leaves: lit like anything else, light coming through them, and swaying.
+pub type Foliage = ExtendedMaterial<StandardMaterial, Leafy>;
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct Leafy {
+    /// the wind: direction (xy), strength (z), gustiness (w), as for the grass
+    #[uniform(100)]
+    pub wind: Vec4,
+}
+
+impl MaterialExtension for Leafy {
+    fn vertex_shader() -> ShaderRef {
+        FOLIAGE_SHADER.into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        FOLIAGE_SHADER.into()
+    }
+}
 
 /// Bevy's standard material, painted with the wear of a surface kind.
 pub type Weathered = ExtendedMaterial<StandardMaterial, Wear>;
@@ -668,11 +756,28 @@ fn spawn_farm(
     mut meshes: ResMut<Assets<Mesh>>,
     mut weathered: ResMut<Assets<Weathered>>,
     mut waters: ResMut<Assets<Water>>,
+    mut foliage: ResMut<Assets<Foliage>>,
     look: Res<Look>,
 ) {
     let farm = farm();
     for (kind, geo) in farm.geo.iter().enumerate() {
         if geo.idx.is_empty() {
+            continue;
+        }
+        if kind == FOLIAGE {
+            info!("foliage: {} leaves", geo.idx.len() / 12);
+            let material = foliage.add(ExtendedMaterial {
+                base: StandardMaterial {
+                    perceptual_roughness: 0.6,
+                    reflectance: 0.35,
+                    diffuse_transmission: 0.45,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                },
+                extension: Leafy { wind: Vec4::new(0.8, 0.6, 0.32, 0.9) },
+            });
+            commands.spawn((Mesh3d(meshes.add(geo.mesh())), MeshMaterial3d(material), Transform::default()));
             continue;
         }
         let material = weathered.add(ExtendedMaterial {
@@ -696,7 +801,9 @@ impl Plugin for FarmPlugin {
         let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
         let _ = shaders.insert(&WEATHERED_SHADER, world_shader(include_str!("weathered.wesl"), "weathered.wesl"));
         let _ = shaders.insert(&WATER_SHADER, world_shader(include_str!("water.wesl"), "water.wesl"));
-        app.add_plugins((MaterialPlugin::<Weathered>::default(), MaterialPlugin::<Water>::default())).add_systems(Startup, spawn_farm);
+        let _ = shaders.insert(&FOLIAGE_SHADER, world_shader(include_str!("foliage.wesl"), "foliage.wesl"));
+        app.add_plugins((MaterialPlugin::<Weathered>::default(), MaterialPlugin::<Water>::default(), MaterialPlugin::<Foliage>::default()))
+            .add_systems(Startup, spawn_farm);
     }
 }
 
