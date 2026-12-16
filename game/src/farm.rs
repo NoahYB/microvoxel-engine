@@ -103,11 +103,13 @@ impl Geo {
 pub struct Builder {
     pub geo: Vec<Geo>,
     seed: u32,
+    /// the size of the tree being built, 1 for a great old oak
+    scale: f32,
 }
 
 impl Builder {
     pub fn new(seed: u32) -> Self {
-        Builder { geo: vec![Geo::default(); KINDS], seed: pcg(seed ^ 0x5eed_f00d) }
+        Builder { geo: vec![Geo::default(); KINDS], seed: pcg(seed ^ 0x5eed_f00d), scale: 1.0 }
     }
 
     pub fn rnd(&mut self) -> f32 {
@@ -351,7 +353,7 @@ impl Builder {
             d = (d + j + Vec3::new(out.x, 0.0, out.y) * 0.12 + Vec3::Y * lift).normalize();
             p += d * step;
             // never down into the grass
-            p.y = p.y.max(terrain::height(p.xz()) + 2.6);
+            p.y = p.y.max(terrain::height(p.xz()) + 2.6 * self.scale);
             let rr = r * (1.0 - 0.68 * t);
             pts.push((p, rr));
             if depth > 0 && k < n && k * 4 >= n && self.rnd() < 0.6 {
@@ -429,35 +431,41 @@ impl Builder {
         }
     }
 
-    /// A great old oak, centuries in the field: a short vast bole on flared
-    /// roots, limbs thrown out wide and low, and a crown thirty-odd metres across.
-    pub fn oak(&mut self, at: Vec2) -> Tree {
+    /// An oak: at `size` 1 a great old one, centuries in the field, with a
+    /// short vast bole on flared roots, limbs thrown out wide and low, and a
+    /// crown thirty-odd metres across; smaller, a younger tree. `lean` tips
+    /// it (toward the water, say, for one on a bank).
+    pub fn oak(&mut self, at: Vec2, size: f32, lean: Vec2) -> Tree {
+        self.scale = size;
         let gy = terrain::height(at);
-        let base = Vec3::new(at.x, gy - 0.5, at.y);
+        let base = Vec3::new(at.x, gy - 0.5 * size, at.y);
         let bark = srgb(0.40, 0.36, 0.31);
-        let lean = Vec3::new(0.07, 1.0, -0.05).normalize();
-        let trunk = 1.45;
+        let lean = Vec3::new(lean.x, 1.0, lean.y).normalize();
+        // the trunk thickens faster than the tree grows
+        let trunk = 1.45 * size.powf(1.3);
         let bole: Vec<(Vec3, f32)> = [0.0f32, 0.3, 0.7, 1.2, 1.8, 2.5, 3.2, 4.0, 4.8]
             .iter()
             .enumerate()
             .map(|(i, &h)| {
                 let wob = if i == 0 { Vec3::ZERO } else { Vec3::new(self.range(-0.1, 0.1), 0.0, self.range(-0.1, 0.1)) };
-                (base + lean * h + wob, trunk * (1.0 - 0.05 * h))
+                (base + lean * h * size + wob * size, trunk * (1.0 - 0.05 * h))
             })
             .collect();
-        self.tube(&bole, 54, bark, 0.09, 0.6, true);
+        let sides = (54.0 * size).clamp(14.0, 54.0) as u32;
+        self.tube(&bole, sides, bark, 0.09, 0.6 * size, true);
         // roots heaving up out of the ground
-        for i in 0..8 {
-            let a = (i as f32 + self.range(-0.3, 0.3)) / 8.0 * std::f32::consts::TAU;
+        let roots = if size > 0.6 { 8 } else { 5 };
+        for i in 0..roots {
+            let a = (i as f32 + self.range(-0.3, 0.3)) / roots as f32 * std::f32::consts::TAU;
             let dir = Vec2::new(a.cos(), a.sin());
             let side = Vec2::new(-dir.y, dir.x);
-            let reach = self.range(2.5, 5.0);
+            let reach = self.range(2.5, 5.0) * size;
             let pts: Vec<(Vec3, f32)> = (0..6)
                 .map(|k| {
                     let t = k as f32 / 5.0;
                     let q = at + dir * (trunk * 0.6 + reach * t) + side * self.range(-0.25, 0.25);
-                    let y = terrain::height(q) + 1.0 * (1.0 - t).powi(2) - 0.18 - 0.3 * t;
-                    (Vec3::new(q.x, y, q.y), 0.6 * (1.0 - 0.8 * t))
+                    let y = terrain::height(q) + size * (1.0 * (1.0 - t).powi(2) - 0.18 - 0.3 * t);
+                    (Vec3::new(q.x, y, q.y), 0.6 * size.powf(1.3) * (1.0 - 0.8 * t))
                 })
                 .collect();
             self.tube(&pts, 12, bark, 0.12, 0.0, false);
@@ -469,21 +477,26 @@ impl Builder {
             let a = (i as f32 + self.range(-0.3, 0.3)) / limbs as f32 * std::f32::consts::TAU;
             let rise = if i % 3 == 0 { self.range(0.8, 1.05) } else { self.range(0.22, 0.45) };
             let dir = Vec3::new(a.cos() * rise.cos(), rise.sin(), a.sin() * rise.cos());
-            let start = base + lean * self.range(3.0, 4.4) + Vec3::new(dir.x, 0.0, dir.z) * 0.4;
-            let len = if rise > 0.7 { self.range(8.0, 10.0) } else { self.range(10.5, 13.5) };
-            let r = self.range(0.6, 0.78);
-            self.limb(start, dir, len, r, 3, at, bark, &mut tips);
+            let start = base + lean * self.range(3.0, 4.4) * size + Vec3::new(dir.x, 0.0, dir.z) * 0.4 * size;
+            let len = if rise > 0.7 { self.range(8.0, 10.0) } else { self.range(10.5, 13.5) } * size;
+            let r = self.range(0.6, 0.78) * size.powf(1.3);
+            // young trees haven't so many forks yet
+            let depth = if size < 0.55 { 2 } else { 3 };
+            self.limb(start, dir, len, r, depth, at, bark, &mut tips);
         }
         // one lost long ago, a broken stump of it left
-        let a = self.range(0.0, 6.283);
-        let d = Vec3::new(a.cos() * 0.8, 0.6, a.sin() * 0.8).normalize();
-        let s0 = base + lean * 2.6 + d * 0.8;
-        self.tube(&[(s0, 0.55), (s0 + d * 1.2, 0.5), (s0 + d * 2.1 + Vec3::Y * 0.1, 0.46)], 16, bark, 0.08, 0.0, true);
+        if size > 0.75 {
+            let a = self.range(0.0, 6.283);
+            let d = Vec3::new(a.cos() * 0.8, 0.6, a.sin() * 0.8).normalize();
+            let s0 = base + lean * 2.6 * size + d * 0.8 * size;
+            let k = size.powf(1.3);
+            self.tube(&[(s0, 0.55 * k), (s0 + d * 1.2 * size, 0.5 * k), (s0 + d * 2.1 * size + Vec3::Y * 0.1, 0.46 * k)], 16, bark, 0.08, 0.0, true);
+        }
 
         // the crown: a clump of leaves at every twig, shaded as one great mass
         let n = tips.len() as f32;
         let centre = tips.iter().fold(Vec3::ZERO, |s, t| s + t.0) / n;
-        let mass = Vec3::new(at.x, centre.y - 3.0, at.y);
+        let mass = Vec3::new(centre.x, centre.y - 3.0 * size, centre.z);
         let top = tips.iter().map(|t| t.0.y).fold(f32::MIN, f32::max);
         let (dark, mid, light) = (srgb(0.17, 0.40, 0.08), srgb(0.31, 0.56, 0.12), srgb(0.52, 0.70, 0.16));
         let mut crown = 0.0f32;
@@ -491,8 +504,8 @@ impl Builder {
             let up = ((p.y - gy) / (top - gy)).clamp(0.0, 1.0);
             let mut c = if up > 0.6 { mid.lerp(light, (up - 0.6) / 0.4) } else { dark.lerp(mid, up / 0.6) };
             c = self.tint(c, 0.35);
-            let s = self.range(1.1, 1.6) * size;
-            let at_ = p + Vec3::Y * 0.3;
+            let s = self.range(1.1, 1.6) * size_tip(size) * size;
+            let at_ = p + Vec3::Y * 0.3 * self.scale;
             // each clump: a shadowy core, and leaves by the hundred round it
             let mut clumps = vec![(at_, Vec3::new(s, s * 0.72, s), c)];
             for _ in 0..2 {
@@ -506,6 +519,7 @@ impl Builder {
             }
             crown = crown.max(p.xz().distance(at) + s);
         }
+        self.scale = 1.0;
         Tree { at, trunk: trunk * 1.2, crown }
     }
 
@@ -575,6 +589,37 @@ impl Builder {
 // The farm
 // ---------------------------------------------------------------------------
 
+/// How big a twig's clump of leaves is on an oak of this size: young
+/// trees' clumps are smaller, but not in proportion, or they'd look bare.
+fn size_tip(size: f32) -> f32 {
+    size.powf(-0.45)
+}
+
+/// Down the river from the farm: a stand of oaks on both banks, old and
+/// young, a couple leaning out over the water, and one great one alone in
+/// the meadow beyond, as a place to walk to.
+fn grove(b: &mut Builder) -> Vec<Tree> {
+    // (how far down the river, how far off its middle (+ east), size, lean toward the water)
+    let plan: [(f32, f32, f32, f32); 8] = [
+        (60.0, 8.0, 0.8, 0.16),
+        (68.0, -9.5, 0.62, 0.05),
+        (77.0, -17.0, 0.45, 0.0),
+        (88.0, 24.0, 1.0, 0.0),
+        (95.0, -8.0, 0.7, 0.2),
+        (103.0, -13.5, 0.42, 0.0),
+        (110.0, 9.5, 0.58, 0.08),
+        (118.0, -10.0, 0.52, 0.04),
+    ];
+    plan.iter()
+        .map(|&(z, off, size, tip)| {
+            let at = Vec2::new(terrain::river_x(z) + off, z);
+            // leaning toward the river, and a little downstream
+            let to_water = Vec2::new(-off.signum(), 0.25) * tip;
+            b.oak(at, size, to_water + Vec2::new(0.02, -0.02))
+        })
+        .collect()
+}
+
 /// A tree, for what goes on round its foot and under it.
 pub struct Tree {
     pub at: Vec2,
@@ -618,7 +663,8 @@ impl Farm {
         b.fence(&[Vec2::new(28.0, -1.8), Vec2::new(60.0, -0.5), Vec2::new(95.0, 1.5)], 0.9);
 
         // the old oak behind the yard, leaning over its back fence
-        let trees = vec![b.oak(Vec2::new(-5.0, 27.0))];
+        let mut trees = vec![b.oak(Vec2::new(-5.0, 27.0), 1.0, Vec2::new(0.07, -0.05))];
+        trees.extend(grove(&mut b));
 
         let tracks = vec![vec![Vec2::new(240.0, 14.0), Vec2::new(120.0, 8.0), Vec2::new(60.0, 3.5), Vec2::new(25.0, 1.4), Vec2::new(6.0, 0.6), Vec2::new(2.2, 0.6)]];
         Farm { geo: b.geo, tracks, trees }

@@ -359,6 +359,10 @@ struct View {
 fn views(_look: &Look) -> Vec<View> {
     let on_ground = |x: f32, z: f32, up: f32| Vec3::new(x, terrain::height(Vec2::new(x, z)) + up, z);
     vec![
+        // down the river: the oaks, from the farm's end of the meadow
+        View { name: "grove", eye: on_ground(-14.0, 38.0, EYE), at: on_ground(-24.0, 85.0, 4.0) },
+        // in among them, on the bank
+        View { name: "bank", eye: on_ground(-17.0, 72.0, EYE), at: on_ground(-30.0, 98.0, 2.5) },
         // the table, with the things laid out on it
         View { name: "table", eye: on_ground(1.6, -0.6, EYE), at: on_ground(-0.6, -1.8, 0.6) },
         // at the gate, the demo plot in the yard
