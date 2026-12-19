@@ -3,36 +3,51 @@
 //!
 //! Controls
 //!   mouse ........ look            WASD ...... walk (Shift to hurry)
-//!   Space ........ jump            F ......... fly / walk (Space / C up / down)
-//!   P ............ cycle the paint style (clean, pixels, dots)
-//!   [ / ] ........ smaller / larger pixels or dots
-//!   B ............ cycle the bloom (off, soft, strong)
+//!   Space ........ jump            Space/C ... up / down when flying
 //!   1-9 / wheel .. pick a hotbar slot
+//!   Tab / I ...... open / close the 36-slot satchel
 //!   click ........ dig, sow, harvest or pick up where you look
 //!   Q ............ put down what you hold (Ctrl+Q all of it)
-//!   T (hold) ..... let time pass quickly
-//!   Esc .......... free the mouse
-//!   E ............ the map editor: place trees and rocks (see editor.rs)
+//!   Esc .......... open / close the menu (fog, render distance, time, style, dream, view, fly)
 //!
 //! `VILLAGE_SHOTS=<dir>` renders a set of views without opening a window,
 //! saves them to <dir> and quits. `VILLAGE_STYLE=clean|pixels|dots` picks the
-//! starting style; `VILLAGE_EV` overrides the exposure.
+//! starting style; `VILLAGE_EV` overrides the exposure; `VILLAGE_TIME=<0..24|dawn|noon|sunset|night>`
+//! sets the starting time of day.
 
+mod character;
 mod crops;
+mod dream;
+#[allow(dead_code)]
 mod editor;
+#[allow(dead_code)]
 mod farm;
+mod forest;
 mod hands;
+#[allow(dead_code)]
 mod house;
 mod inventory_ui;
 mod items;
 mod light;
+#[allow(dead_code)]
 mod map;
+#[allow(dead_code)]
 mod meadow;
+mod menu;
 mod paint;
+#[allow(dead_code)]
 mod piano;
+#[allow(dead_code)]
 mod props;
+#[allow(dead_code)]
 mod terrain;
+#[allow(dead_code)]
 mod trees;
+mod voxel;
+mod voxel_mesh;
+mod voxel_sim;
+mod voxel_world;
+mod wildlife;
 
 use std::f32::consts::FRAC_PI_2;
 use std::time::{Duration, Instant};
@@ -54,7 +69,7 @@ use bevy::{
     winit::WinitPlugin,
 };
 
-use light::Look;
+use light::{AtmosphereSettings, Look, TimeOfDay};
 use paint::{Paint, Style};
 
 const EYE: f32 = 1.65;
@@ -114,12 +129,16 @@ impl Player {
         self.vel_y + self.dip_vel
     }
 
-    fn step(&mut self, t: &mut Transform, dir: Vec3, hurry: bool, jump_pressed: bool, dt: f32) {
+    fn step(&mut self, t: &mut Transform, dir: Vec3, hurry: bool, jump_pressed: bool, dt: f32, voxels: Option<&voxel::VoxelWorld>) {
+        let floor_fn = |p: Vec2, f: f32| match voxels {
+            Some(vw) => vw.floor_at(p, f),
+            None => house::floor_at(p, f),
+        };
         let dt = dt.clamp(0.0, 0.05);
         if self.flying {
             let speed = if hurry { 80.0 } else { 22.0 };
             let mut p = t.translation + dir.normalize_or_zero() * speed * dt;
-            let floor = house::floor_at(p.xz(), p.y - EYE) + EYE;
+            let floor = floor_fn(p.xz(), p.y - EYE) + EYE;
             p.y = p.y.max(floor);
             t.translation = p;
             self.grounded = p.y <= floor + 0.01;
@@ -144,7 +163,7 @@ impl Player {
         let old_xz = t.translation.xz();
         let mut phys_y = t.translation.y - self.smooth - self.dip;
         let feet = phys_y - EYE;
-        let old_target = house::floor_at(old_xz, feet) + EYE;
+        let old_target = floor_fn(old_xz, feet) + EYE;
         if self.grounded && phys_y > old_target + 0.05 {
             self.grounded = false;
         }
@@ -167,7 +186,10 @@ impl Player {
                 self.vel_xz -= n * out;
             }
         }
-        let pushed = house::push_out(xz, feet);
+        let pushed = match voxels {
+            Some(vw) => vw.push_out(xz, feet),
+            None => house::push_out(xz, feet),
+        };
         if pushed != xz {
             let n = (pushed - xz).normalize_or_zero();
             let into = self.vel_xz.dot(n);
@@ -176,21 +198,23 @@ impl Player {
             }
             xz = pushed;
         }
-        // no walking through tree trunks
-        for tree in &farm::farm().trees {
-            let d = xz - tree.at;
-            let min = tree.trunk + 0.35;
-            if d.length() < min {
-                let n = d.normalize_or(Vec2::X);
-                xz = tree.at + n * min;
-                let into = self.vel_xz.dot(n);
-                if into < 0.0 {
-                    self.vel_xz -= n * into;
+        // Fallback tree trunk circles when voxel world is absent (e.g. unit tests)
+        if voxels.is_none() {
+            for tree in &farm::farm().trees {
+                let d = xz - tree.at;
+                let min = tree.trunk + 0.35;
+                if d.length() < min {
+                    let n = d.normalize_or(Vec2::X);
+                    xz = tree.at + n * min;
+                    let into = self.vel_xz.dot(n);
+                    if into < 0.0 {
+                        self.vel_xz -= n * into;
+                    }
                 }
             }
         }
 
-        let target = house::floor_at(xz, feet) + EYE;
+        let target = floor_fn(xz, feet) + EYE;
         let v_ground = ((target - old_target) / dt).clamp(-6.0, 4.0);
 
         if self.grounded && self.jump_buf > 0.0 {
@@ -232,14 +256,14 @@ struct HudText;
 
 /// The current paint style and its size multiplier, and the bloom.
 #[derive(Resource)]
-struct Brush {
-    style: Style,
-    scale: f32,
-    bloom: usize,
+pub(crate) struct Brush {
+    pub(crate) style: Style,
+    pub(crate) scale: f32,
+    pub(crate) bloom: usize,
 }
 
-/// Bloom strengths B cycles through: off, soft, strong.
-const BLOOMS: [f32; 3] = [0.0, 0.12, 0.3];
+/// Bloom strengths cycled in the menu: off, soft, strong.
+pub(crate) const BLOOMS: [f32; 3] = [0.0, 0.12, 0.3];
 
 /// Where renders go, in windowless mode.
 #[derive(Resource)]
@@ -248,10 +272,18 @@ struct ShotTarget(Handle<Image>);
 fn main() {
     let headless = shots_dir().is_some();
     let mut app = App::new();
-    let look = Look { ev100: env_or("VILLAGE_EV", Look::default().ev100), ..default() };
+    let dream_init = dream::Dream::from_env();
+    let tod = TimeOfDay::from_env(headless);
+    let atmo = AtmosphereSettings::from_env();
+    let mut look = Look::at_time_with_atmosphere(tod.hour, dream_init.sky, &atmo);
+    if let Some(ev) = tod.ev_override {
+        look.ev100 = ev;
+    }
     app.insert_resource(GlobalAmbientLight { color: look.sky_light, brightness: look.sky_brightness, ..default() })
-        .insert_resource(DirectionalLightShadowMap { size: 4096 })
+        .insert_resource(DirectionalLightShadowMap { size: 2048 })
         .insert_resource(ClearColor(look.fog))
+        .insert_resource(tod)
+        .insert_resource(atmo)
         .insert_resource(look)
         .insert_resource(Brush {
             style: std::env::var("VILLAGE_STYLE").ok().and_then(|s| Style::parse(&s)).unwrap_or_default(),
@@ -280,19 +312,33 @@ fn main() {
                 }),
         );
     }
-    app.add_plugins((meadow::MeadowPlugin, light::LightPlugin, paint::PaintPlugin, terrain::TerrainPlugin, farm::FarmPlugin))
+    app.add_plugins((light::LightPlugin, paint::PaintPlugin, dream::DreamPlugin, voxel_sim::VoxelPlugin { demo: headless }, wildlife::WildlifePlugin, forest::ForestPlugin))
+        .init_resource::<editor::Editing>()
         .add_plugins((
-            house::HousePlugin,
-            piano::PianoPlugin { interactive: !headless },
             crops::CropsPlugin { demo: headless },
             items::ItemsPlugin { stocked: headless && std::env::var("VILLAGE_SHOWCASE").is_err() },
             hands::HandsPlugin,
+            character::CharacterPlugin,
             inventory_ui::InventoryUiPlugin { interactive: !headless },
-            editor::EditorPlugin { interactive: !headless },
+            menu::MenuPlugin { interactive: !headless },
+            piano::PianoPlugin { interactive: !headless },
         ))
-        .add_systems(Startup, (terrain::setup_assets, setup_scene))
+        .add_systems(Startup, setup_scene)
         .add_systems(Update, apply_brush)
-        .add_systems(Update, (controls.after(piano::interact_piano), look_around, walk, update_hud).chain().run_if(|| shots_dir().is_none()))
+        .add_systems(
+            Update,
+            (
+                controls
+                    .after(piano::interact_piano)
+                    .after(inventory_ui::toggle_inventory)
+                    .after(menu::toggle_menu),
+                look_around,
+                walk,
+                update_hud,
+            )
+                .chain()
+                .run_if(|| shots_dir().is_none()),
+        )
         .add_systems(Update, shots.run_if(|| shots_dir().is_some()))
         .run();
 }
@@ -306,16 +352,23 @@ fn setup_scene(
 ) {
     light::spawn_sky(&mut commands, &mut meshes, &mut skies, &look);
     commands.spawn((
-        DirectionalLight { illuminance: look.sun_lux, color: look.sun_colour, shadow_maps_enabled: true, ..default() },
-        Transform::default().looking_to(-look.to_sun, Vec3::Y),
-        CascadeShadowConfigBuilder { first_cascade_far_bound: 16.0, maximum_distance: 240.0, ..default() }.build(),
+        DirectionalLight {
+            illuminance: look.sun_lux,
+            color: look.sun_colour,
+            shadow_maps_enabled: true,
+            shadow_depth_bias: 0.04,
+            shadow_normal_bias: 0.85,
+            ..default()
+        },
+        Transform::default().looking_to(-look.light_dir, Vec3::Y),
+        CascadeShadowConfigBuilder { num_cascades: 2, first_cascade_far_bound: 18.0, maximum_distance: 56.0, ..default() }.build(),
     ));
 
     // at the yard gate, looking in toward the table, yard, and farmhouse
     let mut start = Vec2::new(4.0, 0.8);
     let mut start_floor = terrain::height(start);
     let mut ahead = Vec3::new(-1.0, -0.22, -0.35).normalize();
-    // VILLAGE_START=grove|house|piano
+    // VILLAGE_START=grove|house|piano|woods|woods_edge
     match std::env::var("VILLAGE_START").ok().as_deref() {
         Some("grove") => {
             start = Vec2::new(-14.0, 38.0);
@@ -331,6 +384,16 @@ fn setup_scene(
             start = Vec2::new(house::PIANO_ORIGIN.x, house::PIANO_ORIGIN.z + 0.68);
             start_floor = house::interior_floor_y();
             ahead = Vec3::new(0.0, -0.82, -0.58).normalize();
+        }
+        Some("woods") => {
+            start = Vec2::new(122.0, 8.0);
+            start_floor = terrain::height(start);
+            ahead = Vec3::new(1.0, 0.0, 0.05).normalize();
+        }
+        Some("woods_edge") => {
+            start = Vec2::new(72.0, 4.0);
+            start_floor = terrain::height(start);
+            ahead = Vec3::new(1.0, 0.0, 0.08).normalize();
         }
         _ => {}
     }
@@ -351,14 +414,23 @@ fn setup_scene(
         Msaa::Sample4,
         Exposure { ev100: look.ev100 },
         Tonemapping::TonyMcMapface,
-        // added light, from only the brightest parts: clouds, the sun, sunlit tips
+        // added light, from only the brightest parts: clouds and the sun (high threshold avoids micro-voxel edge shimmer)
         Bloom {
             intensity: BLOOMS[1],
-            prefilter: BloomPrefilter { threshold: 0.65, threshold_softness: 0.45 },
+            prefilter: BloomPrefilter { threshold: 0.95, threshold_softness: 0.45 },
             composite_mode: BloomCompositeMode::Additive,
             ..Bloom::NATURAL
         },
-        DistanceFog { color: look.fog, falloff: FogFalloff::Exponential { density: look.fog_density }, ..default() },
+        DistanceFog {
+            color: look.fog,
+            directional_light_color: look.fog_inscatter,
+            directional_light_exponent: 10.0,
+            falloff: if look.fog_squared {
+                FogFalloff::ExponentialSquared { density: look.fog_density }
+            } else {
+                FogFalloff::Exponential { density: look.fog_density }
+            },
+        },
         Paint::default(),
         meadow::MeadowCamera,
         IsDefaultUiCamera,
@@ -388,15 +460,38 @@ fn setup_scene(
     }
 }
 
-/// Keep the camera's paint and bloom in step with the brush and the screen size.
-fn apply_brush(brush: Res<Brush>, mut cameras: Query<(&Camera, &mut Paint, &mut Bloom)>) {
+/// Keep the camera's paint and bloom in step with the brush, dream/cozy toggles, and screen size.
+fn apply_brush(
+    brush: Res<Brush>,
+    dream: Res<dream::Dream>,
+    cozy: Res<paint::CozyShading>,
+    mut cameras: Query<(&Camera, &mut Paint, &mut Bloom)>,
+) {
     for (camera, mut paint, mut bloom) in &mut cameras {
-        if bloom.intensity != BLOOMS[brush.bloom] {
-            bloom.intensity = BLOOMS[brush.bloom];
+        let base_bloom = BLOOMS[brush.bloom];
+        let (want_intensity, want_thresh, want_soft, want_lfb) = if dream.bloom {
+            // Dreamy Orton bloom: softer threshold, wider low-frequency glow (kept high enough to avoid edge fireflies)
+            let intensity = if base_bloom <= 0.0 { 0.0 } else { (base_bloom * 1.7).min(0.38) };
+            (intensity, 0.62, 0.65, 0.72)
+        } else {
+            (base_bloom, 0.65, 0.45, Bloom::NATURAL.low_frequency_boost)
+        };
+        if (bloom.intensity - want_intensity).abs() > 1e-4
+            || (bloom.prefilter.threshold - want_thresh).abs() > 1e-4
+            || (bloom.low_frequency_boost - want_lfb).abs() > 1e-4
+        {
+            bloom.intensity = want_intensity;
+            bloom.prefilter.threshold = want_thresh;
+            bloom.prefilter.threshold_softness = want_soft;
+            bloom.low_frequency_boost = want_lfb;
         }
         let h = camera.physical_viewport_size().map(|s| s.y as f32).unwrap_or(SHOT_SIZE.1 as f32);
-        let want = Paint::new(brush.style, h, brush.scale);
-        if paint.mode != want.mode || paint.size != want.size || paint.levels != want.levels {
+        let want = Paint::new(brush.style, h, brush.scale, dream.bloom, cozy.enabled);
+        if paint.mode != want.mode
+            || paint.size != want.size
+            || paint.levels != want.levels
+            || paint.dream != want.dream
+        {
             *paint = want;
         }
     }
@@ -416,7 +511,17 @@ fn look_around(motion: Res<AccumulatedMouseMotion>, cursor: Single<&CursorOption
     player.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
 }
 
-fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut Transform, &mut Player)>) {
+fn walk(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    voxels: Option<Res<voxel::VoxelWorld>>,
+    inv_open: Res<inventory_ui::InventoryOpen>,
+    menu_open: Res<menu::MenuOpen>,
+    player: Single<(&mut Transform, &mut Player)>,
+) {
+    if inv_open.open || menu_open.open {
+        return;
+    }
     let (mut t, mut player) = player.into_inner();
     let (yaw, _, _) = t.rotation.to_euler(EulerRot::YXZ);
     let fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
@@ -446,21 +551,20 @@ fn walk(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, player: Single<(&mut T
     }
     let hurry = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let jump = keys.just_pressed(KeyCode::Space);
-    player.step(&mut t, dir, hurry, jump, time.delta_secs());
+    player.step(&mut t, dir, hurry, jump, time.delta_secs(), voxels.as_deref());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn controls(
-    keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut cursor: Single<&mut CursorOptions>,
-    mut brush: ResMut<Brush>,
-    mut player: Single<&mut Player>,
     editing: Res<editor::Editing>,
+    inv_open: Res<inventory_ui::InventoryOpen>,
+    menu_open: Res<menu::MenuOpen>,
     piano: Option<Res<piano::PianoState>>,
 ) {
-    if keys.just_pressed(KeyCode::Escape) {
-        cursor.grab_mode = CursorGrabMode::None;
-        cursor.visible = true;
+    if inv_open.open || menu_open.open {
+        return;
     }
     // in the editor (or while clicking piano keys) the pointer stays free
     let on_piano = piano.as_ref().is_some_and(|p| p.consumed_click);
@@ -468,28 +572,15 @@ fn controls(
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
     }
-    if keys.just_pressed(KeyCode::KeyP) {
-        let i = Style::ALL.iter().position(|s| *s == brush.style).unwrap();
-        brush.style = Style::ALL[(i + 1) % Style::ALL.len()];
-    }
-    if keys.just_pressed(KeyCode::BracketLeft) {
-        brush.scale = (brush.scale / 1.25).max(0.4);
-    }
-    if keys.just_pressed(KeyCode::BracketRight) {
-        brush.scale = (brush.scale * 1.25).min(4.0);
-    }
-    if keys.just_pressed(KeyCode::KeyF) {
-        player.flying = !player.flying;
-    }
-    if keys.just_pressed(KeyCode::KeyB) {
-        brush.bloom = (brush.bloom + 1) % BLOOMS.len();
-    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_hud(
-    brush: Res<Brush>,
-    player: Single<&Player>,
+    tod: Res<TimeOfDay>,
+    atmo: Res<AtmosphereSettings>,
     cursor: Single<&CursorOptions>,
+    inv_open: Res<inventory_ui::InventoryOpen>,
+    menu_open: Res<menu::MenuOpen>,
     diagnostics: Res<Time>,
     mut hud: Single<&mut Text, With<HudText>>,
     mut fps: Local<f32>,
@@ -500,15 +591,15 @@ fn update_hud(
     if std::env::var("VILLAGE_FPSLOG").is_ok() && (diagnostics.elapsed_secs() % 3.0) < dt {
         info!("fps {:.0} ({:.1} ms)", *fps, 1000.0 / fps.max(1.0));
     }
+    let fog_pct = (atmo.fog_amount * 100.0).round() as i32;
     let mut s = format!(
-        "{}   P style: {}   [ ] size   B bloom: {}   F {}   {:.0} fps",
-        if player.flying { "flying" } else { "walking" },
-        brush.style.name(),
-        ["off", "soft", "strong"][brush.bloom],
-        if player.flying { "walk" } else { "fly" },
-        *fps
+        "{}   fog {}% ({:.0}m)   {:.0} fps\nEsc menu   Tab satchel",
+        tod.hud_string(),
+        fog_pct,
+        atmo.render_distance,
+        *fps,
     );
-    if cursor.grab_mode == CursorGrabMode::None {
+    if cursor.grab_mode == CursorGrabMode::None && !inv_open.open && !menu_open.open {
         s += "\nclick to look around (or click piano keys to play)";
     }
     hud.0 = s;
@@ -570,6 +661,8 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "bank".into(), eye: on_ground(-17.0, 72.0, EYE), at: on_ground(-30.0, 98.0, 2.5) },
         // the table, with the things laid out on it
         View { name: "table".into(), eye: on_ground(1.6, -0.6, EYE), at: on_ground(-0.6, -1.8, 0.6) },
+        // the player character standing in the yard
+        View { name: "character".into(), eye: on_ground(4.2, 2.2, 1.45), at: on_ground(1.6, 0.4, 0.95) },
         // at the gate, the demo plot and farmhouse in the yard
         View { name: "gate".into(), eye: on_ground(4.0, 0.8, EYE), at: on_ground(-8.0, -9.5, 1.4) },
         // the old Pennsylvania farmhouse and its sagging front porch, from the yard
@@ -586,6 +679,8 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "flowers".into(), eye: on_ground(-4.0, -8.5, 1.5), at: on_ground(-9.0, -5.0, 1.6) },
         // the river
         View { name: "river".into(), eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
+        // the hand-dug micro-voxel irrigation trench feeding from the river into the yard
+        View { name: "trench".into(), eye: on_ground(-14.2, -1.6, 2.7), at: on_ground(-25.0, -3.9, -0.6) },
         // the old oak, over the back fence
         View { name: "oak".into(), eye: on_ground(9.0, 3.0, EYE), at: on_ground(-5.0, 27.0, 7.0) },
         // the old oak against the sun, its edges lit through
@@ -594,32 +689,137 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "under".into(), eye: on_ground(3.0, 17.0, EYE), at: on_ground(-5.0, 27.0, 3.0) },
         // the yard and farmhouse from the air
         View { name: "aerial".into(), eye: on_ground(25.0, 25.0, 22.0), at: on_ground(-8.0, -8.0, 0.0) },
+        // up the road, where the woods begin at the foot of the hill
+        View { name: "woods_edge".into(), eye: on_ground(72.0, 4.0, EYE), at: on_ground(115.0, 7.5, 3.0) },
+        // deep in, on the track under the canopy
+        View { name: "woods".into(), eye: on_ground(128.0, 8.4, EYE), at: on_ground(150.0, 0.0, 3.5) },
+        // the old sword in the moss, from a few steps off
+        View { name: "sword".into(), eye: on_ground(forest::SWORD_AT.x - 2.6, forest::SWORD_AT.y + 2.0, EYE), at: on_ground(forest::SWORD_AT.x, forest::SWORD_AT.y, 0.1) },
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct ShotState {
+    frame: u32,
+    started: Option<Instant>,
+    bench_start: Option<Instant>,
+    last_frame_t: Option<Instant>,
+    frame_ms: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn shots(
     mut commands: Commands,
-    mut frame: Local<u32>,
-    mut started: Local<Option<Instant>>,
-    mut plan: Local<Vec<(u32, Box<dyn Fn(&mut Commands, &mut Transform, &mut Brush) + Send + Sync>)>>,
+    mut state: Local<ShotState>,
+    mut plan: Local<Vec<(u32, Box<dyn Fn(&mut Commands, &mut Transform, &mut Brush, &mut voxel_sim::FlushVoxels, Option<(&mut Transform, &mut Visibility, &mut character::PlayerCharacter)>) + Send + Sync>)>>,
     mut player: Single<&mut Transform, With<Player>>,
+    mut char_q: Query<(&mut Transform, &mut Visibility, &mut character::PlayerCharacter), Without<Player>>,
     mut brush: ResMut<Brush>,
+    mut flush: ResMut<voxel_sim::FlushVoxels>,
+    voxels: Res<voxel::VoxelWorld>,
+    far: Res<voxel_sim::FarHorizon>,
+    mesh_q: Query<&Mesh3d>,
     look: Res<Look>,
     target: Res<ShotTarget>,
-    timing: Res<meadow::MeadowTiming>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let dir = shots_dir().unwrap();
-    let start = *started.get_or_insert_with(Instant::now);
+    let start = *state.started.get_or_insert_with(Instant::now);
     // give the shaders time to build before the first picture
-    if *frame == 0 && start.elapsed() < Duration::from_secs_f32(env_or("VILLAGE_WARMUP", 12.0)) {
+    if state.frame == 0 && start.elapsed() < Duration::from_secs_f32(env_or("VILLAGE_WARMUP", 3.0)) {
         return;
     }
-    if plan.is_empty() && *frame == 0 {
+    let bench_mode = std::env::var("VILLAGE_BENCH").ok();
+    if let Some(mode) = bench_mode {
+        let walk_bench = mode == "walk";
+        state.frame += 1;
+        if state.frame == 1 {
+            flush.flush_all = true;
+            return;
+        }
+        if state.frame == 15 {
+            let ents = mesh_q.iter().count();
+            let mut s_tris = 0u64;
+            let mut sh_tris = 0u64;
+            let mut g_tris = 0u64;
+            let mut w_tris = 0u64;
+            let mut s_cy_ground = 0u64;
+            let mut s_cy_above = 0u64;
+            let mut g_leaf_chunks = 0u64;
+            let mut g_ground_lod = [0u64; 4];
+            let mut s_dist_band = [0u64; 3];
+            let mut chunk_ents = 0usize;
+            let center = voxels.stream_center.unwrap_or(IVec2::ZERO);
+            for (&c, ch) in &voxels.chunks {
+                let d2 = (c.x - center.x).pow(2) + (c.z - center.y).pow(2);
+                let band = if d2 <= 20 { 0 } else if d2 <= 90 { 1 } else { 2 };
+                s_tris += ch.solid_tris as u64;
+                s_dist_band[band] += ch.solid_tris as u64;
+                if ch.casts_shadow {
+                    sh_tris += ch.solid_tris as u64;
+                }
+                if c.y <= 0 {
+                    s_cy_ground += ch.solid_tris as u64;
+                    g_ground_lod[(ch.grass_lod as usize).min(3)] += ch.grass_tris as u64;
+                } else {
+                    s_cy_above += ch.solid_tris as u64;
+                    g_leaf_chunks += ch.grass_tris as u64;
+                }
+                g_tris += ch.grass_tris as u64;
+                w_tris += ch.water_tris as u64;
+                if ch.solid_entity.is_some() { chunk_ents += 1; }
+                if ch.grass_entity.is_some() { chunk_ents += 1; }
+                if ch.water_entity.is_some() { chunk_ents += 1; }
+            }
+            let far_ents = far.chunks.values().filter(|e| e.solid_entity.is_some()).count()
+                + far.chunks.values().filter(|e| e.water_entity.is_some()).count();
+            let far_tris: u64 = far.chunks.values().map(|e| (e.solid_tris + e.water_tris) as u64).sum();
+            info!(
+                "bench scene: {ents} entities (live_chunks={chunk_ents}, far={far_ents}, far_tris={far_tris}) | solid={s_tris} (shadow={sh_tris}, ground={s_cy_ground}, above={s_cy_above}, bands={s_dist_band:?}) | grass={g_tris} (above_leaves={g_leaf_chunks}, ground_by_lod={g_ground_lod:?}) | water={w_tris}"
+            );
+            let now = Instant::now();
+            state.bench_start = Some(now);
+            state.last_frame_t = Some(now);
+            state.frame_ms.clear();
+            return;
+        }
+        if state.frame > 15 {
+            let now = Instant::now();
+            if let Some(prev) = state.last_frame_t {
+                let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                if dt_ms > 18.0 && std::env::var("VILLAGE_PROFILE").is_ok() {
+                    info!("slow frame #{}: {:.2}ms at {:?}", state.frame, dt_ms, player.translation.xz());
+                }
+                state.frame_ms.push(dt_ms);
+            }
+            state.last_frame_t = Some(now);
+            if walk_bench {
+                // Sprint forward ~0.45 m/frame (~54 m over 120 frames, crossing 13 chunk borders & multiple FarHorizon shifts!)
+                let fwd = player.forward().as_vec3().with_y(0.0).normalize_or(Vec3::NEG_X);
+                player.translation += fwd * 0.45;
+                player.translation.y = terrain::height(player.translation.xz()) + EYE;
+            }
+        }
+        if state.frame == 135 {
+            let secs = state.bench_start.unwrap().elapsed().as_secs_f32();
+            let fps = 120.0 / secs;
+            state.frame_ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = state.frame_ms[state.frame_ms.len() / 2];
+            let p95 = state.frame_ms[(state.frame_ms.len() * 95) / 100];
+            let max_ms = state.frame_ms.last().copied().unwrap_or(0.0);
+            let tag = if walk_bench { "walk" } else { "steady" };
+            info!(
+                "bench {tag}: 120 frames in {:.2}s -> {:.1} FPS ({:.2} ms avg | p50={:.2} ms | p95={:.2} ms | max={:.2} ms)",
+                secs, fps, 1000.0 / fps, p50, p95, max_ms
+            );
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    if plan.is_empty() && state.frame == 0 {
         let styles: Vec<Style> = match std::env::var("VILLAGE_STYLE").ok().and_then(|s| Style::parse(&s)) {
             Some(s) => vec![s],
-            None => Style::ALL.to_vec(),
+            None => vec![Style::Clean],
         };
         let mut f = 1;
         let only = std::env::var("VILLAGE_VIEWS").ok();
@@ -628,42 +828,58 @@ fn shots(
                 continue;
             }
             let (eye, at, name) = (v.eye, v.at, v.name);
+            let is_char_view = name == "character";
             info!("view {name}: eye {eye} looking at {at}");
-            plan.push((f, Box::new(move |_, t, _| *t = Transform::from_translation(eye).looking_at(at, Vec3::Y))));
-            // let the land stream in round the new spot
-            f += if std::env::var("VILLAGE_SHOWCASE").is_ok() { 45 } else { 120 };
+            plan.push((
+                f,
+                Box::new(move |_, t, _, fl, ch| {
+                    *t = Transform::from_translation(eye).looking_at(at, Vec3::Y);
+                    fl.flush_all = true;
+                    if let Some((ct, cv, cp)) = ch {
+                        if is_char_view {
+                            let pos = Vec3::new(1.6, terrain::height(Vec2::new(1.6, 0.4)), 0.4);
+                            let to_eye = (eye - pos).xz();
+                            // Character faces -Z; rotate slightly 3/4 toward camera
+                            let yaw = (-to_eye.x).atan2(-to_eye.y) + 0.35;
+                            *ct = Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw));
+                            *cv = Visibility::Inherited;
+                            cp.showcase_override = true;
+                        } else {
+                            cp.showcase_override = false;
+                            *cv = Visibility::Hidden;
+                        }
+                    }
+                }),
+            ));
+            // let the micro-voxel chunks flush & upload around the new spot
+            f += 18;
             for style in styles.clone() {
-                plan.push((f, Box::new(move |_, _, b| b.style = style)));
+                plan.push((f, Box::new(move |_, _, b, _, _| b.style = style)));
                 f += 4;
                 let image = target.0.clone();
                 let path = format!("{dir}/{name}_{}.png", style.name());
-                plan.push((f, Box::new(move |c, _, _| {
+                plan.push((f, Box::new(move |c, _, _, _, _| {
                     c.spawn(Screenshot::image(image.clone())).observe(save_to_disk(path.clone()));
                 })));
                 f += 4;
             }
         }
-        plan.push((f + 150, Box::new(|_, _, _| {})));
+        plan.push((f + 40, Box::new(|_, _, _, _, _| {})));
         info!("shots: {} steps", plan.len());
     }
-    *frame += 1;
-    let f = *frame;
+    state.frame += 1;
+    let f = state.frame;
     let mut i = 0;
     while i < plan.len() {
         if plan[i].0 == f {
             let (_, step) = plan.remove(i);
-            step(&mut commands, &mut player, &mut brush);
+            let ch = char_q.single_mut().ok().map(|(t, v, c)| (t.into_inner(), v.into_inner(), c.into_inner()));
+            step(&mut commands, &mut player, &mut brush, &mut flush, ch);
         } else {
             i += 1;
         }
     }
     if plan.is_empty() {
-        let ms = timing.0.lock().unwrap().clone();
-        if !ms.is_empty() {
-            let mut ms = ms;
-            ms.sort_by(f32::total_cmp);
-            info!("meadow GPU time p50 {:.2} ms, max {:.2} ms over {} samples", ms[ms.len() / 2], ms[ms.len() - 1], ms.len());
-        }
         info!("shots done in {:.1}s", start.elapsed().as_secs_f32());
         exit.write(AppExit::Success);
     }
@@ -684,13 +900,13 @@ mod tests {
         let base_y = t.translation.y;
         let dt = 1.0 / 60.0;
 
-        p.step(&mut t, Vec3::ZERO, false, true, dt);
+        p.step(&mut t, Vec3::ZERO, false, true, dt, None);
         assert!(!p.grounded);
 
         let mut peak = base_y;
         let mut landed_at = None;
         for f in 1..90 {
-            p.step(&mut t, Vec3::ZERO, false, false, dt);
+            p.step(&mut t, Vec3::ZERO, false, false, dt, None);
             peak = peak.max(t.translation.y);
             if p.grounded && landed_at.is_none() {
                 landed_at = Some(f);
@@ -708,19 +924,19 @@ mod tests {
         let base_y = t.translation.y;
         let dt = 1.0 / 60.0;
 
-        p.step(&mut t, Vec3::ZERO, false, true, dt);
+        p.step(&mut t, Vec3::ZERO, false, true, dt, None);
         // pressing Space near the apex must not boost into a double jump
         for f in 1..22 {
-            p.step(&mut t, Vec3::ZERO, false, f == 15, dt);
+            p.step(&mut t, Vec3::ZERO, false, f == 15, dt, None);
         }
         assert!(t.translation.y - base_y < 1.1, "mid-air press boosted height");
 
         // wait until just before touchdown, press Space early, and confirm it chains
         while !p.grounded {
             let near_ground = t.translation.y - base_y < 0.18 && p.vel_y < 0.0;
-            p.step(&mut t, Vec3::ZERO, false, near_ground && p.jump_buf == 0.0, dt);
+            p.step(&mut t, Vec3::ZERO, false, near_ground && p.jump_buf == 0.0, dt, None);
         }
-        p.step(&mut t, Vec3::ZERO, false, false, dt);
+        p.step(&mut t, Vec3::ZERO, false, false, dt, None);
         assert!(!p.grounded, "buffered jump should launch on the next step after touchdown");
     }
 
@@ -730,24 +946,24 @@ mod tests {
         let (mut p, mut t) = spawn_at(Vec2::new(-24.0, 0.0));
         let dt = 1.0 / 60.0;
         for _ in 0..20 {
-            p.step(&mut t, -Vec3::X, true, false, dt);
+            p.step(&mut t, -Vec3::X, true, false, dt, None);
             assert!(p.grounded, "running downhill shouldn't float off the slope");
         }
-        p.step(&mut t, -Vec3::X, true, true, dt);
+        p.step(&mut t, -Vec3::X, true, true, dt, None);
         assert!(!p.grounded, "should jump while running downhill");
         for _ in 0..80 {
-            p.step(&mut t, Vec3::ZERO, false, false, dt);
+            p.step(&mut t, Vec3::ZERO, false, false, dt, None);
         }
         assert!(p.grounded);
 
         // sprint up the river bank and jump mid-climb
         let (mut p, mut t) = spawn_at(Vec2::new(terrain::river_x(0.0) + 1.5, 0.0));
         for _ in 0..10 {
-            p.step(&mut t, Vec3::X, true, false, dt);
+            p.step(&mut t, Vec3::X, true, false, dt, None);
         }
-        p.step(&mut t, Vec3::X, true, true, dt);
+        p.step(&mut t, Vec3::X, true, true, dt, None);
         assert!(!p.grounded, "uphill jump must not cancel on takeoff");
-        p.step(&mut t, Vec3::X, true, false, dt);
+        p.step(&mut t, Vec3::X, true, false, dt, None);
         assert!(t.translation.y > terrain::height(t.translation.xz()) + EYE - 0.3);
     }
 
@@ -757,14 +973,14 @@ mod tests {
         let dt = 1.0 / 60.0;
         p.flying = true;
         for _ in 0..20 {
-            p.step(&mut t, Vec3::Y, false, false, dt);
+            p.step(&mut t, Vec3::Y, false, false, dt, None);
         }
         assert!(!p.grounded);
         p.flying = false;
-        p.step(&mut t, Vec3::ZERO, false, false, dt);
+        p.step(&mut t, Vec3::ZERO, false, false, dt, None);
         assert!(!p.grounded);
         for _ in 0..120 {
-            p.step(&mut t, Vec3::ZERO, false, false, dt);
+            p.step(&mut t, Vec3::ZERO, false, false, dt, None);
         }
         assert!(p.grounded);
         let floor = terrain::height(t.translation.xz()) + EYE;

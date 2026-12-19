@@ -1,8 +1,8 @@
 //! The antique upright piano inside the Pennsylvania farmhouse.
 //!
-//! All 61 keys (five octaves, C2 to C7) are individual 3D meshes in
-//! `assets/piano/piano.glb` (`key_36` .. `key_96`), pivoted at their rear
-//! balance rail. Aim at a key with the crosshair — or free the mouse pointer
+//! All 61 keys (five octaves, C2 to C7) are individual 3D key meshes resting on
+//! the micro-voxel piano's walnut keybed shelf, pivoted at their rear balance
+//! rail. Aim at a key with the crosshair — or free the mouse pointer
 //! (Right-click or Esc) and point directly at the keyboard — and click or drag
 //! across the keys to play.
 
@@ -31,19 +31,21 @@ pub const KEY_COUNT: usize = (MIDI_LAST - MIDI_FIRST + 1) as usize;
 
 const NUM_WHITES: usize = 36;
 const WHITE_PITCH: f32 = 0.0335;
-const WHITE_GAP: f32 = 0.0015;
+const WHITE_GAP: f32 = 0.0022;
 const WHITE_W: f32 = WHITE_PITCH - WHITE_GAP;
-const WHITE_LEN: f32 = 0.155;
-const WHITE_H: f32 = 0.021;
+const WHITE_LEN: f32 = 0.170;
+const WHITE_H: f32 = 0.024;
 
 const BLACK_W: f32 = 0.0185;
-const BLACK_LEN: f32 = 0.097;
-const BLACK_TAIL_CUT: f32 = 0.099;
+const BLACK_LEN: f32 = 0.105;
+const BLACK_H: f32 = 0.016;
+const BLACK_TAIL_CUT: f32 = 0.107;
 
-/// Hinge Z in Bevy local coords (`-HINGE_BY` from Blender).
-const HINGE_LZ: f32 = 0.035;
-const WHITE_TOP_LY: f32 = 0.752;
-const BLACK_TOP_LY: f32 = WHITE_TOP_LY + 0.014;
+/// Keyboard alignment with the micro-voxel piano's walnut keybed shelf
+/// (`kb_vy = 9` top face at world Y = 1.250 m, `PIANO_ORIGIN.y = 0.59` m -> +0.660 m).
+const HINGE_LZ: f32 = 0.060;
+const WHITE_TOP_LY: f32 = 0.660 + WHITE_H;
+const BLACK_TOP_LY: f32 = WHITE_TOP_LY + BLACK_H - 0.001;
 
 /// Maximum reach from the camera eye to play the piano.
 pub const PIANO_REACH: f32 = 3.2;
@@ -182,8 +184,8 @@ pub fn raycast_key(o: Vec3, d: Vec3, reach: f32) -> Option<(u8, f32)> {
 /// Broad check: does the ray aim anywhere onto the piano's keybed area?
 pub fn ray_on_piano(o: Vec3, d: Vec3, reach: f32) -> bool {
     let box_kb = Slab {
-        min: PIANO_ORIGIN + Vec3::new(-0.74, 0.65, -0.06),
-        max: PIANO_ORIGIN + Vec3::new(0.74, 1.05, 0.26),
+        min: PIANO_ORIGIN + Vec3::new(-0.74, 0.58, -0.04),
+        max: PIANO_ORIGIN + Vec3::new(0.74, 0.96, 0.28),
     };
     box_kb.hit(o, d, reach).is_some()
 }
@@ -307,7 +309,7 @@ impl PianoVoice {
             osc_count: count,
             knock_a,
             knock_b,
-            noise_state: seed ^ (midi as u32 * 0x9e37_79b9),
+            noise_state: seed ^ (midi as u32).wrapping_mul(0x9e37_79b9),
             lp_hammer: 0.0,
             hammer_decay: 1.0,
             hammer_amp: 0.045,
@@ -433,22 +435,100 @@ impl Default for PianoState {
     }
 }
 
-fn spawn_piano(mut commands: Commands, asset_server: Res<AssetServer>) {
-    commands.spawn((
-        WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset("piano/piano.glb"))),
-        Transform::from_translation(PIANO_ORIGIN),
-    ));
-}
+fn spawn_piano(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let white_mesh = meshes.add(Cuboid::new(WHITE_W, WHITE_H, WHITE_LEN));
+    let black_mesh = meshes.add(Cuboid::new(BLACK_W, BLACK_H, BLACK_LEN));
 
-/// Tag the 61 `key_36`..`key_96` entities as soon as `piano.glb` spawns them.
-fn bind_piano_keys(mut commands: Commands, named: Query<(Entity, &Name, &Transform), Without<PianoKey>>) {
-    for (e, name, tf) in &named {
-        if let Some(num) = name.as_str().strip_prefix("key_") {
-            if let Ok(midi) = num.parse::<u8>() {
-                if (MIDI_FIRST..=MIDI_LAST).contains(&midi) {
-                    commands.entity(e).insert(PianoKey { midi, base_rot: tf.rotation });
-                }
-            }
+    // Subtle aged-ivory variations so every white key reads clearly in farmhouse light
+    let ivory_mats: [Handle<StandardMaterial>; 3] = [
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.94, 0.90, 0.80),
+            perceptual_roughness: 0.42,
+            reflectance: 0.35,
+            ..default()
+        }),
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.91, 0.87, 0.76),
+            perceptual_roughness: 0.45,
+            reflectance: 0.32,
+            ..default()
+        }),
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.96, 0.92, 0.82),
+            perceptual_roughness: 0.40,
+            reflectance: 0.36,
+            ..default()
+        }),
+    ];
+    let ebony_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.08, 0.075, 0.08),
+        perceptual_roughness: 0.34,
+        reflectance: 0.42,
+        ..default()
+    });
+    let felt_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.42, 0.07, 0.08),
+        perceptual_roughness: 0.95,
+        reflectance: 0.08,
+        ..default()
+    });
+    let bed_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.06, 0.04, 0.03),
+        perceptual_roughness: 0.95,
+        reflectance: 0.05,
+        ..default()
+    });
+
+    // Dark keybed shadow strip under the keys so inter-key seams read crisply
+    let bed_w = NUM_WHITES as f32 * WHITE_PITCH + 0.024;
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(bed_w, 0.004, WHITE_LEN + 0.012))),
+        MeshMaterial3d(bed_mat),
+        Transform::from_translation(PIANO_ORIGIN + Vec3::new(0.0, WHITE_TOP_LY - WHITE_H + 0.002, HINGE_LZ + WHITE_LEN * 0.5)),
+    ));
+
+    // Crimson felt rail behind the keys
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(bed_w - 0.008, 0.022, 0.012))),
+        MeshMaterial3d(felt_mat),
+        Transform::from_translation(PIANO_ORIGIN + Vec3::new(0.0, WHITE_TOP_LY + 0.008, HINGE_LZ - 0.004)),
+    ));
+
+    // Spawn all 61 individually pivoted keys matching `keyboard_layout()` 1:1
+    for k in keyboard_layout() {
+        let slab = if k.is_black { &k.slabs[0] } else { &k.slabs[1] };
+        let cx = (slab.min.x + slab.max.x) * 0.5 - PIANO_ORIGIN.x;
+        if !k.is_black {
+            let hinge = PIANO_ORIGIN + Vec3::new(cx, WHITE_TOP_LY - WHITE_H * 0.5, HINGE_LZ);
+            let mat = ivory_mats[(pcg(k.midi as u32 * 37 + 11) as usize) % ivory_mats.len()].clone();
+            commands
+                .spawn((
+                    PianoKey { midi: k.midi, base_rot: Quat::IDENTITY },
+                    Transform::from_translation(hinge),
+                    Visibility::default(),
+                ))
+                .with_child((
+                    Mesh3d(white_mesh.clone()),
+                    MeshMaterial3d(mat),
+                    Transform::from_translation(Vec3::new(0.0, 0.0, WHITE_LEN * 0.5)),
+                ));
+        } else {
+            let hinge = PIANO_ORIGIN + Vec3::new(cx, WHITE_TOP_LY + BLACK_H * 0.5 - 0.001, HINGE_LZ);
+            commands
+                .spawn((
+                    PianoKey { midi: k.midi, base_rot: Quat::IDENTITY },
+                    Transform::from_translation(hinge),
+                    Visibility::default(),
+                ))
+                .with_child((
+                    Mesh3d(black_mesh.clone()),
+                    MeshMaterial3d(ebony_mat.clone()),
+                    Transform::from_translation(Vec3::new(0.0, 0.0, BLACK_LEN * 0.5)),
+                ));
         }
     }
 }
@@ -472,6 +552,8 @@ pub fn interact_piano(
     mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
     editing: Res<Editing>,
+    inv_open: Option<Res<crate::inventory_ui::InventoryOpen>>,
+    menu_open: Option<Res<crate::menu::MenuOpen>>,
     mut cursor: Single<&mut CursorOptions>,
     window: Single<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<MeadowCamera>>,
@@ -483,7 +565,7 @@ pub fn interact_piano(
     piano.near_keybed = false;
     piano.hint.clear();
 
-    if editing.0 {
+    if editing.0 || inv_open.is_some_and(|i| i.open) || menu_open.is_some_and(|m| m.open) {
         piano.drag_midi = None;
         return;
     }
@@ -508,6 +590,12 @@ pub fn interact_piano(
                 format!("click / drag: play {label}   (Right-click: look around)")
             } else {
                 format!("click: play {label}   (Right-click: free pointer to play)")
+            };
+        } else if piano.near_keybed {
+            piano.hint = if free_cursor {
+                "click / drag keys to play   (Right-click: look around)".to_string()
+            } else {
+                "aim at a key to play   (Right-click: free pointer)".to_string()
             };
         }
     }
@@ -582,9 +670,9 @@ impl Plugin for PianoPlugin {
         app.init_resource::<PianoState>()
             .add_audio_source::<PianoNote>()
             .add_systems(Startup, spawn_piano)
-            .add_systems(Update, (bind_piano_keys, animate_piano_keys));
+            .add_systems(Update, animate_piano_keys);
         if self.interactive {
-            app.add_systems(Update, interact_piano.before(animate_piano_keys));
+            app.add_systems(Update, interact_piano.before(animate_piano_keys).before(crate::hands::aim));
         }
     }
 }

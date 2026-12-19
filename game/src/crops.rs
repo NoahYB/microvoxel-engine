@@ -18,10 +18,18 @@ use bevy::{
     },
 };
 
-use crate::farm::{Builder, PLAIN, Weathered, Wear, srgb};
+use crate::farm::srgb;
 use crate::hands::{Fx, Spray, burst};
 use crate::items::{Inventory, Item, under_table};
 use crate::terrain::{self, RIVER_HALF, pcg};
+use crate::voxel::{Mat, VOX, VOX_PER_M, VoxelWorld};
+
+/// Top-centre world position of a soil voxel `v`, where a seed planted on `v` grows out of.
+#[inline]
+pub fn vox_top_center(v: IVec3) -> Vec3 {
+    Vec3::new((v.x as f32 + 0.5) * VOX, (v.y + 1) as f32 * VOX, (v.z as f32 + 0.5) * VOX)
+}
+use crate::voxel_mesh::MiniVoxelBuilder;
 
 /// The field map: cells across, and the cell at its corner (mirrored in world.wgsl).
 pub const FIELD: i32 = 128;
@@ -38,9 +46,27 @@ const DIG_TIME: f32 = 0.55;
 pub enum Crop {
     Radish,
     Sunflower,
+    Lavender,
+    Poppy,
+    Strawberry,
+    Bluebell,
+    Pumpkin,
 }
 
 impl Crop {
+    pub const COUNT: usize = 7;
+
+    #[allow(dead_code)]
+    pub const ALL: [Crop; Self::COUNT] = [
+        Crop::Radish,
+        Crop::Sunflower,
+        Crop::Lavender,
+        Crop::Poppy,
+        Crop::Strawberry,
+        Crop::Bluebell,
+        Crop::Pumpkin,
+    ];
+
     pub fn index(self) -> usize {
         self as usize
     }
@@ -49,6 +75,11 @@ impl Crop {
         match self {
             Crop::Radish => "radish",
             Crop::Sunflower => "sunflower",
+            Crop::Lavender => "lavender",
+            Crop::Poppy => "poppy",
+            Crop::Strawberry => "strawberry",
+            Crop::Bluebell => "bluebell",
+            Crop::Pumpkin => "pumpkin",
         }
     }
 
@@ -57,14 +88,24 @@ impl Crop {
         match self {
             Crop::Radish => 60.0,
             Crop::Sunflower => 150.0,
+            Crop::Lavender => 95.0,
+            Crop::Poppy => 75.0,
+            Crop::Strawberry => 110.0,
+            Crop::Bluebell => 105.0,
+            Crop::Pumpkin => 170.0,
         }
     }
 
     /// Seeds back from one ripe plant: a range, picked by a roll in [0, 1).
-    fn seed_yield(self, roll: f32) -> u32 {
+    pub fn seed_yield(self, roll: f32) -> u32 {
         match self {
             Crop::Radish => 1 + (roll * 2.0) as u32,
             Crop::Sunflower => 3 + (roll * 3.0) as u32,
+            Crop::Lavender => 2 + (roll * 3.0) as u32,
+            Crop::Poppy => 2 + (roll * 3.0) as u32,
+            Crop::Strawberry => 2 + (roll * 2.0) as u32,
+            Crop::Bluebell => 2 + (roll * 2.0) as u32,
+            Crop::Pumpkin => 2 + (roll * 3.0) as u32,
         }
     }
 }
@@ -106,13 +147,13 @@ pub enum Action {
 impl Action {
     pub fn describe(self) -> String {
         match self {
-            Action::Till => "click: dig".into(),
+            Action::Till => "click: till".into(),
             Action::Sow(c) => format!("click: sow {}", c.name()),
             Action::Harvest(c) => format!("ripe {} - click to harvest", c.name()),
             Action::Wait(c, pct) => format!("{} growing, {pct}%", c.name()),
             Action::AlreadyTilled => "tilled ground".into(),
-            Action::TillFirst => "dig the ground first".into(),
-            Action::CantDig => "can't dig here".into(),
+            Action::TillFirst => "till the ground first".into(),
+            Action::CantDig => "can't till here".into(),
             Action::Nothing => String::new(),
         }
     }
@@ -135,7 +176,8 @@ pub struct Yield {
 #[derive(Resource)]
 pub struct Field {
     pub tilled: HashSet<IVec2>,
-    pub plants: HashMap<IVec2, Growing>,
+    /// Planted crops keyed by the exact soil voxel `IVec3` they grow out of.
+    pub plants: HashMap<IVec3, Growing>,
     /// cells being turned over, and how far along
     digging: HashMap<IVec2, f32>,
     /// cells whose bytes in the field map need writing: (cell, dug, short grass)
@@ -171,11 +213,8 @@ impl Field {
         (self.rolls >> 8) as f32 / 16777216.0
     }
 
-    /// What using `held` on a cell would do.
+    /// What using `held` on a cell would do (fallback when no voxel hit is present).
     pub fn action(&self, cell: IVec2, held: Option<Item>) -> Action {
-        if let Some(p) = self.plants.get(&cell) {
-            return if p.ripe() { Action::Harvest(p.crop) } else { Action::Wait(p.crop, (100.0 * p.age / p.crop.grow_time()) as u32) };
-        }
         let tilled = self.tilled.contains(&cell);
         match held {
             Some(Item::Hoe) if tilled => Action::AlreadyTilled,
@@ -188,6 +227,22 @@ impl Field {
         }
     }
 
+    /// What using `held` on an individual soil voxel `vox` would do.
+    pub fn voxel_action(&self, vox: IVec3, plantable: bool, held: Option<Item>) -> Action {
+        if let Some(p) = self.plants.get(&vox) {
+            return if p.ripe() {
+                Action::Harvest(p.crop)
+            } else {
+                Action::Wait(p.crop, (100.0 * p.age / p.crop.grow_time()) as u32)
+            };
+        }
+        match held {
+            Some(Item::Seeds(c)) if plantable => Action::Sow(c),
+            Some(Item::Seeds(_)) => Action::TillFirst,
+            _ => Action::Nothing,
+        }
+    }
+
     /// Start turning a cell over.
     pub fn till(&mut self, cell: IVec2) {
         if self.tilled.insert(cell) {
@@ -195,30 +250,37 @@ impl Field {
         }
     }
 
-    /// Use what's in your hand on a cell (or harvest it): seeds come out of
-    /// the hand, a harvest goes into the pack. Says what happened.
-    pub fn work(&mut self, cell: IVec2, inv: &mut Inventory) -> (Action, Option<Yield>) {
-        let a = self.action(cell, inv.held().map(|s| s.item));
-        let mut got = None;
-        match a {
-            Action::Till => self.till(cell),
-            Action::Sow(c) => {
-                if inv.take_held(1).is_some() {
-                    self.plants.insert(cell, Growing { crop: c, age: 0.0 });
-                }
-            }
-            Action::Harvest(c) => {
-                self.plants.remove(&cell);
-                let roll = self.roll();
-                let seeds = c.seed_yield(roll);
-                let spilled = [inv.add(Item::Produce(c), 1), inv.add(Item::Seeds(c), seeds)];
-                got = Some(Yield { crop: c, seeds, spilled });
-            }
-            _ => {}
+    /// Sow the held seed directly into the individual soil voxel `vox`.
+    pub fn sow_voxel(&mut self, vox: IVec3, inv: &mut Inventory) -> Option<Crop> {
+        if self.plants.contains_key(&vox) {
+            return None;
         }
-        (a, got)
+        let Some(Item::Seeds(c)) = inv.held().map(|s| s.item) else {
+            return None;
+        };
+        if inv.take_held(1).is_some() {
+            self.plants.insert(vox, Growing { crop: c, age: 0.0 });
+            let cell = vox_top_center(vox).xz().floor().as_ivec2();
+            self.till(cell);
+            return Some(c);
+        }
+        None
     }
 
+    /// Harvest a ripe crop growing out of `vox`, adding produce and seeds to `inv`.
+    pub fn harvest_voxel(&mut self, vox: IVec3, inv: &mut Inventory) -> Option<Yield> {
+        let crop = match self.plants.get(&vox) {
+            Some(p) if p.ripe() => p.crop,
+            _ => return None,
+        };
+        self.plants.remove(&vox);
+        let roll = self.roll();
+        let seeds = crop.seed_yield(roll);
+        let spilled = [inv.add(Item::Produce(crop), 1), inv.add(Item::Seeds(crop), seeds)];
+        Some(Yield { crop, seeds, spilled })
+    }
+
+    #[allow(dead_code)]
     pub fn grow(&mut self, dt: f32) {
         for p in self.plants.values_mut() {
             p.age += dt;
@@ -276,19 +338,89 @@ fn update_field_map(mut field: ResMut<Field>, map: Res<FieldMap>, mut images: Re
 // ---------------------------------------------------------------------------
 
 #[derive(Resource)]
-struct PlantLooks {
-    meshes: [[Handle<Mesh>; STAGES]; 2],
-    material: Handle<Weathered>,
+pub struct PlantLooks {
+    meshes: [[Handle<Mesh>; STAGES]; Crop::COUNT],
+    pub material: Handle<StandardMaterial>,
+}
+
+/// A wild discoverable plant growing naturally in the valley. Click to forage
+/// its produce and gather its seeds to plant back on the farm!
+#[derive(Component)]
+pub struct WildPlant {
+    pub crop: Crop,
+    pub pos: Vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub yaw: f32,
+}
+
+/// A gentle bobbing HDR botanical glint hovering above each wild plant so
+/// forageable seed-bearing plants stand out clearly from meadow wildflowers.
+#[derive(Component)]
+struct WildSparkle {
+    base_y: f32,
+    phase: f32,
+}
+
+impl WildPlant {
+    /// Ray-capsule hit distance if aimed within `reach`.
+    pub fn hit(&self, o: Vec3, d: Vec3, reach: f32) -> Option<f32> {
+        let a = self.pos + Vec3::Y * 0.12;
+        let b = self.pos + Vec3::Y * self.height;
+        let mut best: Option<f32> = None;
+        for i in 0..=8 {
+            let p = a.lerp(b, i as f32 / 8.0);
+            let t = (p - o).dot(d);
+            if t < 0.0 || t > reach {
+                continue;
+            }
+            if (o + d * t).distance(p) < self.radius {
+                best = Some(best.map_or(t, |cur| cur.min(t)));
+            }
+        }
+        best
+    }
 }
 
 /// A plant's look, kept in step with its growth.
 #[derive(Component)]
-struct Plant {
-    cell: IVec2,
-    stage: usize,
-    crop: Crop,
+pub struct Plant {
+    pub vox: IVec3,
+    pub stage: usize,
+    pub crop: Crop,
     /// when it appeared, for the sprout's pop up out of the soil
     born: f32,
+}
+
+impl Plant {
+    /// Ray-capsule hit distance if aimed within `reach`.
+    pub fn hit(&self, pos: Vec3, o: Vec3, d: Vec3, reach: f32) -> Option<f32> {
+        let (radius, height) = match (self.crop, self.stage) {
+            (_, 0) => (0.09, 0.14),
+            (Crop::Sunflower, 3) => (0.28, 1.95),
+            (Crop::Sunflower, 2) => (0.24, 1.50),
+            (Crop::Sunflower, 1) => (0.18, 0.60),
+            (Crop::Pumpkin, 3) => (0.34, 0.48),
+            (Crop::Pumpkin, 2) => (0.26, 0.36),
+            (_, 3) => (0.24, 0.55),
+            (_, 2) => (0.19, 0.40),
+            (_, _) => (0.14, 0.24),
+        };
+        let a = pos + Vec3::Y * 0.06;
+        let b = pos + Vec3::Y * height;
+        let mut best: Option<f32> = None;
+        for i in 0..=8 {
+            let p = a.lerp(b, i as f32 / 8.0);
+            let t = (p - o).dot(d);
+            if t < 0.0 || t > reach {
+                continue;
+            }
+            if (o + d * t).distance(p) < radius {
+                best = Some(best.map_or(t, |cur| cur.min(t)));
+            }
+        }
+        best
+    }
 }
 
 /// A harvested plant pulled up and flying to you.
@@ -299,99 +431,609 @@ struct Uprooted {
     scale: f32,
 }
 
+/// Micro-voxel radish across 4 growth stages (sprout → leafy tuft → crimson root peeking up).
 fn radish(stage: usize) -> Mesh {
-    let mut b = Builder::new(11 + stage as u32);
-    let leaf_dark = srgb(0.20, 0.42, 0.12);
-    let leaf_light = srgb(0.40, 0.66, 0.20);
-    let (n, len, width) = [(2, 0.035, 0.03), (4, 0.10, 0.05), (6, 0.17, 0.075), (7, 0.22, 0.09)][stage];
-    for i in 0..n {
-        let a = i as f32 / n as f32 * std::f32::consts::TAU + b.range(-0.3, 0.3);
-        let dir = Vec3::new(a.cos(), 0.0, a.sin());
-        let tip = b.tint(leaf_light, 0.2);
-        let len = len * b.range(0.8, 1.15);
-        b.leaf(Vec3::Y * 0.01, dir, Vec3::Y, len, width, 1.1, 0.7, leaf_dark, tip);
+    let mut b = MiniVoxelBuilder::new(0.038);
+    let leaf_dark = srgb(0.18, 0.42, 0.11);
+    let leaf_mid = srgb(0.29, 0.56, 0.16);
+    let leaf_light = srgb(0.42, 0.68, 0.21);
+    let red = srgb(0.84, 0.12, 0.26);
+    let red_hi = srgb(0.94, 0.22, 0.34);
+
+    if stage >= 2 {
+        let r = if stage == 3 { 2 } else { 1 };
+        for z in -r..=r {
+            for x in -r..=r {
+                if x * x + z * z <= r * r + 1 {
+                    b.set(IVec3::new(x, 0, z), if x + z > 0 { red_hi } else { red });
+                    if stage == 3 && x.abs() <= 1 && z.abs() <= 1 {
+                        b.set(IVec3::new(x, 1, z), red_hi);
+                    }
+                }
+            }
+        }
+    }
+
+    let y0 = if stage == 3 { 2 } else if stage == 2 { 1 } else { 0 };
+    b.set(IVec3::new(0, y0, 0), leaf_dark);
+    let reach = [1i32, 3, 5, 7][stage];
+    let dirs: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
+    let count = [2usize, 4, 6, 8][stage];
+    for &(dx, dz) in &dirs[..count] {
+        for s in 1..=reach {
+            let lift = if s <= reach / 2 { s } else { (reach - s / 2).max(1) };
+            let col = if s == reach { leaf_light } else if s > reach / 2 { leaf_mid } else { leaf_dark };
+            b.set(IVec3::new(dx * s, y0 + lift / 2, dz * s), col);
+            if stage >= 2 && s > 1 && s < reach {
+                b.set(IVec3::new(dx * s + dz.abs(), y0 + lift / 2, dz * s + dx.abs()), leaf_mid);
+            }
+        }
+    }
+    b.build()
+}
+
+/// Towering 2 m micro-voxel sunflower across 4 growth stages (sprout → stalk → green bud → golden head facing east).
+fn sunflower(stage: usize) -> Mesh {
+    let mut b = MiniVoxelBuilder::new(0.05);
+    let stem = srgb(0.28, 0.48, 0.14);
+    let stem_dark = srgb(0.20, 0.36, 0.10);
+    let leaf_dark = srgb(0.16, 0.36, 0.10);
+    let leaf_light = srgb(0.36, 0.60, 0.18);
+    let seed = srgb(0.22, 0.13, 0.06);
+    let ring = srgb(0.36, 0.22, 0.09);
+    let petal = srgb(0.99, 0.79, 0.09);
+    let gold = srgb(0.94, 0.58, 0.04);
+
+    if stage == 0 {
+        b.fill_box(IVec3::new(0, 0, 0), IVec3::new(0, 2, 0), stem);
+        b.set(IVec3::new(-1, 2, 0), leaf_light);
+        b.set(IVec3::new(1, 2, 0), leaf_light);
+        return b.build();
+    }
+
+    let h = [2i32, 11, 30, 39][stage];
+    for y in 0..=h {
+        let lean_x = (y / 14).min(2);
+        b.set(IVec3::new(lean_x, y, 0), if y % 3 == 0 { stem_dark } else { stem });
+        if stage >= 2 && y < h / 2 {
+            b.set(IVec3::new(lean_x, y, 1), stem_dark);
+        }
+    }
+
+    // Alternating pairs of micro-voxel leaves climbing up the stalk
+    let pairs = [0, 2, 5, 6][stage];
+    for k in 0..pairs {
+        let y = 3 + k * ((h - 6).max(4) / pairs.max(1));
+        let lx = (y / 14).min(2);
+        let size = (5 - k / 2).max(2);
+        let (ax, az) = if k % 2 == 0 { (1, 0) } else { (0, 1) };
+        for side in [-1, 1] {
+            for s in 1..=size {
+                let drop = if s > size - 2 { -1 } else { 0 };
+                let col = if s == size { leaf_light } else { leaf_dark };
+                b.set(IVec3::new(lx + ax * side * s, y + drop, az * side * s), col);
+                if s >= 2 && s < size {
+                    b.set(IVec3::new(lx + ax * side * s + az, y + drop, az * side * s + ax), leaf_dark);
+                    b.set(IVec3::new(lx + ax * side * s - az, y + drop, az * side * s - ax), leaf_light);
+                }
+            }
+        }
+    }
+
+    let top_x = (h / 14).min(2);
+    if stage == 2 {
+        b.fill_box(IVec3::new(top_x - 1, h, -1), IVec3::new(top_x + 1, h + 2, 1), leaf_dark);
+        b.set(IVec3::new(top_x + 1, h + 1, 0), leaf_light);
+    } else if stage == 3 {
+        // Classic bold golden sunflower face looking east (+X) and slightly down
+        let cx = top_x + 2;
+        let cy = h - 1;
+        for dy in -5..=5 {
+            for dz in -5..=5 {
+                let d2 = dy * dy + dz * dz;
+                if d2 <= 9 {
+                    // Green calyx backing + dark textured seed disc
+                    b.set(IVec3::new(cx - 1, cy + dy, dz), leaf_dark);
+                    b.set(IVec3::new(cx, cy + dy, dz), if (dy + dz) % 2 == 0 { seed } else { ring });
+                } else if d2 <= 28 {
+                    let is_tip = d2 >= 20;
+                    if is_tip && (dy + dz).abs() % 2 == 1 {
+                        continue;
+                    }
+                    b.set(IVec3::new(cx, cy + dy, dz), if (dy * 3 + dz) % 2 == 0 { petal } else { gold });
+                }
+            }
+        }
+        // Connect stem cleanly into the back of the calyx
+        b.fill_box(IVec3::new(top_x, h, 0), IVec3::new(cx - 1, h, 0), stem);
+    }
+    b.build()
+}
+
+/// Fragrant micro-voxel lavender bush: silvery-sage tufts with tall royal-violet spikes.
+fn lavender(stage: usize) -> Mesh {
+    let mut b = MiniVoxelBuilder::new(0.044);
+    let sage_d = srgb(0.24, 0.44, 0.28);
+    let sage_l = srgb(0.42, 0.62, 0.44);
+    let purp_d = srgb(0.42, 0.18, 0.82);
+    let purp_m = srgb(0.62, 0.32, 0.96);
+    let purp_l = srgb(0.80, 0.56, 1.00);
+
+    let stems: &[(i32, i32, i32)] = match stage {
+        0 => &[(0, 0, 3), (1, 0, 2)],
+        1 => &[(0, 0, 7), (-2, 1, 6), (2, -1, 6), (0, 2, 5)],
+        2 => &[(0, 0, 12), (-2, 1, 10), (2, -1, 11), (-1, -2, 10), (2, 2, 9), (-2, -2, 8)],
+        _ => &[(0, 0, 16), (-3, 1, 14), (3, -1, 15), (-1, -3, 13), (2, 3, 14), (-3, -2, 12), (3, 2, 12), (0, 3, 11)],
+    };
+    // Silvery sage leaf mound at base
+    let r = (stage as i32).max(1) + 1;
+    for z in -r..=r {
+        for x in -r..=r {
+            if x * x + z * z <= r * r + 1 {
+                b.set(IVec3::new(x, 0, z), if (x + z) % 2 == 0 { sage_d } else { sage_l });
+                if stage >= 1 && x.abs() + z.abs() <= r {
+                    b.set(IVec3::new(x, 1, z), sage_l);
+                }
+            }
+        }
+    }
+    for &(sx, sz, h) in stems {
+        for y in 1..=h {
+            let lean_x = if y > h / 2 { sx.signum() } else { 0 };
+            let lean_z = if y > h / 2 { sz.signum() } else { 0 };
+            let is_bud = stage >= 2 && y >= h - 5;
+            let col = if !is_bud {
+                if y % 2 == 0 { sage_d } else { sage_l }
+            } else if stage == 2 {
+                purp_d
+            } else if y >= h - 1 {
+                purp_l
+            } else if y % 2 == 0 {
+                purp_m
+            } else {
+                purp_d
+            };
+            let px = sx + lean_x;
+            let pz = sz + lean_z;
+            b.set(IVec3::new(px, y, pz), col);
+            if stage == 3 && is_bud && y < h && y > h - 5 {
+                let side = if y % 2 == 0 { IVec3::X } else { IVec3::Z };
+                b.set(IVec3::new(px, y, pz) + side, purp_m);
+                b.set(IVec3::new(px, y, pz) - side, purp_l);
+            }
+        }
+    }
+    b.build()
+}
+
+/// Vivid scarlet field poppy: feathery emerald stems with glowing crimson cupped blossoms.
+fn poppy(stage: usize) -> Mesh {
+    let mut b = MiniVoxelBuilder::new(0.044);
+    let stem = srgb(0.20, 0.48, 0.14);
+    let leaf = srgb(0.32, 0.64, 0.18);
+    let red = srgb(0.96, 0.14, 0.16);
+    let red_hi = srgb(1.00, 0.30, 0.22);
+    let core = srgb(0.10, 0.08, 0.10);
+    let pollen = srgb(0.98, 0.82, 0.14);
+
+    let stalks: &[(i32, i32, i32)] = match stage {
+        0 => &[(0, 0, 3)],
+        1 => &[(0, 0, 7), (2, -1, 5), (-2, 1, 6)],
+        2 => &[(0, 0, 11), (2, -1, 9), (-2, 2, 10), (-1, -2, 8)],
+        _ => &[(0, 0, 15), (3, -2, 13), (-3, 2, 14), (-2, -3, 12), (2, 3, 11)],
+    };
+    // Basal feathery rosette
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)] {
+        b.set(IVec3::new(dx, 0, dz), leaf);
+        if stage >= 1 {
+            b.set(IVec3::new(dx * 2, 1, dz * 2), stem);
+        }
+    }
+    for &(sx, sz, h) in stalks {
+        for y in 0..=h {
+            let ox = (sx * y) / h.max(1);
+            let oz = (sz * y) / h.max(1);
+            b.set(IVec3::new(ox, y, oz), if y % 2 == 0 { stem } else { leaf });
+        }
+        if stage == 2 {
+            // Plump nodding bud
+            b.fill_box(IVec3::new(sx, h, sz), IVec3::new(sx + 1, h + 1, sz), stem);
+            b.set(IVec3::new(sx, h + 2, sz), red);
+        } else if stage == 3 {
+            // Wide scarlet 4-petal cup with black/gold center
+            b.set(IVec3::new(sx, h + 1, sz), core);
+            b.set(IVec3::new(sx, h + 2, sz), pollen);
+            for dy in 0..=2 {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        let d2 = dx * dx + dz * dz;
+                        if (dy == 1 && d2 >= 1 && d2 <= 5) || (dy == 2 && d2 >= 2 && d2 <= 5) {
+                            let c = if dy == 2 || (dx + dz) % 2 == 0 { red_hi } else { red };
+                            b.set(IVec3::new(sx + dx, h + dy, sz + dz), c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    b.build()
+}
+
+/// Wild woodland strawberry bush: lush low emerald mound dotted with white blossoms and ruby berries.
+fn strawberry(stage: usize) -> Mesh {
+    let mut b = MiniVoxelBuilder::new(0.044);
+    let g0 = srgb(0.14, 0.44, 0.14);
+    let g1 = srgb(0.28, 0.64, 0.20);
+    let g2 = srgb(0.42, 0.76, 0.24);
+    let white = srgb(0.99, 0.98, 0.92);
+    let yellow = srgb(1.00, 0.84, 0.16);
+    let berry = srgb(0.94, 0.12, 0.20);
+    let berry_hi = srgb(1.00, 0.28, 0.30);
+
+    let r = [1i32, 3, 4, 5][stage];
+    let h = [2i32, 3, 4, 5][stage];
+    for y in 0..=h {
+        let rr = (r - y / 2).max(1);
+        for z in -rr..=rr {
+            for x in -rr..=rr {
+                if x * x + z * z <= rr * rr + 1 {
+                    let c = match (x + y * 3 + z * 5).rem_euclid(3) {
+                        0 => g0,
+                        1 => g1,
+                        _ => g2,
+                    };
+                    b.set(IVec3::new(x, y, z), c);
+                }
+            }
+        }
     }
     if stage >= 2 {
-        // the root's red shoulder, pushing up out of the soil
-        let r = if stage == 3 { 0.05 } else { 0.03 };
-        b.blob(PLAIN, Vec3::Y * (r * 0.3), Vec3::new(r, r * 0.9, r), 10, 7, srgb(0.82, 0.12, 0.26), Vec3::ZERO, 0.05, 0.15);
+        // White star blossoms
+        for (bx, by, bz) in [(2, 3, 2), (-2, 3, -2), (3, 2, -2), (-3, 2, 1)] {
+            b.set(IVec3::new(bx, by, bz), yellow);
+            b.set(IVec3::new(bx + 1, by, bz), white);
+            b.set(IVec3::new(bx - 1, by, bz), white);
+            b.set(IVec3::new(bx, by, bz + 1), white);
+        }
     }
-    b.geo[PLAIN].mesh()
+    if stage == 3 {
+        // Plump ruby-red strawberries hanging around the outer foliage
+        for &(bx, by, bz) in &[
+            (4, 1, 1), (-4, 1, -1), (1, 1, 4), (-1, 1, -4),
+            (3, 2, -3), (-3, 2, 3), (3, 3, 2), (-2, 3, -3),
+        ] {
+            b.set(IVec3::new(bx, by, bz), berry);
+            b.set(IVec3::new(bx, by + 1, bz), berry_hi);
+        }
+    }
+    b.build()
 }
 
-fn sunflower(stage: usize) -> Mesh {
-    let mut b = Builder::new(23 + stage as u32);
-    let stem = srgb(0.30, 0.48, 0.14);
-    let leaf_dark = srgb(0.16, 0.36, 0.10);
-    let leaf_light = srgb(0.32, 0.56, 0.16);
-    let height = [0.06, 0.5, 1.5, 2.0][stage];
-    let lean = Vec3::new(0.04, 1.0, 0.02).normalize();
-    if stage == 0 {
-        b.cylinder(PLAIN, Vec3::ZERO, Vec3::Y, 0.008, 0.006, height, 5, stem, false);
-        for s in [-1.0f32, 1.0] {
-            b.leaf(Vec3::Y * height, Vec3::new(s, 0.0, 0.0), Vec3::Y, 0.05, 0.035, 0.6, 0.4, leaf_dark, leaf_light);
-        }
-        return b.geo[PLAIN].mesh();
-    }
-    let r = [0.0, 0.012, 0.022, 0.028][stage];
-    b.cylinder(PLAIN, Vec3::NEG_Y * 0.05, lean, r * 1.2, r * 0.8, height + 0.05, 7, stem, true);
-    let top = lean * height;
-    // big rough leaves up the stem, in pairs turning round it
-    let pairs = [0, 2, 4, 5][stage];
-    for k in 0..pairs {
-        let t = 0.15 + 0.75 * k as f32 / pairs.max(1) as f32;
-        for s in [0.0f32, std::f32::consts::PI] {
-            let a = k as f32 * 1.7 + s + b.range(-0.2, 0.2);
-            let dir = Vec3::new(a.cos(), -0.1, a.sin()).normalize();
-            let size = [0.0, 0.16, 0.26, 0.28][stage] * (1.1 - 0.4 * t);
-            let tip = b.tint(leaf_light, 0.15);
-            b.leaf(lean * height * t, dir, Vec3::Y, size, size * 0.75, 0.5, 0.9, leaf_dark, tip);
+/// Enchanted woodland bluebell: arching emerald blades with nodding cobalt-indigo bells.
+fn bluebell(stage: usize) -> Mesh {
+    let mut b = MiniVoxelBuilder::new(0.044);
+    let g0 = srgb(0.12, 0.42, 0.18);
+    let g1 = srgb(0.26, 0.62, 0.24);
+    let blue_d = srgb(0.16, 0.30, 0.88);
+    let blue_m = srgb(0.26, 0.50, 0.98);
+    let blue_l = srgb(0.54, 0.76, 1.00);
+
+    // Arching strap leaves
+    let reach = [2i32, 3, 4, 5][stage];
+    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)] {
+        for s in 0..=reach {
+            let y = if s < reach / 2 { s } else { (reach - s).max(0) };
+            b.set(IVec3::new(dx * s, y, dz * s), if s % 2 == 0 { g0 } else { g1 });
         }
     }
-    match stage {
-        2 => {
-            // a closed green bud
-            b.blob(PLAIN, top, Vec3::splat(0.06), 9, 6, srgb(0.26, 0.44, 0.14), top - Vec3::Y * 0.1, 0.15, 0.3);
-        }
-        3 => {
-            // the flower: a dark seed disc ringed with petals, facing east and a little down
-            let face = Vec3::new(1.0, -0.35, 0.0).normalize();
-            let (u, v) = face.any_orthonormal_pair();
-            let centre = top + face * 0.06;
-            b.cylinder(PLAIN, centre - face * 0.05, face, 0.13, 0.17, 0.05, 20, srgb(0.36, 0.22, 0.10), true);
-            b.blob(PLAIN, centre + face * 0.005, Vec3::new(0.045, 0.15, 0.15), 14, 6, srgb(0.24, 0.14, 0.07), centre - face, 0.04, 0.6);
-            let petals = 26;
-            for i in 0..petals {
-                let a = i as f32 / petals as f32 * std::f32::consts::TAU + if i % 2 == 0 { 0.0 } else { 0.12 };
-                let dir = u * a.cos() + v * a.sin();
-                let gold = b.tint(srgb(1.0, 0.78, 0.08), 0.12);
-                let back = if i % 2 == 0 { 0.0 } else { -0.01 };
-                let len = b.range(0.13, 0.17);
-                b.leaf(centre + dir * 0.15 + face * back, dir, face, len, 0.055, 0.25, 0.35, srgb(0.95, 0.62, 0.05), gold);
+    if stage >= 1 {
+        let stems: &[(i32, i32, i32)] = match stage {
+            1 => &[(0, 0, 6), (1, -1, 5)],
+            2 => &[(0, 0, 10), (2, 1, 9), (-2, -1, 8)],
+            _ => &[(0, 0, 13), (2, 2, 11), (-2, 1, 12), (1, -2, 10), (-2, -2, 10)],
+        };
+        for &(sx, sz, h) in stems {
+            let dir_x = if sx == 0 { 1 } else { sx.signum() };
+            let dir_z = sz.signum();
+            for y in 1..=h {
+                let arch = if y > h * 2 / 3 { y - h * 2 / 3 } else { 0 };
+                b.set(IVec3::new(sx + dir_x * (arch / 2), y, sz + dir_z * (arch / 2)), g1);
             }
-            // green bracts behind
-            for i in 0..12 {
-                let a = i as f32 / 12.0 * std::f32::consts::TAU + 0.2;
-                let dir = (u * a.cos() + v * a.sin() - face * 0.4).normalize();
-                b.leaf(centre - face * 0.03 + dir * 0.12, dir, face, 0.07, 0.04, 0.0, 0.3, leaf_dark, leaf_light);
+            if stage >= 2 {
+                // Hanging cobalt bells along the nodding tip
+                let bells = if stage == 3 { 4 } else { 2 };
+                for k in 0..bells {
+                    let bx = sx + dir_x * (1 + k);
+                    let bz = sz + dir_z * (k / 2);
+                    let by = h - k / 2;
+                    b.set(IVec3::new(bx, by, bz), blue_d);
+                    b.set(IVec3::new(bx, by - 1, bz), blue_m);
+                    if stage == 3 {
+                        b.set(IVec3::new(bx, by - 2, bz), blue_l);
+                        b.set(IVec3::new(bx + 1, by - 1, bz), blue_m);
+                    }
+                }
             }
         }
-        _ => {}
     }
-    b.geo[PLAIN].mesh()
+    b.build()
 }
 
+/// Heirloom golden-orange pumpkin on sprawling leafy vines.
+fn pumpkin(stage: usize) -> Mesh {
+    let mut b = MiniVoxelBuilder::new(0.052);
+    let vine = srgb(0.18, 0.46, 0.14);
+    let leaf = srgb(0.26, 0.58, 0.16);
+    let leaf_hi = srgb(0.42, 0.72, 0.20);
+    let orange = srgb(0.96, 0.44, 0.08);
+    let orange_hi = srgb(1.00, 0.62, 0.14);
+    let orange_d = srgb(0.76, 0.30, 0.05);
+    let stem_col = srgb(0.28, 0.42, 0.14);
 
-fn setup_looks(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<Weathered>>) {
-    let meshes = [
+    // Sprawling vine leaves
+    let reach = [2i32, 4, 6, 7][stage];
+    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+        for s in 1..=reach {
+            if s % 2 == 1 {
+                b.set(IVec3::new(dx * s, 0, dz * s), vine);
+            }
+            if s == reach || (stage >= 2 && s == reach - 2) {
+                b.fill_box(
+                    IVec3::new(dx * s - 1, 1, dz * s - 1),
+                    IVec3::new(dx * s + 1, 1, dz * s + 1),
+                    if (dx + dz) % 2 == 0 { leaf } else { leaf_hi },
+                );
+            }
+        }
+    }
+    if stage == 2 {
+        // Golden squash blossom + small green gourd
+        b.fill_box(IVec3::new(-1, 0, -1), IVec3::new(1, 2, 1), leaf);
+        b.set(IVec3::new(2, 2, 0), orange_hi);
+        b.set(IVec3::new(2, 2, 1), orange_hi);
+    } else if stage == 3 {
+        // Plump ribbed bright-orange heirloom pumpkin!
+        for y in 0..=6 {
+            for z in -4..=4 {
+                for x in -4..=4 {
+                    let nx = x as f32 / 4.2;
+                    let ny = (y as f32 - 3.0) / 3.2;
+                    let nz = z as f32 / 4.2;
+                    let ang = (z as f32).atan2(x as f32);
+                    let rib = 1.0 + 0.10 * (ang * 6.0).cos();
+                    let d = (nx * nx + nz * nz) / (rib * rib) + ny * ny;
+                    if d <= 1.0 {
+                        let c = if (ang * 6.0).cos() < -0.35 {
+                            orange_d
+                        } else if y >= 4 {
+                            orange_hi
+                        } else {
+                            orange
+                        };
+                        b.set(IVec3::new(x, y, z), c);
+                    }
+                }
+            }
+        }
+        // Curly dark-green stem on top
+        b.fill_box(IVec3::new(0, 6, 0), IVec3::new(0, 8, 0), stem_col);
+        b.set(IVec3::new(1, 8, 0), stem_col);
+        b.set(IVec3::new(1, 9, 1), stem_col);
+    }
+    b.build()
+}
+
+/// Deterministic habitat spots for wild discoverable plants across the valley.
+fn wild_plant_spots() -> Vec<(Crop, Vec2)> {
+    vec![
+        // Vivid scarlet poppies — near the dirt lane, fence corners & sunlit clearings
+        (Crop::Poppy, Vec2::new(6.8, 4.2)),
+        (Crop::Poppy, Vec2::new(7.9, 5.1)),
+        (Crop::Poppy, Vec2::new(12.2, 1.5)),
+        (Crop::Poppy, Vec2::new(13.6, 2.4)),
+        (Crop::Poppy, Vec2::new(-1.8, 11.2)),
+        (Crop::Poppy, Vec2::new(3.2, 17.8)),
+        (Crop::Poppy, Vec2::new(16.5, -2.2)),
+        (Crop::Poppy, Vec2::new(-14.2, 10.5)),
+        (Crop::Poppy, Vec2::new(22.5, 4.8)),
+        (Crop::Poppy, Vec2::new(-37.5, -2.5)),
+        // Fragrant royal lavender — sunny rolling meadows & orchard edges
+        (Crop::Lavender, Vec2::new(10.8, -10.5)),
+        (Crop::Lavender, Vec2::new(12.4, -11.8)),
+        (Crop::Lavender, Vec2::new(15.2, -9.0)),
+        (Crop::Lavender, Vec2::new(19.5, -4.5)),
+        (Crop::Lavender, Vec2::new(7.5, -16.2)),
+        (Crop::Lavender, Vec2::new(17.8, 14.5)),
+        (Crop::Lavender, Vec2::new(23.2, 9.8)),
+        (Crop::Lavender, Vec2::new(-36.2, -10.5)),
+        (Crop::Lavender, Vec2::new(-39.5, 6.2)),
+        (Crop::Lavender, Vec2::new(-38.0, 7.8)),
+        // Sweet wild strawberries — dappled shade under the big oak & apple blossom trees
+        (Crop::Strawberry, Vec2::new(-7.6, 23.2)),
+        (Crop::Strawberry, Vec2::new(-2.4, 29.8)),
+        (Crop::Strawberry, Vec2::new(-8.8, 28.5)),
+        (Crop::Strawberry, Vec2::new(10.0, -13.2)),
+        (Crop::Strawberry, Vec2::new(17.2, -6.4)),
+        (Crop::Strawberry, Vec2::new(-14.5, -22.2)),
+        (Crop::Strawberry, Vec2::new(7.2, 15.2)),
+        (Crop::Strawberry, Vec2::new(-15.8, 36.2)),
+        (Crop::Strawberry, Vec2::new(-17.2, 55.5)),
+        // Enchanted cobalt bluebells — shady river grove & mossy hollows
+        (Crop::Bluebell, Vec2::new(-11.2, 32.8)),
+        (Crop::Bluebell, Vec2::new(-13.8, 44.5)),
+        (Crop::Bluebell, Vec2::new(-18.2, 57.5)),
+        (Crop::Bluebell, Vec2::new(-21.5, 62.5)),
+        (Crop::Bluebell, Vec2::new(-23.0, 64.0)),
+        (Crop::Bluebell, Vec2::new(-33.5, 66.8)),
+        (Crop::Bluebell, Vec2::new(-38.2, 74.5)),
+        (Crop::Bluebell, Vec2::new(-29.0, 88.2)),
+        // Heirloom pumpkins — rich fertile soil along the riverbanks & near mossy boulders
+        (Crop::Pumpkin, Vec2::new(-19.6, 1.8)),
+        (Crop::Pumpkin, Vec2::new(-20.4, 9.6)),
+        (Crop::Pumpkin, Vec2::new(-20.2, -11.8)),
+        (Crop::Pumpkin, Vec2::new(-18.8, 21.5)),
+        (Crop::Pumpkin, Vec2::new(-21.6, 33.8)),
+        (Crop::Pumpkin, Vec2::new(-36.4, -14.2)),
+        (Crop::Pumpkin, Vec2::new(-37.2, 13.8)),
+        (Crop::Pumpkin, Vec2::new(13.8, 17.2)),
+        // Additional clusters along the willow riverbanks, distant hills, and groves
+        (Crop::Poppy, Vec2::new(31.0, -12.0)),
+        (Crop::Poppy, Vec2::new(42.0, 14.0)),
+        (Crop::Poppy, Vec2::new(-48.0, 26.0)),
+        (Crop::Poppy, Vec2::new(15.0, -34.0)),
+        (Crop::Lavender, Vec2::new(34.0, -24.0)),
+        (Crop::Lavender, Vec2::new(46.0, -8.0)),
+        (Crop::Lavender, Vec2::new(-52.0, -22.0)),
+        (Crop::Lavender, Vec2::new(28.0, 32.0)),
+        (Crop::Strawberry, Vec2::new(-20.0, -34.0)),
+        (Crop::Strawberry, Vec2::new(-40.5, -24.0)),
+        (Crop::Strawberry, Vec2::new(-42.0, 24.0)),
+        (Crop::Strawberry, Vec2::new(22.0, -28.0)),
+        (Crop::Bluebell, Vec2::new(-21.0, -48.0)),
+        (Crop::Bluebell, Vec2::new(-43.0, 48.0)),
+        (Crop::Bluebell, Vec2::new(-55.0, 14.0)),
+        (Crop::Bluebell, Vec2::new(18.0, 48.0)),
+        (Crop::Pumpkin, Vec2::new(-22.5, -28.0)),
+        (Crop::Pumpkin, Vec2::new(-39.5, 42.0)),
+        (Crop::Pumpkin, Vec2::new(-21.0, 74.0)),
+        (Crop::Pumpkin, Vec2::new(38.0, 26.0)),
+    ]
+}
+
+/// Tiny octahedral sparkle mesh for wild forageable plant glints.
+fn wild_sparkle_mesh() -> Mesh {
+    use bevy::mesh::Indices;
+    use bevy::render::render_resource::PrimitiveTopology;
+    let r = 0.055_f32;
+    let pos = vec![
+        [0.0, r * 1.4, 0.0],
+        [0.0, -r * 1.4, 0.0],
+        [r, 0.0, 0.0],
+        [-r, 0.0, 0.0],
+        [0.0, 0.0, r],
+        [0.0, 0.0, -r],
+    ];
+    let nrm = vec![
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ];
+    let idx = vec![0, 4, 2, 0, 2, 5, 0, 5, 3, 0, 3, 4, 1, 2, 4, 1, 5, 2, 1, 3, 5, 1, 4, 3];
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nrm)
+        .with_inserted_indices(Indices::U32(idx))
+}
+
+fn setup_looks(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let meshes_arr = [
         std::array::from_fn(|s| meshes.add(radish(s))),
         std::array::from_fn(|s| meshes.add(sunflower(s))),
+        std::array::from_fn(|s| meshes.add(lavender(s))),
+        std::array::from_fn(|s| meshes.add(poppy(s))),
+        std::array::from_fn(|s| meshes.add(strawberry(s))),
+        std::array::from_fn(|s| meshes.add(bluebell(s))),
+        std::array::from_fn(|s| meshes.add(pumpkin(s))),
     ];
-    let material = materials.add(bevy::pbr::ExtendedMaterial {
-        base: StandardMaterial { perceptual_roughness: 0.8, reflectance: 0.3, double_sided: true, cull_mode: None, ..default() },
-        extension: Wear { kind: Vec4::new(PLAIN as f32, 0.0, 0.0, 0.0) },
+    let material = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.80,
+        reflectance: 0.24,
+        ..default()
     });
-    commands.insert_resource(PlantLooks { meshes, material });
+    let sparkle_mesh = meshes.add(wild_sparkle_mesh());
+    let sparkle_mats: [Handle<StandardMaterial>; Crop::COUNT] = std::array::from_fn(|ci| {
+        let col = match Crop::ALL[ci] {
+            Crop::Lavender => LinearRgba::new(2.2, 1.3, 3.6, 1.0),
+            Crop::Poppy => LinearRgba::new(3.6, 1.1, 0.9, 1.0),
+            Crop::Strawberry => LinearRgba::new(3.4, 1.5, 1.8, 1.0),
+            Crop::Bluebell => LinearRgba::new(1.0, 2.0, 3.8, 1.0),
+            Crop::Pumpkin => LinearRgba::new(3.6, 2.1, 0.6, 1.0),
+            _ => LinearRgba::new(3.0, 2.7, 1.4, 1.0),
+        };
+        materials.add(StandardMaterial {
+            base_color: Color::LinearRgba(col),
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            ..default()
+        })
+    });
+
+    // Spawn wild discoverable plants across the valley so the player can explore and gather seeds!
+    for (i, (crop, xz)) in wild_plant_spots().into_iter().enumerate() {
+        let gy = terrain::height(xz);
+        let pos = Vec3::new(xz.x, gy, xz.y);
+        let yaw = ((pcg(i as u32 * 7919 + 313) >> 8) as f32 / 16_777_216.0) * std::f32::consts::TAU;
+        let (radius, height, sparkle_y) = match crop {
+            Crop::Pumpkin => (0.55, 0.68, 0.72),
+            Crop::Strawberry => (0.48, 0.54, 0.56),
+            _ => (0.44, 0.82, 0.88),
+        };
+        commands
+            .spawn((
+                WildPlant { crop, pos, radius, height, yaw },
+                Mesh3d(meshes_arr[crop.index()][3].clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_y(yaw))
+                    .with_scale(Vec3::splat(1.18)),
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    WildSparkle { base_y: sparkle_y, phase: i as f32 * 1.17 },
+                    Mesh3d(sparkle_mesh.clone()),
+                    MeshMaterial3d(sparkle_mats[crop.index()].clone()),
+                    Transform::from_xyz(0.0, sparkle_y, 0.0),
+                    bevy::light::NotShadowCaster,
+                    bevy::light::NotShadowReceiver,
+                ));
+            });
+    }
+
+    commands.insert_resource(PlantLooks { meshes: meshes_arr, material });
+}
+
+/// Keep wild plants gently swaying in the breeze, seated on live voxel ground,
+/// and animate their floating botanical sparkles so they catch the eye!
+fn animate_wild_plants(
+    time: Res<Time>,
+    voxels: Option<Res<VoxelWorld>>,
+    mut q: Query<(&mut WildPlant, &mut Transform), Without<WildSparkle>>,
+    mut sparkles: Query<(&WildSparkle, &mut Transform), Without<WildPlant>>,
+) {
+    let now = time.elapsed_secs();
+    let check_floor = voxels.as_ref().is_some_and(|v| v.is_changed());
+    for (mut wp, mut t) in &mut q {
+        if check_floor {
+            if let Some(vw) = &voxels {
+                let fy = vw.floor_at(wp.pos.xz(), wp.pos.y + 0.25);
+                if (fy - wp.pos.y).abs() < 0.8 {
+                    wp.pos.y = fy;
+                    t.translation.y = fy;
+                }
+            }
+        }
+        let sway = (now * 1.4 + wp.pos.x * 0.6 + wp.pos.z * 0.4).sin() * 0.035;
+        t.rotation = Quat::from_rotation_y(wp.yaw) * Quat::from_rotation_z(sway);
+    }
+    for (sp, mut t) in &mut sparkles {
+        let bob = (now * 2.2 + sp.phase).sin() * 0.10;
+        let pulse = 0.72 + 0.42 * (now * 3.4 + sp.phase).sin().abs();
+        t.translation.y = sp.base_y + bob;
+        t.rotation = Quat::from_rotation_y(now * 1.8 + sp.phase);
+        t.scale = Vec3::splat(pulse);
+    }
+}
+
+/// Start the uproot-and-fly animation when a wild plant is foraged!
+pub fn uproot_wild(commands: &mut Commands, entity: Entity, from: Vec3) {
+    commands
+        .entity(entity)
+        .remove::<WildPlant>()
+        .insert(Uprooted { t: 0.0, from, scale: 1.0 });
 }
 
 /// How long newly sown seed takes to fall before the sprout shows.
@@ -416,14 +1058,16 @@ fn sync_plants(
     mut commands: Commands,
     field: Res<Field>,
     looks: Res<PlantLooks>,
+    voxels: Option<Res<VoxelWorld>>,
     fx: Option<Res<Fx>>,
     time: Res<Time>,
     mut plants: Query<(Entity, &mut Plant, &mut Mesh3d, &mut Transform)>,
+    mut seen: Local<HashSet<IVec3>>,
 ) {
     let now = time.elapsed_secs();
-    let mut seen = HashSet::new();
+    seen.clear();
     for (e, mut plant, mut mesh, mut t) in &mut plants {
-        let Some(g) = field.plants.get(&plant.cell) else {
+        let Some(g) = field.plants.get(&plant.vox) else {
             // harvested: up it comes, in a shower of soil
             commands.entity(e).remove::<Plant>().insert(Uprooted { t: 0.0, from: t.translation, scale: t.scale.x });
             if let Some(fx) = &fx {
@@ -435,7 +1079,7 @@ fn sync_plants(
             }
             continue;
         };
-        seen.insert(plant.cell);
+        seen.insert(plant.vox);
         let stage = g.stage();
         if stage != plant.stage {
             plant.stage = stage;
@@ -443,30 +1087,43 @@ fn sync_plants(
             // a little jump as it comes into its next stage
             plant.born = now - SEED_FALL - 0.25;
         }
+        // Keep plant anchored cleanly on top of the exact voxel it grows out of
+        let base_pos = vox_top_center(plant.vox);
+        if let Some(vw) = &voxels {
+            if vw.is_loaded(plant.vox) && !vw.get(plant.vox).mat().is_solid() {
+                t.translation.y = vw.floor_at(base_pos.xz(), base_pos.y + 0.15);
+            } else {
+                t.translation.y = base_pos.y;
+            }
+        }
         // grow a little within each stage, and stir in the breeze
         let k = (g.age / g.crop.grow_time() * 3.0).fract();
-        let s = if stage == 3 { 1.0 } else { 0.8 + 0.25 * k };
+        let s = if stage == 3 { 1.12 } else { 0.85 + 0.27 * k };
         let popped = pop((now - plant.born - SEED_FALL) / 0.45);
         t.scale = Vec3::splat(s * popped.max(0.001));
-        let cell = plant.cell.as_vec2();
-        let sway = (now * 1.3 + cell.x * 0.7 + cell.y * 0.3).sin() * 0.03;
-        let yaw = (pcg((plant.cell.x as u32).wrapping_mul(7919) ^ plant.cell.y as u32) >> 8) as f32 / 16777216.0;
+        let sway = (now * 1.3 + base_pos.x * 0.7 + base_pos.z * 0.3).sin() * 0.03;
+        let yaw = (pcg((plant.vox.x as u32).wrapping_mul(7919) ^ (plant.vox.z as u32).wrapping_mul(104729)) >> 8) as f32 / 16777216.0;
         // sunflowers keep facing east; radishes any way at all
         let yaw = if g.crop == Crop::Sunflower { (yaw - 0.5) * 0.6 } else { yaw * std::f32::consts::TAU };
         t.rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(sway);
     }
-    for (cell, g) in &field.plants {
-        if seen.contains(cell) {
+    for (&vox, g) in &field.plants {
+        if seen.contains(&vox) {
             continue;
         }
-        let p = cell.as_vec2() + 0.5;
+        let mut pos = vox_top_center(vox);
+        if let Some(vw) = &voxels {
+            if vw.is_loaded(vox) && !vw.get(vox).mat().is_solid() {
+                pos.y = vw.floor_at(pos.xz(), pos.y + 0.15);
+            }
+        }
         // only just sown: it pops up once the seed's landed
         let born = if g.age < 0.5 { now } else { -100.0 };
         commands.spawn((
-            Plant { cell: *cell, stage: g.stage(), crop: g.crop, born },
+            Plant { vox, stage: g.stage(), crop: g.crop, born },
             Mesh3d(looks.meshes[g.crop.index()][g.stage()].clone()),
             MeshMaterial3d(looks.material.clone()),
-            Transform::from_translation(Vec3::new(p.x, terrain::height(p), p.y)).with_scale(Vec3::splat(0.001)),
+            Transform::from_translation(pos).with_scale(Vec3::splat(0.001)),
         ));
     }
 }
@@ -491,9 +1148,18 @@ fn fly_uprooted(mut commands: Commands, time: Res<Time>, cameras: Query<&GlobalT
     }
 }
 
-fn grow(mut field: ResMut<Field>, time: Res<Time>, keys: Option<Res<ButtonInput<KeyCode>>>) {
-    let fast = keys.is_some_and(|k| k.pressed(KeyCode::KeyT));
-    field.grow(time.delta_secs() * if fast { 25.0 } else { 1.0 });
+fn grow(mut field: ResMut<Field>, voxels: Option<Res<VoxelWorld>>, time: Res<Time>, tod: Option<Res<crate::light::TimeOfDay>>) {
+    let speed = tod.map(|t| if t.paused { 0.0 } else { t.time_speed.max(1.0) }).unwrap_or(1.0);
+    let base_dt = time.delta_secs() * speed;
+    for (&vox, p) in field.plants.iter_mut() {
+        let mut mult = 1.0;
+        if let Some(vw) = &voxels {
+            if vw.get(vox).mat() == Mat::WetSoil {
+                mult = 2.2;
+            }
+        }
+        p.age += base_dt * mult;
+    }
 }
 
 /// A plot already dug and sown, at every stage, for the headless renders.
@@ -503,10 +1169,19 @@ pub fn demo(field: &mut Field) {
             let cell = IVec2::new(x, z);
             field.tilled.insert(cell);
             field.dirty.push((cell, 1.0, 0.0));
-            let crop = if z <= -5 { Crop::Sunflower } else { Crop::Radish };
+            let crop = match z {
+                -6 => Crop::Sunflower,
+                -5 => if x % 2 == 0 { Crop::Lavender } else { Crop::Poppy },
+                -4 => Crop::Radish,
+                -3 => if x % 2 == 0 { Crop::Strawberry } else { Crop::Bluebell },
+                _ => Crop::Pumpkin,
+            };
             let k = ((x + 12) as f32 / 7.0).min(1.0);
             if (z + x) % 3 != 0 || crop == Crop::Sunflower {
-                field.plants.insert(cell, Growing { crop, age: crop.grow_time() * (0.1 + 1.0 * k) });
+                let p = cell.as_vec2() + 0.5;
+                let top_vy = (terrain::height(p) * VOX_PER_M).floor() as i32;
+                let vox = IVec3::new((p.x * VOX_PER_M).floor() as i32, top_vy, (p.y * VOX_PER_M).floor() as i32);
+                field.plants.insert(vox, Growing { crop, age: crop.grow_time() * (0.1 + 1.0 * k) });
             }
         }
     }
@@ -550,7 +1225,7 @@ impl Plugin for CropsPlugin {
             .insert_resource(field)
             .add_plugins(ExtractResourcePlugin::<FieldMap>::default())
             .add_systems(Startup, setup_looks)
-            .add_systems(Update, (grow, sync_plants, fly_uprooted, update_field_map).chain());
+            .add_systems(Update, (grow, sync_plants, animate_wild_plants, fly_uprooted, update_field_map).chain());
     }
 }
 
@@ -574,41 +1249,50 @@ mod tests {
     #[test]
     fn dig_sow_grow_harvest() {
         let mut f = Field::default();
-        let c = dry_cell();
+        let v = IVec3::new(10, 4, 10);
         let mut inv = holding(&[(Item::Hoe, 1), (Item::Seeds(Crop::Radish), 3)]);
         inv.selected = 1;
-        assert_eq!(f.work(c, &mut inv).0, Action::TillFirst);
-        inv.selected = 0;
-        assert_eq!(f.work(c, &mut inv).0, Action::Till);
-        assert_eq!(f.work(c, &mut inv).0, Action::AlreadyTilled);
-        inv.selected = 1;
-        assert_eq!(f.work(c, &mut inv).0, Action::Sow(Crop::Radish));
+        assert_eq!(f.voxel_action(v, false, inv.held().map(|s| s.item)), Action::TillFirst);
+        assert_eq!(f.voxel_action(v, true, inv.held().map(|s| s.item)), Action::Sow(Crop::Radish));
+        assert_eq!(f.sow_voxel(v, &mut inv), Some(Crop::Radish));
         assert_eq!(inv.count(Item::Seeds(Crop::Radish)), 2);
-        assert!(matches!(f.work(c, &mut inv).0, Action::Wait(Crop::Radish, 0)));
+        assert!(matches!(f.voxel_action(v, true, inv.held().map(|s| s.item)), Action::Wait(Crop::Radish, 0)));
         f.grow(Crop::Radish.grow_time() * 0.5);
-        assert_eq!(f.plants[&c].stage(), 1);
+        assert_eq!(f.plants[&v].stage(), 1);
         f.grow(Crop::Radish.grow_time());
         // anything in hand will do for a harvest
         inv.selected = 5;
-        let (a, got) = f.work(c, &mut inv);
-        assert_eq!(a, Action::Harvest(Crop::Radish));
+        assert_eq!(f.voxel_action(v, true, inv.held().map(|s| s.item)), Action::Harvest(Crop::Radish));
+        let got = f.harvest_voxel(v, &mut inv).unwrap();
+        assert_eq!(got.crop, Crop::Radish);
         assert_eq!(inv.count(Item::Produce(Crop::Radish)), 1);
         assert!(inv.count(Item::Seeds(Crop::Radish)) >= 3, "a radish gives back at least the seed it took");
-        assert_eq!(got.unwrap().spilled, [0, 0]);
-        // the ground stays dug, ready to sow again
-        assert!(f.tilled.contains(&c) && !f.plants.contains_key(&c));
+        assert_eq!(got.spilled, [0, 0]);
+        assert!(!f.plants.contains_key(&v));
+    }
+
+    #[test]
+    fn adjacent_individual_voxels_can_each_grow_a_seed() {
+        let mut f = Field::default();
+        let v1 = IVec3::new(16, 4, 16);
+        let v2 = IVec3::new(17, 4, 16); // next voxel inside the same 1 m cell
+        let mut inv = holding(&[(Item::Seeds(Crop::Radish), 2)]);
+        assert_eq!(f.sow_voxel(v1, &mut inv), Some(Crop::Radish));
+        assert_eq!(f.voxel_action(v2, true, inv.held().map(|s| s.item)), Action::Sow(Crop::Radish));
+        assert_eq!(f.sow_voxel(v2, &mut inv), Some(Crop::Radish));
+        assert_eq!(f.plants.len(), 2);
+        assert!(inv.held().is_none());
     }
 
     #[test]
     fn sunflowers_multiply_seed() {
         let mut f = Field::default();
-        let c = dry_cell();
-        f.till(c);
+        let v = IVec3::new(12, 4, 12);
         let mut inv = holding(&[(Item::Seeds(Crop::Sunflower), 1)]);
-        f.work(c, &mut inv);
+        assert_eq!(f.sow_voxel(v, &mut inv), Some(Crop::Sunflower));
         assert!(inv.held().is_none(), "the last seed is gone from the hand");
         f.grow(Crop::Sunflower.grow_time());
-        f.work(c, &mut inv);
+        assert!(f.harvest_voxel(v, &mut inv).is_some());
         assert!(inv.count(Item::Seeds(Crop::Sunflower)) >= 3);
     }
 
@@ -643,15 +1327,13 @@ mod tests {
     #[test]
     fn harvest_spills_when_full() {
         let mut f = Field::default();
-        let c = dry_cell();
-        f.till(c);
-        f.plants.insert(c, Growing { crop: Crop::Radish, age: 1e4 });
+        let v = IVec3::new(8, 4, 8);
+        f.plants.insert(v, Growing { crop: Crop::Radish, age: 1e4 });
         let mut inv = Inventory::default();
-        for _ in 0..crate::items::HOTBAR {
+        for _ in 0..crate::items::TOTAL_SLOTS {
             inv.add(Item::Hoe, 1);
         }
-        let (_, got) = f.work(c, &mut inv);
-        let got = got.unwrap();
+        let got = f.harvest_voxel(v, &mut inv).unwrap();
         assert_eq!(got.spilled, [1, got.seeds]);
     }
 }

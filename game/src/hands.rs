@@ -14,18 +14,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
     light::NotShadowCaster,
-    pbr::ExtendedMaterial,
     prelude::*,
     window::{CursorGrabMode, CursorOptions},
 };
 
-use crate::crops::{Action, Crop, Field, SEED_FALL};
-use crate::farm::{Builder, PLAIN, Weathered, Wear, srgb};
+use crate::crops::{Action, Crop, Field, Plant, SEED_FALL, WildPlant, uproot_wild, vox_top_center};
+use crate::farm::srgb;
 use crate::items::{Inventory, Item, ItemLooks, Stack, WorldItem, held_bundle, spawn_world_item, table_hit};
 use crate::terrain::{self, pcg};
+use crate::voxel::{Mat, VOX, Voxel, VoxelHit, VoxelWorld, vox_center};
+use crate::voxel_mesh::MiniVoxelBuilder;
+use crate::voxel_sim::{dig_earth, drop_dirt, mine_voxel, pour_water, till_patch};
 
 /// How far away you can reach, from your eye.
-pub const REACH: f32 = 4.5;
+pub const REACH: f32 = 6.0;
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.8, 0.0);
 
 // ---------------------------------------------------------------------------
@@ -37,35 +39,51 @@ const GRAVITY: Vec3 = Vec3::new(0.0, -9.8, 0.0);
 pub struct Aim {
     /// something lying about you could pick up
     pub item: Option<Entity>,
-    /// where something could be put down: the table top or the ground
+    /// a wild discoverable plant you can forage for seeds
+    pub wild: Option<Entity>,
+    /// where something could be put down: the table top or the voxel surface
     pub spot: Option<Vec3>,
+    /// the 3D micro-voxel hit under the crosshair
+    pub vox: Option<VoxelHit>,
+    /// the individual soil voxel targeted for sowing or harvesting a plant
+    pub plant_vox: Option<IVec3>,
     /// the patch of ground, and what your hand would do there
     pub cell: Option<(IVec2, Action)>,
     /// what to tell the player about it
     pub hint: String,
 }
 
-fn ray_ground(o: Vec3, d: Vec3) -> Option<f32> {
-    let mut t = 0.2;
-    while t < REACH {
-        let p = o + d * t;
-        if p.y < terrain::height(p.xz()) {
-            return Some(t);
-        }
-        t += 0.04;
-    }
-    None
+fn voxel_outline(gizmos: &mut Gizmos, hit: VoxelHit, radius: i32, color: Color) {
+    let c = vox_center(hit.vox);
+    let extent = Vec3::splat(((radius * 2 + 1) as f32) * VOX + 0.004);
+    gizmos.cube(Transform::from_translation(c).with_scale(extent), color);
+}
+
+fn flat_voxel_outline(gizmos: &mut Gizmos, vox: IVec3, radius: i32, color: Color) {
+    let c = vox_center(vox);
+    let w = ((radius * 2 + 1) as f32) * VOX + 0.004;
+    let extent = Vec3::new(w, VOX + 0.004, w);
+    gizmos.cube(Transform::from_translation(c).with_scale(extent), color);
+}
+
+fn single_voxel_outline(gizmos: &mut Gizmos, vox: IVec3, color: Color) {
+    let c = vox_center(vox);
+    let extent = Vec3::splat(VOX + 0.004);
+    gizmos.cube(Transform::from_translation(c).with_scale(extent), color);
 }
 
 /// Find what's under the crosshair, and mark it.
 #[allow(clippy::too_many_arguments)]
-fn aim(
+pub(crate) fn aim(
     mut aim: ResMut<Aim>,
     field: Res<Field>,
+    voxels: Option<Res<VoxelWorld>>,
     inv: Res<Inventory>,
     piano: Option<Res<crate::piano::PianoState>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut items: Query<(Entity, &WorldItem, &mut Transform), Without<Dropping>>,
+    wild_plants: Query<(Entity, &WildPlant)>,
+    plants: Query<(&Plant, &Transform), Without<WorldItem>>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
@@ -87,31 +105,168 @@ fn aim(
             }
         }
     }
+    let mut best_wild = None;
+    for (e, wp) in &wild_plants {
+        if let Some(t) = wp.hit(o, d, REACH) {
+            if best_wild.is_none_or(|(_, bt)| t < bt) {
+                best_wild = Some((e, t));
+            }
+        }
+    }
+    let mut best_ripe_plant: Option<(IVec3, Vec3, f32)> = None;
+    let mut best_growing_plant: Option<(IVec3, Vec3, f32)> = None;
+    for (pl, t) in &plants {
+        if let Some(dist) = pl.hit(t.translation, o, d, REACH) {
+            if field.plants.get(&pl.vox).is_some_and(|g| g.ripe()) {
+                if best_ripe_plant.is_none_or(|(_, _, bt)| dist < bt) {
+                    best_ripe_plant = Some((pl.vox, t.translation, dist));
+                }
+            } else if best_growing_plant.is_none_or(|(_, _, bt)| dist < bt) {
+                best_growing_plant = Some((pl.vox, t.translation, dist));
+            }
+        }
+    }
     let table = table_hit(o, d, REACH);
-    let house = crate::house::ray_hit(o, d, REACH);
-    let ground = ray_ground(o, d);
+    let vox_hit = voxels.as_ref().and_then(|vw| vw.raycast(o, d, REACH));
     let held = inv.held();
+    let held_item = held.map(|s| s.item);
     *aim = Aim::default();
-    let nearest = [best_item.map(|b| b.1), table, house.map(|h| h.0), ground]
-        .into_iter()
-        .flatten()
-        .fold(f32::MAX, f32::min);
+    let nearest = [
+        best_item.map(|b| b.1),
+        best_wild.map(|b| b.1),
+        best_ripe_plant.map(|b| b.2),
+        table,
+        vox_hit.map(|h| h.dist),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(f32::MAX, f32::min);
+
     if let Some((e, t)) = best_item.filter(|b| b.1 <= nearest) {
         aim.item = Some(e);
         aim.spot = Some(o + d * t);
+    } else if let Some((e, _)) = best_wild.filter(|b| b.1 <= nearest) {
+        if let Ok((_, wp)) = wild_plants.get(e) {
+            aim.wild = Some(e);
+            aim.spot = Some(wp.pos);
+            gizmos.circle(
+                Isometry3d::new(wp.pos + Vec3::Y * 0.08, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                wp.radius * 1.15,
+                Color::srgb(1.0, 0.94, 0.62),
+            );
+        }
+    } else if let Some((pvox, ppos, _)) = best_ripe_plant.filter(|b| b.2 <= nearest) {
+        let action = field.voxel_action(pvox, true, held_item);
+        let cell = ppos.xz().floor().as_ivec2();
+        aim.plant_vox = Some(pvox);
+        aim.spot = Some(ppos);
+        aim.cell = Some((cell, action));
+        gizmos.circle(
+            Isometry3d::new(ppos + Vec3::Y * 0.06, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            0.22,
+            Color::srgb(1.0, 0.94, 0.62),
+        );
     } else if table.is_some_and(|t| t <= nearest) {
         aim.spot = Some(o + d * table.unwrap());
-    } else if let Some((t, on_floor)) = house.filter(|h| h.0 <= nearest) {
-        if on_floor {
-            aim.spot = Some(o + d * t);
-        }
-    } else if let Some(t) = ground {
-        let p = o + d * t;
+    } else if let Some(hit) = vox_hit {
+        let p = vox_center(hit.vox);
+        let place_p = vox_center(hit.prev);
         let cell = p.xz().floor().as_ivec2();
-        let action = field.action(cell, held.map(|s| s.item));
-        aim.spot = Some(Vec3::new(p.x, terrain::height(p.xz()), p.z));
+        let above_open = voxels
+            .as_ref()
+            .is_none_or(|vw| !vw.get(hit.vox + IVec3::Y).mat().is_solid());
+        let plantable = hit.voxel.mat().is_plantable() && above_open;
+        let mut action = field.voxel_action(hit.vox, plantable, held_item);
+        let mut target_plant_vox = Some(hit.vox);
+
+        // If looking directly at a growing plant (and not aiming to sow an adjacent empty voxel), show its status.
+        if !matches!(held_item, Some(Item::Seeds(_))) && action == Action::Nothing {
+            if let Some((pvox, _, pdist)) = best_growing_plant {
+                if pdist <= hit.dist + 0.25 {
+                    action = field.voxel_action(pvox, true, held_item);
+                    target_plant_vox = Some(pvox);
+                }
+            }
+        }
+
+        aim.vox = Some(hit);
+        aim.plant_vox = target_plant_vox;
+        aim.spot = Some(place_p);
         aim.cell = Some((cell, action));
-        outline(&mut gizmos, cell, action.doable());
+
+        match held_item {
+            Some(Item::Hoe) => {
+                // Highlight the flat surface patch that will be converted to tilled earth.
+                let mut surf = hit.vox;
+                if let Some(vw) = &voxels {
+                    for _ in 0..3 {
+                        if matches!(vw.get(surf).mat(), Mat::GrassBlade | Mat::Wildflower) {
+                            surf.y -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let col = if hit.voxel.mat().is_earth() {
+                    Color::srgba(1.0, 0.94, 0.65, 0.85)
+                } else {
+                    Color::srgba(1.0, 1.0, 1.0, 0.35)
+                };
+                flat_voxel_outline(&mut gizmos, surf, 2, col);
+            }
+            Some(Item::Shovel) => {
+                let mut surf = hit;
+                if let Some(vw) = &voxels {
+                    for _ in 0..3 {
+                        if matches!(vw.get(surf.vox).mat(), Mat::GrassBlade | Mat::Wildflower) {
+                            surf.vox.y -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let col = if hit.voxel.mat().is_earth() {
+                    Color::srgba(0.92, 0.72, 0.42, 0.85)
+                } else {
+                    Color::srgba(1.0, 1.0, 1.0, 0.30)
+                };
+                voxel_outline(&mut gizmos, surf, 2, col);
+            }
+            Some(Item::Pickaxe) => {
+                let m = hit.voxel.mat();
+                if m.is_hard() {
+                    voxel_outline(&mut gizmos, hit, 2, Color::srgba(0.76, 0.88, 1.0, 0.90));
+                } else if m.is_earth() {
+                    voxel_outline(&mut gizmos, hit, 1, Color::srgba(0.85, 0.85, 0.88, 0.55));
+                } else {
+                    voxel_outline(&mut gizmos, hit, 1, Color::srgba(1.0, 1.0, 1.0, 0.30));
+                }
+            }
+            Some(Item::Dirt) => voxel_outline(&mut gizmos, hit, 1, Color::srgba(0.82, 0.62, 0.36, 0.85)),
+            Some(Item::WaterBucket) => voxel_outline(&mut gizmos, hit, 1, Color::srgba(0.45, 0.82, 1.0, 0.9)),
+            Some(Item::Seeds(_)) => {
+                let col = if matches!(action, Action::Sow(_)) {
+                    Color::srgba(0.62, 0.96, 0.52, 0.95)
+                } else if matches!(action, Action::Harvest(_)) {
+                    Color::srgba(1.0, 0.94, 0.62, 0.95)
+                } else {
+                    Color::srgba(1.0, 1.0, 1.0, 0.45)
+                };
+                single_voxel_outline(&mut gizmos, hit.vox, col);
+            }
+            _ => {
+                if matches!(action, Action::Harvest(_) | Action::Wait(_, _)) {
+                    if let Some(pvox) = target_plant_vox {
+                        let col = if action.doable() {
+                            Color::srgb(1.0, 0.95, 0.7)
+                        } else {
+                            Color::srgba(1.0, 1.0, 1.0, 0.45)
+                        };
+                        single_voxel_outline(&mut gizmos, pvox, col);
+                    }
+                }
+            }
+        }
     }
 
     // the thing you're looking at lifts a little, as if to be taken
@@ -127,8 +282,53 @@ fn aim(
             let n = if w.stack.count > 1 { format!(" ({})", w.stack.count) } else { String::new() };
             hint = format!("click: pick up {}{n}", w.stack.item.name());
         }
-    } else if let Some((_, a)) = aim.cell {
+    } else if let Some(e) = aim.wild {
+        if let Ok((_, wp)) = wild_plants.get(e) {
+            hint = format!("wild {} - click to gather seeds", wp.crop.name());
+        }
+    } else if let Some((_, a)) = aim.cell.filter(|(_, a)| matches!(a, Action::Harvest(_))) {
         hint = a.describe();
+    } else if let Some(hit) = aim.vox {
+        match held_item {
+            Some(Item::Hoe) => {
+                if hit.voxel.mat().is_earth() {
+                    hint = format!("click: till {}   right-click: drop dirt", hit.voxel.mat().name());
+                } else {
+                    hint = format!("can't till {}   right-click: drop dirt", hit.voxel.mat().name());
+                }
+            }
+            Some(Item::Shovel) => {
+                let m = hit.voxel.mat();
+                if m.is_earth() {
+                    hint = format!("click: dig {}   right-click: drop dirt", m.name());
+                } else if m.is_hard() {
+                    hint = format!("too hard for shovel ({})   right-click: drop dirt", m.name());
+                } else {
+                    hint = format!("can't dig {}   right-click: drop dirt", m.name());
+                }
+            }
+            Some(Item::Pickaxe) => {
+                let m = hit.voxel.mat();
+                if m.is_hard() {
+                    hint = format!("click: mine {}", m.name());
+                } else if m.is_earth() {
+                    hint = format!("click: chip {}", m.name());
+                } else {
+                    hint = format!("can't mine {}", m.name());
+                }
+            }
+            Some(Item::Dirt) => {
+                hint = "click: drop falling dirt".into();
+            }
+            Some(Item::WaterBucket) => {
+                hint = "click: pour flowing water".into();
+            }
+            _ => {
+                if let Some((_, a)) = aim.cell {
+                    hint = a.describe();
+                }
+            }
+        }
     }
     if held.is_some() && aim.spot.is_some() && aim.item.is_none() {
         if !hint.is_empty() {
@@ -137,21 +337,6 @@ fn aim(
         hint += "Q: put down";
     }
     aim.hint = hint;
-}
-
-fn outline(gizmos: &mut Gizmos, cell: IVec2, doable: bool) {
-    let colour = if doable { Color::srgb(1.0, 0.95, 0.7) } else { Color::srgba(1.0, 1.0, 1.0, 0.35) };
-    let c = cell.as_vec2();
-    let corners = [c, c + Vec2::X, c + Vec2::ONE, c + Vec2::Y];
-    for i in 0..4 {
-        let (a, b) = (corners[i], corners[(i + 1) % 4]);
-        for k in 0..4 {
-            let pa = a.lerp(b, k as f32 / 4.0);
-            let pb = a.lerp(b, (k + 1) as f32 / 4.0);
-            let lift = 0.04;
-            gizmos.line(Vec3::new(pa.x, terrain::height(pa) + lift, pa.y), Vec3::new(pb.x, terrain::height(pb) + lift, pb.y), colour);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +392,9 @@ pub struct Hands {
     fired: bool,
     cell: IVec2,
     spot: Vec3,
+    vox: Option<VoxelHit>,
+    plant_vox: Option<IVec3>,
+    wild: Option<Entity>,
     /// the item on show in the hand, and how far raised (0 down out of sight, 1 up)
     shown: Option<Item>,
     raise: f32,
@@ -225,7 +413,7 @@ impl Default for Hands {
             let (m, t) = v.split_once(':').unwrap_or((&v, "0"));
             Some((Motion::parse(m)?, t.parse().ok()?))
         });
-        Hands { motion: Motion::Idle, t: 0.0, fired: false, cell: IVec2::ZERO, spot: Vec3::ZERO, shown: None, raise: 0.0, bob: 0.0, ground: 1.0, sway: Vec2::ZERO, last_eye: Vec3::ZERO, frozen }
+        Hands { motion: Motion::Idle, t: 0.0, fired: false, cell: IVec2::ZERO, spot: Vec3::ZERO, vox: None, plant_vox: None, wild: None, shown: None, raise: 0.0, bob: 0.0, ground: 1.0, sway: Vec2::ZERO, last_eye: Vec3::ZERO, frozen }
     }
 }
 
@@ -236,6 +424,9 @@ impl Hands {
         self.fired = false;
         self.cell = cell;
         self.spot = spot;
+        self.vox = None;
+        self.plant_vox = None;
+        self.wild = None;
     }
 
     fn busy(&self) -> bool {
@@ -281,7 +472,7 @@ fn use_hands(
     mut items: Query<(&mut WorldItem, &Transform)>,
     rig: Query<&GlobalTransform, With<HandRig>>,
 ) {
-    if piano.as_ref().is_some_and(|p| p.hovered.is_some() || p.consumed_click) {
+    if piano.as_ref().is_some_and(|p| p.hovered.is_some() || p.near_keybed || p.consumed_click) {
         return;
     }
     if cursor.grab_mode == CursorGrabMode::None || hands.busy() {
@@ -307,6 +498,13 @@ fn use_hands(
         return;
     }
 
+    // forage a wild plant for seeds & produce
+    if clicked && let Some(e) = aim.wild {
+        hands.start(Motion::Pull, IVec2::ZERO, aim.spot.unwrap_or_default());
+        hands.wild = Some(e);
+        return;
+    }
+
     // put down what's in your hand
     if keys.just_pressed(KeyCode::KeyQ) && let (Some(spot), Some(_)) = (aim.spot, held) {
         let all = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
@@ -327,18 +525,55 @@ fn use_hands(
         return;
     }
 
-    // use it on the ground: hold the button to keep at it
+    // use it on the voxel world: hold the button to keep at it
+    let right_clicked = mouse.pressed(MouseButton::Right);
+    if right_clicked && matches!(held, Some(Item::Hoe | Item::Shovel)) {
+        if let Some(hit) = aim.vox {
+            hands.start(Motion::Put, IVec2::ZERO, vox_center(hit.prev));
+            hands.vox = Some(hit);
+        }
+        return;
+    }
     if !mouse.pressed(MouseButton::Left) {
         return;
+    }
+    // Harvest a ripe planted crop on click regardless of held tool/seeds
+    if let Some((cell, Action::Harvest(_))) = aim.cell {
+        let spot = aim.spot.unwrap_or_default();
+        hands.start(Motion::Pull, cell, spot);
+        hands.plant_vox = aim.plant_vox;
+        return;
+    }
+    if let Some(hit) = aim.vox {
+        match held {
+            Some(Item::Hoe | Item::Shovel | Item::Pickaxe) => {
+                let cell = vox_center(hit.vox).xz().floor().as_ivec2();
+                hands.start(Motion::Swing, cell, vox_center(hit.vox));
+                hands.vox = Some(hit);
+                return;
+            }
+            Some(Item::Dirt) | Some(Item::WaterBucket) => {
+                hands.start(Motion::Put, IVec2::ZERO, vox_center(hit.prev));
+                hands.vox = Some(hit);
+                return;
+            }
+            _ => {}
+        }
     }
     let Some((cell, action)) = aim.cell else { return };
     let spot = aim.spot.unwrap_or_default();
     match action {
         Action::Till => hands.start(Motion::Swing, cell, spot),
-        Action::Sow(_) => hands.start(Motion::Sow, cell, spot),
-        Action::Harvest(_) => hands.start(Motion::Pull, cell, spot),
-        // a swing at nothing, so the click isn't dead
-        _ if clicked && held == Some(Item::Hoe) => hands.start(Motion::Swing, cell, spot),
+        Action::Sow(_) => {
+            hands.start(Motion::Sow, cell, spot);
+            hands.vox = aim.vox;
+            hands.plant_vox = aim.plant_vox;
+        }
+        Action::Harvest(_) => {
+            hands.start(Motion::Pull, cell, spot);
+            hands.plant_vox = aim.plant_vox;
+        }
+        _ if clicked && matches!(held, Some(Item::Hoe | Item::Shovel | Item::Pickaxe)) => hands.start(Motion::Swing, cell, spot),
         _ => {}
     }
 }
@@ -350,9 +585,11 @@ fn run_motion(
     time: Res<Time>,
     mut hands: ResMut<Hands>,
     mut field: ResMut<Field>,
+    mut voxels: Option<ResMut<VoxelWorld>>,
     mut inv: ResMut<Inventory>,
     fx: Option<Res<Fx>>,
     looks: Option<Res<ItemLooks>>,
+    wild_plants: Query<&WildPlant>,
     rig: Query<&GlobalTransform, With<HandRig>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
 ) {
@@ -374,41 +611,140 @@ fn run_motion(
         let from_eye = cameras.iter().next().map(|c| c.translation()).unwrap_or(spot);
         let away = (spot - from_eye).with_y(0.0).normalize_or_zero();
         match hands.motion {
-            Motion::Swing if field.action(cell, held) == Action::Till => {
-                field.work(cell, &mut inv);
-                if let Some(fx) = &fx {
-                    let up = (Vec3::Y * 1.0 + away * 0.6).normalize();
-                    burst(&mut commands, fx, spot + Vec3::Y * 0.03, Spray::Soil, 14, up, 2.6);
-                    burst(&mut commands, fx, spot + Vec3::Y * 0.05, Spray::Grass, 12, up, 2.2);
+            Motion::Swing => {
+                if let (Some(vw), Some(hit)) = (voxels.as_deref_mut(), hands.vox) {
+                    match held {
+                        Some(Item::Shovel) => {
+                            let (dug, _cols) = dig_earth(vw, hit.vox, 2);
+                            if dug > 0 {
+                                inv.add(Item::Dirt, 1);
+                                if let Some(fx) = &fx {
+                                    let up = (Vec3::Y * 1.15 + away * 0.45).normalize();
+                                    burst(&mut commands, fx, spot + Vec3::Y * 0.06, Spray::Soil, 14, up, 2.4);
+                                    burst(&mut commands, fx, spot + Vec3::Y * 0.08, Spray::Grass, 6, up, 2.0);
+                                }
+                            }
+                        }
+                        Some(Item::Pickaxe) => {
+                            let radius = if hit.voxel.mat().is_hard() { 2 } else { 1 };
+                            let (mined, _cols, hit_hard) = mine_voxel(vw, hit.vox, radius);
+                            if mined > 0 {
+                                if let Some(fx) = &fx {
+                                    let up = (Vec3::Y * 1.0 + away * 0.6).normalize();
+                                    let kind = if hit_hard { Spray::Stone } else { Spray::Soil };
+                                    burst(&mut commands, fx, spot + Vec3::Y * 0.05, kind, 14, up, 2.7);
+                                }
+                            }
+                        }
+                        _ => {
+                            let (tilled, _cols) = till_patch(vw, hit.vox, 2);
+                            if tilled > 0 {
+                                field.till(cell);
+                                if let Some(fx) = &fx {
+                                    let up = (Vec3::Y * 1.1 + away * 0.5).normalize();
+                                    burst(&mut commands, fx, spot + Vec3::Y * 0.05, Spray::Soil, 10, up, 2.2);
+                                    burst(&mut commands, fx, spot + Vec3::Y * 0.08, Spray::Grass, 8, up, 1.9);
+                                }
+                            }
+                        }
+                    }
+                } else if field.action(cell, held) == Action::Till {
+                    field.till(cell);
                 }
             }
-            Motion::Swing => {
-                // a knock on hard ground: a puff, nothing more
-                if let Some(fx) = &fx {
-                    burst(&mut commands, fx, spot + Vec3::Y * 0.03, Spray::Soil, 3, Vec3::Y, 1.0);
+            Motion::Put => {
+                if let (Some(vw), Some(hit)) = (voxels.as_deref_mut(), hands.vox) {
+                    match held {
+                        Some(Item::WaterBucket) => {
+                            pour_water(vw, hit.prev + IVec3::Y, 1);
+                        }
+                        Some(Item::Dirt) => {
+                            if inv.take_held(1).is_some() {
+                                let sel = inv.selected;
+                                inv.refill_slot(sel, Item::Dirt);
+                                drop_dirt(vw, hit.prev, 1);
+                            }
+                        }
+                        Some(Item::Hoe | Item::Shovel) => {
+                            // Right-click with hoe or shovel drops dirt if you have any
+                            if inv.count(Item::Dirt) > 0 {
+                                // consume 1 dirt from inventory
+                                for s in inv.slots.iter_mut() {
+                                    if let Some(st) = s {
+                                        if st.item == Item::Dirt {
+                                            st.count -= 1;
+                                            if st.count == 0 {
+                                                *s = None;
+                                            }
+                                            drop_dirt(vw, hit.prev, 1);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Motion::Sow => {
-                if let Action::Sow(_) = field.action(cell, held) {
-                    let hand = rig.iter().next().map(|g| g.translation()).unwrap_or(spot);
-                    field.work(cell, &mut inv);
-                    if let Some(fx) = &fx {
-                        let to = (cell.as_vec2() + 0.5).extend(0.0).xzy();
-                        let to = to.with_y(terrain::height(to.xz()));
-                        toss(&mut commands, fx, hand, to, 6);
+                if let (Some(Item::Seeds(c)), Some(vox)) = (held, hands.plant_vox) {
+                    let can_sow = if let Some(vw) = voxels.as_deref_mut() {
+                        let ok = vw.get(vox).mat().is_plantable()
+                            && !vw.get(vox + IVec3::Y).mat().is_solid()
+                            && !field.plants.contains_key(&vox);
+                        if ok && matches!(vw.get(vox + IVec3::Y).mat(), Mat::GrassBlade | Mat::Wildflower) {
+                            vw.set(vox + IVec3::Y, Voxel::AIR);
+                        }
+                        ok
+                    } else {
+                        !field.plants.contains_key(&vox)
+                    };
+                    if can_sow {
+                        let hand = rig.iter().next().map(|g| g.translation()).unwrap_or(spot);
+                        if field.sow_voxel(vox, &mut inv).is_some() {
+                            let sel = inv.selected;
+                            inv.refill_slot(sel, Item::Seeds(c));
+                            if let Some(fx) = &fx {
+                                let to = vox_top_center(vox);
+                                toss(&mut commands, fx, hand, to, 6);
+                            }
+                        }
                     }
                 }
             }
             Motion::Pull => {
-                let (_, got) = field.work(cell, &mut inv);
-                // what didn't fit in the pack is left on the ground
-                if let (Some(got), Some(looks)) = (got, &looks) {
-                    let p = (cell.as_vec2() + 0.5).extend(0.0).xzy();
-                    let p = p.with_y(terrain::height(p.xz()));
-                    let items = [Item::Produce(got.crop), Item::Seeds(got.crop)];
-                    for (k, (item, n)) in items.iter().zip(got.spilled).enumerate() {
-                        if n > 0 {
-                            spawn_world_item(&mut commands, looks, Stack::new(*item, n), p + Vec3::X * 0.25 * k as f32, k as f32);
+                if let Some(we) = hands.wild.take() {
+                    if let Ok(wp) = wild_plants.get(we) {
+                        let crop = wp.crop;
+                        let pos = wp.pos;
+                        uproot_wild(&mut commands, we, pos);
+                        let roll = (pcg(pos.x.to_bits() ^ pos.z.to_bits()) >> 8) as f32 / 16_777_216.0;
+                        let seeds = crop.seed_yield(roll);
+                        let spilled = [inv.add(Item::Produce(crop), 1), inv.add(Item::Seeds(crop), seeds)];
+                        if let Some(looks) = &looks {
+                            let items = [Item::Produce(crop), Item::Seeds(crop)];
+                            for (k, (item, n)) in items.iter().zip(spilled).enumerate() {
+                                if n > 0 {
+                                    spawn_world_item(&mut commands, looks, Stack::new(*item, n), pos + Vec3::X * 0.25 * k as f32, k as f32);
+                                }
+                            }
+                        }
+                        if let Some(fx) = &fx {
+                            burst(&mut commands, fx, pos + Vec3::Y * 0.12, Spray::Soil, 8, Vec3::Y, 1.5);
+                            burst(&mut commands, fx, pos + Vec3::Y * 0.35, Spray::Petal, 12, Vec3::Y, 1.8);
+                        }
+                    }
+                } else if let Some(vox) = hands.plant_vox {
+                    let got = field.harvest_voxel(vox, &mut inv);
+                    // what didn't fit in the pack is left on the ground
+                    if let (Some(got), Some(looks)) = (got, &looks) {
+                        let p = vox_top_center(vox);
+                        let items = [Item::Produce(got.crop), Item::Seeds(got.crop)];
+                        for (k, (item, n)) in items.iter().zip(got.spilled).enumerate() {
+                            if n > 0 {
+                                spawn_world_item(&mut commands, looks, Stack::new(*item, n), p + Vec3::X * 0.25 * k as f32, k as f32);
+                            }
                         }
                     }
                 }
@@ -426,17 +762,37 @@ fn run_motion(
 fn hold_pose(item: Item) -> Transform {
     match item {
         Item::Hoe => {
-            // gripped low at the right, the handle rising across toward the
-            // middle, the blade at its top turned to show its face
             let along = Vec3::new(-0.46, 0.77, -0.46).normalize();
             let face = Vec3::new(0.3, 0.2, 1.0);
             let z = (face - along * face.dot(along)).normalize();
             let x = along.cross(z);
             Transform::from_rotation(Quat::from_mat3(&Mat3::from_cols(x, along, z))).with_translation(Vec3::new(0.18, -0.14, 0.08)).with_scale(Vec3::splat(0.5))
         }
+        Item::Shovel => {
+            let along = Vec3::new(-0.40, 0.78, -0.48).normalize();
+            let face = Vec3::new(0.35, 0.15, 1.0);
+            let z = (face - along * face.dot(along)).normalize();
+            let x = along.cross(z);
+            Transform::from_rotation(Quat::from_mat3(&Mat3::from_cols(x, along, z))).with_translation(Vec3::new(0.16, -0.14, 0.08)).with_scale(Vec3::splat(0.52))
+        }
+        Item::Pickaxe => {
+            let along = Vec3::new(-0.44, 0.78, -0.44).normalize();
+            let face = Vec3::new(0.28, 0.20, 1.0);
+            let z = (face - along * face.dot(along)).normalize();
+            let x = along.cross(z);
+            Transform::from_rotation(Quat::from_mat3(&Mat3::from_cols(x, along, z))).with_translation(Vec3::new(0.18, -0.12, 0.08)).with_scale(Vec3::splat(0.54))
+        }
+        Item::Dirt => Transform::from_rotation(Quat::from_rotation_y(-0.4) * Quat::from_rotation_x(0.2)).with_translation(Vec3::new(0.0, -0.02, -0.04)).with_scale(Vec3::splat(0.75)),
+        Item::WaterBucket => Transform::from_rotation(Quat::from_rotation_y(-0.3) * Quat::from_rotation_x(0.1)).with_translation(Vec3::new(0.02, -0.09, -0.04)).with_scale(Vec3::splat(0.62)),
         Item::Seeds(_) => Transform::from_rotation(Quat::from_rotation_y(-0.35) * Quat::from_rotation_x(0.15)).with_translation(Vec3::new(0.0, -0.03, -0.04)).with_scale(Vec3::splat(0.65)),
         Item::Produce(Crop::Radish) => Transform::from_rotation(Quat::from_rotation_z(0.5) * Quat::from_rotation_y(0.6)).with_translation(Vec3::new(0.0, -0.03, -0.04)).with_scale(Vec3::splat(0.85)),
         Item::Produce(Crop::Sunflower) => Transform::from_rotation(Quat::from_rotation_x(1.25) * Quat::from_rotation_z(0.2)).with_translation(Vec3::new(0.0, 0.07, -0.06)).with_scale(Vec3::splat(0.3)),
+        Item::Produce(Crop::Lavender) => Transform::from_rotation(Quat::from_rotation_z(0.35) * Quat::from_rotation_y(0.4)).with_translation(Vec3::new(0.0, -0.04, -0.04)).with_scale(Vec3::splat(0.72)),
+        Item::Produce(Crop::Poppy) => Transform::from_rotation(Quat::from_rotation_z(0.3) * Quat::from_rotation_x(-0.2)).with_translation(Vec3::new(0.0, -0.04, -0.04)).with_scale(Vec3::splat(0.75)),
+        Item::Produce(Crop::Strawberry) => Transform::from_rotation(Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.2)).with_translation(Vec3::new(0.0, -0.02, -0.04)).with_scale(Vec3::splat(0.95)),
+        Item::Produce(Crop::Bluebell) => Transform::from_rotation(Quat::from_rotation_z(0.25) * Quat::from_rotation_y(0.5)).with_translation(Vec3::new(0.0, -0.04, -0.04)).with_scale(Vec3::splat(0.75)),
+        Item::Produce(Crop::Pumpkin) => Transform::from_rotation(Quat::from_rotation_y(-0.35) * Quat::from_rotation_x(0.15)).with_translation(Vec3::new(0.0, -0.06, -0.04)).with_scale(Vec3::splat(0.62)),
+        Item::Sword => crate::forest::sword_hold_pose(),
     }
 }
 
@@ -608,12 +964,13 @@ pub enum Spray {
     Grass,
     Seed,
     Petal,
+    Stone,
 }
 
 #[derive(Resource)]
 pub struct Fx {
-    meshes: [Vec<Handle<Mesh>>; 4],
-    material: Handle<Weathered>,
+    meshes: [Vec<Handle<Mesh>>; 5],
+    material: Handle<StandardMaterial>,
 }
 
 #[derive(Component)]
@@ -644,11 +1001,11 @@ pub fn burst(commands: &mut Commands, fx: &Fx, at: Vec3, kind: Spray, n: u32, di
     for i in 0..n {
         let v = (dir + rnd_dir() * 0.9).normalize() * speed * (0.5 + 0.7 * rnd());
         let size = match kind {
-            Spray::Soil => 0.6 + 0.9 * rnd(),
+            Spray::Soil | Spray::Stone => 0.6 + 0.9 * rnd(),
             _ => 0.8 + 0.4 * rnd(),
         };
         let life = match kind {
-            Spray::Soil => 0.9 + 0.5 * rnd(),
+            Spray::Soil | Spray::Stone => 0.9 + 0.5 * rnd(),
             Spray::Grass | Spray::Petal => 1.2 + 0.6 * rnd(),
             Spray::Seed => 1.0,
         };
@@ -712,39 +1069,44 @@ fn fly_bits(mut commands: Commands, time: Res<Time>, mut bits: Query<(Entity, &m
     }
 }
 
-fn setup_fx(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<Weathered>>) {
-    let mut make = |f: &dyn Fn(&mut Builder)| -> Vec<Handle<Mesh>> {
-        (0..3)
-            .map(|i| {
-                let mut b = Builder::new(90 + i);
-                f(&mut b);
-                meshes.add(b.geo[PLAIN].mesh())
-            })
-            .collect()
+fn setup_fx(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let cube = |meshes: &mut Assets<Mesh>, scale: f32, col: Vec3| -> Handle<Mesh> {
+        let mut b = MiniVoxelBuilder::new(scale);
+        b.set(IVec3::ZERO, col);
+        meshes.add(b.build())
     };
-    let soil = make(&|b| {
-        let c = b.tint(srgb(0.34, 0.23, 0.13), 0.4);
-        b.blob(PLAIN, Vec3::ZERO, Vec3::new(0.034, 0.028, 0.03), 6, 4, c, Vec3::ZERO, 0.3, 0.4);
+    let soil = vec![
+        cube(&mut meshes, 0.055, srgb(0.36, 0.24, 0.13)),
+        cube(&mut meshes, 0.045, srgb(0.28, 0.18, 0.10)),
+        cube(&mut meshes, 0.062, srgb(0.42, 0.29, 0.16)),
+    ];
+    let grass = vec![
+        cube(&mut meshes, 0.045, srgb(0.32, 0.56, 0.15)),
+        cube(&mut meshes, 0.040, srgb(0.48, 0.68, 0.19)),
+        cube(&mut meshes, 0.050, srgb(0.22, 0.44, 0.12)),
+    ];
+    let seed = vec![
+        cube(&mut meshes, 0.022, srgb(0.22, 0.16, 0.10)),
+        cube(&mut meshes, 0.020, srgb(0.30, 0.22, 0.13)),
+        cube(&mut meshes, 0.024, srgb(0.18, 0.12, 0.08)),
+    ];
+    let petal = vec![
+        cube(&mut meshes, 0.042, srgb(0.99, 0.80, 0.09)),
+        cube(&mut meshes, 0.036, srgb(0.95, 0.62, 0.05)),
+        cube(&mut meshes, 0.046, srgb(1.00, 0.86, 0.18)),
+    ];
+    let stone = vec![
+        cube(&mut meshes, 0.048, srgb(0.54, 0.53, 0.50)),
+        cube(&mut meshes, 0.040, srgb(0.42, 0.41, 0.40)),
+        cube(&mut meshes, 0.054, srgb(0.66, 0.64, 0.60)),
+    ];
+    let material = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.90,
+        reflectance: 0.18,
+        ..default()
     });
-    let grass = make(&|b| {
-        let tip = b.tint(srgb(0.55, 0.70, 0.20), 0.3);
-        for k in 0..3 {
-            let a = k as f32 * 2.1 + b.rnd();
-            b.leaf(Vec3::ZERO, Vec3::new(a.cos(), 0.3, a.sin()).normalize(), Vec3::Y, 0.13, 0.016, 0.3, 0.2, srgb(0.25, 0.45, 0.12), tip);
-        }
-        b.blob(PLAIN, Vec3::ZERO, Vec3::splat(0.015), 5, 3, srgb(0.30, 0.20, 0.11), Vec3::ZERO, 0.3, 0.3);
-    });
-    let seed = make(&|b| {
-        b.blob(PLAIN, Vec3::ZERO, Vec3::new(0.009, 0.006, 0.012), 5, 3, srgb(0.22, 0.16, 0.10), Vec3::ZERO, 0.1, 0.3);
-    });
-    let petal = make(&|b| {
-        b.leaf(Vec3::ZERO, Vec3::X, Vec3::Y, 0.06, 0.03, 0.2, 0.3, srgb(0.95, 0.62, 0.05), srgb(1.0, 0.8, 0.1));
-    });
-    let material = materials.add(ExtendedMaterial {
-        base: StandardMaterial { perceptual_roughness: 0.9, reflectance: 0.2, double_sided: true, cull_mode: None, ..default() },
-        extension: Wear { kind: Vec4::new(PLAIN as f32, 0.0, 0.0, 0.0) },
-    });
-    commands.insert_resource(Fx { meshes: [soil, grass, seed, petal], material });
+    commands.insert_resource(Fx { meshes: [soil, grass, seed, petal, stone], material });
 }
 
 /// For the windowless renders: keep digging the turf by the demo plot

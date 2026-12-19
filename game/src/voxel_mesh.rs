@@ -1,0 +1,1857 @@
+//! Micro-voxel chunk meshing with 4-corner voxel Ambient Occlusion (AO),
+//! cross-chunk seamless culling, airy meadow grass/flower tufts, recessed
+//! translucent water/glass meshing, and `MiniVoxelBuilder` for small voxel props.
+
+use std::sync::Arc;
+
+use bevy::{
+    asset::RenderAssetUsages,
+    mesh::Indices,
+    platform::collections::HashMap,
+    prelude::*,
+    render::render_resource::PrimitiveTopology,
+};
+
+use crate::terrain;
+use crate::voxel::{CHUNK_VOL, CS_I, Mat, VOX, Voxel, VoxelWorld, local_idx};
+
+/// 4-level ambient occlusion brightness LUT indexed by unoccluded neighbor count `0..=3`.
+/// Softened for cozy storybook creases without harsh black corners.
+const AO_LUT: [f32; 4] = [0.56, 0.74, 0.88, 1.0];
+
+/// Crisp pale blue-grey glass linear RGB tint.
+const GLASS_TINT: Vec3 = Vec3::new(0.56, 0.70, 0.80);
+
+/// Cyclic CCW corner signs `(su, sv)` in a face's tangent plane (`u × v == normal`).
+const CORNERS: [(i32, i32); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+
+struct FaceSpec {
+    normal: IVec3,
+    u: IVec3,
+    v: IVec3,
+    shade: f32,
+}
+
+/// Six axis-aligned cube faces with right-handed tangent basis (`u × v == normal`)
+/// and directional face shading multipliers.
+const FACES: [FaceSpec; 6] = [
+    FaceSpec { normal: IVec3::X, u: IVec3::NEG_Z, v: IVec3::Y, shade: 0.94 },
+    FaceSpec { normal: IVec3::NEG_X, u: IVec3::Z, v: IVec3::Y, shade: 0.94 },
+    FaceSpec { normal: IVec3::Y, u: IVec3::X, v: IVec3::NEG_Z, shade: 1.0 },
+    FaceSpec { normal: IVec3::NEG_Y, u: IVec3::X, v: IVec3::Z, shade: 0.78 },
+    FaceSpec { normal: IVec3::Z, u: IVec3::X, v: IVec3::Y, shade: 0.91 },
+    FaceSpec { normal: IVec3::NEG_Z, u: IVec3::NEG_X, v: IVec3::Y, shade: 0.91 },
+];
+
+/// Returns `true` if `mat` is a full solid block that casts crisp shadows and occludes solid neighbors.
+///
+/// Grass blades, wildflowers, and tree leaves render in the `NotShadowCaster` foliage pass
+/// (tree crowns cast shadows via a lightweight `4×4×4` inner core proxy at ~1/40th the triangle cost).
+#[inline]
+fn occludes_face(mat: Mat) -> bool {
+    mat.is_opaque() && !matches!(mat, Mat::GrassBlade | Mat::Wildflower | Mat::Leaf)
+}
+
+/// True for architectural, rock, or tree-bark materials that project visible shadows
+/// even when located at ground chunk height (`cy == 0`).
+#[inline]
+fn is_structural_shadow_caster(mat: Mat) -> bool {
+    matches!(
+        mat,
+        Mat::Stone
+            | Mat::MossStone
+            | Mat::Wood
+            | Mat::PaintedWood
+            | Mat::RustTin
+            | Mat::Bark
+            | Mat::BirchBark
+            | Mat::Brick
+            | Mat::PianoWood
+            | Mat::PianoIvory
+            | Mat::PianoEbony
+    )
+}
+
+#[inline]
+fn compute_ao_levels(center: IVec3, face: &FaceSpec, mut is_occluded: impl FnMut(IVec3) -> bool) -> [u8; 4] {
+    let nb = center + face.normal;
+    let mut ao = [3u8; 4];
+    for (i, &(su, sv)) in CORNERS.iter().enumerate() {
+        let s1 = is_occluded(nb + face.u * su);
+        let s2 = is_occluded(nb + face.v * sv);
+        let c = is_occluded(nb + face.u * su + face.v * sv);
+        ao[i] = if s1 && s2 { 0 } else { 3 - (s1 as u8 + s2 as u8 + c as u8) };
+    }
+    ao
+}
+
+#[inline]
+fn compute_ao(center: IVec3, face: &FaceSpec, is_occluded: impl FnMut(IVec3) -> bool) -> [f32; 4] {
+    let lv = compute_ao_levels(center, face, is_occluded);
+    [AO_LUT[lv[0] as usize], AO_LUT[lv[1] as usize], AO_LUT[lv[2] as usize], AO_LUT[lv[3] as usize]]
+}
+
+/// Output meshes for one `32 × 32 × 32` chunk:
+/// - `solid`: greedy-merged opaque terrain/structures/trees (casts shadows when near).
+/// - `grass`: slim micro-voxel grass blades & wildflowers (always `NotShadowCaster`, near only).
+/// - `water`: greedy-merged translucent water & glass (always `NotShadowCaster`).
+#[derive(Default)]
+pub struct ChunkMeshes {
+    pub solid: Option<Mesh>,
+    pub grass: Option<Mesh>,
+    pub water: Option<Mesh>,
+    /// True if this chunk contains above-ground structures, trees, or steep terrain relief
+    /// that casts meaningful shadows even outside the inner cascade ring.
+    pub has_shadow_geo: bool,
+    /// True if `solid` should cast shadows (and `grass` was kept in a separate `NotShadowCaster` mesh).
+    pub casts_shadow: bool,
+}
+
+struct MeshBuf {
+    pos: Vec<[f32; 3]>,
+    nrm: Vec<[f32; 3]>,
+    col: Vec<[f32; 4]>,
+    idx: Vec<u32>,
+}
+
+impl MeshBuf {
+    fn new() -> Self {
+        Self {
+            pos: Vec::new(),
+            nrm: Vec::new(),
+            col: Vec::new(),
+            idx: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.idx.is_empty()
+    }
+
+    fn extend_from(&mut self, other: MeshBuf) {
+        if other.idx.is_empty() {
+            return;
+        }
+        let base = self.pos.len() as u32;
+        self.pos.extend_from_slice(&other.pos);
+        self.nrm.extend_from_slice(&other.nrm);
+        self.col.extend_from_slice(&other.col);
+        self.idx.reserve(other.idx.len());
+        for i in other.idx {
+            self.idx.push(base + i);
+        }
+    }
+
+    #[inline]
+    fn push_quad(&mut self, face: &FaceSpec, min: Vec3, max: Vec3, colors: [[f32; 4]; 4], flip_diag: bool) {
+        let base = self.pos.len() as u32;
+        let n = face.normal.as_vec3().to_array();
+        for (i, &(su, sv)) in CORNERS.iter().enumerate() {
+            let dir = face.normal + face.u * su + face.v * sv;
+            self.pos.push([
+                if dir.x > 0 { max.x } else { min.x },
+                if dir.y > 0 { max.y } else { min.y },
+                if dir.z > 0 { max.z } else { min.z },
+            ]);
+            self.nrm.push(n);
+            self.col.push(colors[i]);
+        }
+        if flip_diag {
+            self.idx.extend_from_slice(&[base + 1, base + 2, base + 3, base + 1, base + 3, base]);
+        } else {
+            self.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+    fn into_mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
+            .with_inserted_indices(Indices::U32(self.idx))
+    }
+}
+
+/// Owned, `Send + Sync + 'static` snapshot of a chunk and its 26 neighbors via cheap `Arc` clones
+/// (~200 ns to capture), enabling completely non-blocking background chunk meshing on `AsyncComputeTaskPool`.
+pub struct ChunkNeighborhood {
+    pub coord: IVec3,
+    pub center: Arc<[Voxel; CHUNK_VOL]>,
+    neighbors: [Option<Arc<[Voxel; CHUNK_VOL]>>; 27],
+}
+
+impl ChunkNeighborhood {
+    pub fn capture(world: &VoxelWorld, coord: IVec3) -> Option<Self> {
+        let ch = world.chunks.get(&coord)?;
+        if ch.non_air == 0 {
+            return None;
+        }
+        let center = Arc::clone(&ch.data);
+        let mut neighbors: [Option<Arc<[Voxel; CHUNK_VOL]>>; 27] = std::array::from_fn(|_| None);
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let i = ((dy + 1) * 3 + (dz + 1)) * 3 + (dx + 1);
+                    neighbors[i as usize] = if dx == 0 && dy == 0 && dz == 0 {
+                        Some(Arc::clone(&center))
+                    } else {
+                        world.chunks.get(&(coord + IVec3::new(dx, dy, dz))).map(|c| Arc::clone(&c.data))
+                    };
+                }
+            }
+        }
+        Some(Self { coord, center, neighbors })
+    }
+
+    #[inline]
+    fn get(&self, lx: usize, ly: usize, lz: usize) -> Voxel {
+        self.center[local_idx(lx, ly, lz)]
+    }
+}
+
+/// Fast neighborhood sampler backed by an owned `ChunkNeighborhood` plus lazy column
+/// terrain height cache for unloaded border fallbacks.
+struct ChunkSampler<'a> {
+    nb: &'a ChunkNeighborhood,
+    heights: [f32; 34 * 34],
+}
+
+impl<'a> ChunkSampler<'a> {
+    fn new(nb: &'a ChunkNeighborhood) -> Self {
+        Self { nb, heights: [f32::NAN; 34 * 34] }
+    }
+
+    #[inline]
+    fn sample(&mut self, lx: i32, ly: i32, lz: i32) -> Voxel {
+        if (0..CS_I).contains(&lx) && (0..CS_I).contains(&ly) && (0..CS_I).contains(&lz) {
+            return self.nb.get(lx as usize, ly as usize, lz as usize);
+        }
+        let global = self.nb.coord * CS_I + IVec3::new(lx, ly, lz);
+        if (-CS_I..2 * CS_I).contains(&lx) && (-CS_I..2 * CS_I).contains(&ly) && (-CS_I..2 * CS_I).contains(&lz) {
+            let dx = if lx < 0 { -1 } else if lx >= CS_I { 1 } else { 0 };
+            let dy = if ly < 0 { -1 } else if ly >= CS_I { 1 } else { 0 };
+            let dz = if lz < 0 { -1 } else if lz >= CS_I { 1 } else { 0 };
+            let idx = ((dy + 1) * 3 + (dz + 1)) * 3 + (dx + 1);
+            if let Some(nch) = &self.nb.neighbors[idx as usize] {
+                return nch[local_idx((lx - dx * CS_I) as usize, (ly - dy * CS_I) as usize, (lz - dz * CS_I) as usize)];
+            }
+        }
+
+        // Unloaded neighbor fallback: synthesize terrain/water so chunk borders don't emit phantom side walls.
+        let h = if (-1..=CS_I).contains(&lx) && (-1..=CS_I).contains(&lz) {
+            let h_idx = ((lx + 1) * 34 + (lz + 1)) as usize;
+            if self.heights[h_idx].is_nan() {
+                let val = terrain::height(Vec2::new((global.x as f32 + 0.5) * VOX, (global.z as f32 + 0.5) * VOX));
+                self.heights[h_idx] = val;
+                val
+            } else {
+                self.heights[h_idx]
+            }
+        } else {
+            terrain::height(Vec2::new((global.x as f32 + 0.5) * VOX, (global.z as f32 + 0.5) * VOX))
+        };
+
+        let wy = (global.y as f32 + 0.5) * VOX;
+        if wy < h {
+            Voxel::new(Mat::Soil, 80, 60, 40)
+        } else if wy < terrain::WATER_Y {
+            Voxel::new(Mat::Water, 50, 90, 110)
+        } else {
+            Voxel::AIR
+        }
+    }
+}
+
+/// Sample a chunk-local coordinate with cross-chunk lookup and procedural border fallback.
+#[inline]
+#[allow(dead_code)]
+fn sample(world: &VoxelWorld, coord: IVec3, lx: i32, ly: i32, lz: i32) -> Voxel {
+    if (0..CS_I).contains(&lx) && (0..CS_I).contains(&ly) && (0..CS_I).contains(&lz) {
+        if let Some(ch) = world.chunks.get(&coord) {
+            return ch.get(lx as usize, ly as usize, lz as usize);
+        }
+    }
+    let global = coord * CS_I + IVec3::new(lx, ly, lz);
+    if world.is_loaded(global) {
+        return world.get(global);
+    }
+    let h = terrain::height(Vec2::new((global.x as f32 + 0.5) * VOX, (global.z as f32 + 0.5) * VOX));
+    let wy = (global.y as f32 + 0.5) * VOX;
+    if wy < h {
+        Voxel::new(Mat::Soil, 80, 60, 40)
+    } else if wy < terrain::WATER_Y {
+        Voxel::new(Mat::Water, 50, 90, 110)
+    } else {
+        Voxel::AIR
+    }
+}
+
+/// Quantized greedy-merge face key: 5-bit RGB (32 levels/channel) + packed 8-bit 4-corner AO.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FaceKey {
+    rgb: [u8; 3],
+    ao: [u8; 4],
+}
+
+impl FaceKey {
+    #[inline]
+    fn new(vox: Voxel, ao: [u8; 4]) -> Self {
+        let [r, g, b] = vox.rgb_u8();
+        // Snap RGB to 16-step palette bands (keeps painterly variation while allowing big flat runs to merge)
+        FaceKey { rgb: [r & 0xF0, g & 0xF0, b & 0xF0], ao }
+    }
+
+    #[inline]
+    fn linear_rgb(self) -> Vec3 {
+        let f = |u: u8| {
+            let x = (u as f32 + 7.5) / 255.0;
+            x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878)
+        };
+        Vec3::new(f(self.rgb[0]), f(self.rgb[1]), f(self.rgb[2]))
+    }
+
+    /// True if AO is constant along the +u edge so merging horizontally preserves exact corner shading.
+    #[inline]
+    fn mergeable_u(self) -> bool {
+        self.ao[0] == self.ao[1] && self.ao[3] == self.ao[2]
+    }
+
+    /// True if AO is constant along the +v edge so merging vertically preserves exact corner shading.
+    #[inline]
+    fn mergeable_v(self) -> bool {
+        self.ao[0] == self.ao[3] && self.ao[1] == self.ao[2]
+    }
+}
+
+/// Map `(slice_d, u, v)` for face index `fi` into chunk-local `(lx, ly, lz)` in `0..32`.
+/// Matches `FACES[fi]` tangent basis (`u × v == normal`), with positive grid stepping.
+#[inline]
+fn slice_to_local(fi: usize, d: i32, u: i32, v: i32) -> IVec3 {
+    match fi {
+        0 => IVec3::new(d, v, 31 - u), // +X: u=-Z, v=+Y
+        1 => IVec3::new(d, v, u),      // -X: u=+Z, v=+Y
+        2 => IVec3::new(u, d, 31 - v), // +Y: u=+X, v=-Z
+        3 => IVec3::new(u, d, v),      // -Y: u=+X, v=+Z
+        4 => IVec3::new(u, v, d),      // +Z: u=+X, v=+Y
+        _ => IVec3::new(31 - u, v, d), // -Z: u=-X, v=+Y
+    }
+}
+
+/// Map `(slice_d, u, v)` for face index `fi` into `16×16×16` LOD-1 cell coords in `0..16`.
+#[inline]
+fn slice_to_local_16(fi: usize, d: i32, u: i32, v: i32) -> IVec3 {
+    match fi {
+        0 => IVec3::new(d, v, 15 - u), // +X: u=-Z, v=+Y
+        1 => IVec3::new(d, v, u),      // -X: u=+Z, v=+Y
+        2 => IVec3::new(u, d, 15 - v), // +Y: u=+X, v=-Z
+        3 => IVec3::new(u, d, v),      // -Y: u=+X, v=+Z
+        4 => IVec3::new(u, v, d),      // +Z: u=+X, v=+Y
+        _ => IVec3::new(15 - u, v, d), // -Z: u=-X, v=+Y
+    }
+}
+
+/// Emit a merged `(w × h)` quad on slice `d` starting at `(u0, v0)` for `FACES[fi]` at voxel scale `vox`.
+#[inline]
+fn push_merged_quad_scaled(
+    buf: &mut MeshBuf,
+    fi: usize,
+    p_a: IVec3,
+    p_b: IVec3,
+    vox: f32,
+    key: FaceKey,
+) {
+    let face = &FACES[fi];
+    let min = p_a.min(p_b).as_vec3() * vox;
+    let max = (p_a.max(p_b) + IVec3::ONE).as_vec3() * vox;
+    let base_col = key.linear_rgb() * face.shade;
+    let ao = [
+        AO_LUT[key.ao[0] as usize],
+        AO_LUT[key.ao[1] as usize],
+        AO_LUT[key.ao[2] as usize],
+        AO_LUT[key.ao[3] as usize],
+    ];
+    let flip = ao[0] + ao[2] < ao[1] + ao[3];
+    let colors = [
+        (base_col * ao[0]).extend(1.0).to_array(),
+        (base_col * ao[1]).extend(1.0).to_array(),
+        (base_col * ao[2]).extend(1.0).to_array(),
+        (base_col * ao[3]).extend(1.0).to_array(),
+    ];
+    buf.push_quad(face, min, max, colors, flip);
+}
+
+/// Emit a merged `(w × h)` quad on slice `d` starting at `(u0, v0)` for `FACES[fi]`.
+#[inline]
+fn push_merged_quad(solid: &mut MeshBuf, fi: usize, d: i32, u0: i32, v0: i32, w: i32, h: i32, key: FaceKey) {
+    let p_a = slice_to_local(fi, d, u0, v0);
+    let p_b = slice_to_local(fi, d, u0 + w - 1, v0 + h - 1);
+    push_merged_quad_scaled(solid, fi, p_a, p_b, VOX, key);
+}
+
+/// Emit a merged `(w × h)` quad on `16×16×16` LOD-1 slice `d` starting at `(u0, v0)` for `FACES[fi]`.
+#[inline]
+fn push_merged_quad_16(buf: &mut MeshBuf, fi: usize, d: i32, u0: i32, v0: i32, w: i32, h: i32, key: FaceKey) {
+    let p_a = slice_to_local_16(fi, d, u0, v0);
+    let p_b = slice_to_local_16(fi, d, u0 + w - 1, v0 + h - 1);
+    push_merged_quad_scaled(buf, fi, p_a, p_b, VOX * 2.0, key);
+}
+
+/// Build `(solid, grass, water)` meshes for the chunk at `coord` at full `0.125 m` detail
+/// (preserving legacy API for unit tests).
+#[allow(dead_code)]
+pub fn mesh_chunk(world: &VoxelWorld, coord: IVec3, grass_lod: u8) -> ChunkMeshes {
+    mesh_chunk_lod(world, coord, grass_lod, 0, true, true)
+}
+
+/// Build `(solid, grass, water)` meshes for the chunk at `coord` in chunk-local coordinates
+/// (`0.0 .. CS as f32 * VOX` along each axis).
+///
+/// - `mesh_lod`: `0` = full `32×32×32` (`0.125 m`) micro-voxels; `1` = `16×16×16` (`0.25 m`)
+///   macro-voxel LOD for mid/far live chunks (`> 26 m`), slashing vertex/triangle counts 4–8×
+///   while preserving the exact blocky voxel aesthetic and shadow-casting canopy cores.
+/// - `allow_shadow`: whether this chunk is within the directional shadow radius (`c.y >= 0`).
+/// - `always_shadow`: whether this chunk is inside the near cascade ring (cast shadows even on flat ground).
+///   When the chunk does not cast shadows, `grass` is merged straight into `solid` so it renders
+///   as a single `NotShadowCaster` entity instead of two!
+pub fn mesh_chunk_lod(
+    world: &VoxelWorld,
+    coord: IVec3,
+    grass_lod: u8,
+    mesh_lod: u8,
+    allow_shadow: bool,
+    always_shadow: bool,
+) -> ChunkMeshes {
+    let Some(nb) = ChunkNeighborhood::capture(world, coord) else {
+        return ChunkMeshes::default();
+    };
+    mesh_chunk_snapshot(&nb, grass_lod, mesh_lod, allow_shadow, always_shadow)
+}
+
+/// Mesh an owned `ChunkNeighborhood` snapshot — safe to run off the main thread on `AsyncComputeTaskPool`.
+pub fn mesh_chunk_snapshot(
+    nb: &ChunkNeighborhood,
+    grass_lod: u8,
+    mesh_lod: u8,
+    allow_shadow: bool,
+    always_shadow: bool,
+) -> ChunkMeshes {
+    if mesh_lod >= 1 {
+        return mesh_chunk_lod1(nb, grass_lod, allow_shadow, always_shadow);
+    }
+    mesh_chunk_lod0(nb, grass_lod, allow_shadow, always_shadow)
+}
+
+fn mesh_chunk_lod0(
+    ch: &ChunkNeighborhood,
+    grass_lod: u8,
+    allow_shadow: bool,
+    always_shadow: bool,
+) -> ChunkMeshes {
+    let coord = ch.coord;
+    let mut sampler = ChunkSampler::new(ch);
+    let mut solid = MeshBuf::new();
+    let mut grass = MeshBuf::new();
+    let mut water = MeshBuf::new();
+
+    // Binary occupancy bitmask (from binary-greedy-meshing): 1 bit per X voxel
+    // lets us skip 100% of buried interior solid voxels in a single bitwise op!
+    let mut occ = [[0u32; 32]; 32];
+    let mut leaf_occ = [[0u32; 32]; 32];
+    let mut any_non_solid_special = false;
+    let mut any_leaf = false;
+    let mut any_structural = coord.y >= 1;
+    let mut min_top_y = 32i32;
+    let mut max_top_y = -1i32;
+    for ly in 0..32usize {
+        for lz in 0..32usize {
+            let mut bits = 0u32;
+            let mut lbits = 0u32;
+            for lx in 0..32usize {
+                let m = ch.get(lx, ly, lz).mat();
+                if occludes_face(m) {
+                    bits |= 1u32 << lx;
+                    if !any_structural && is_structural_shadow_caster(m) {
+                        any_structural = true;
+                    }
+                } else if m == Mat::Leaf {
+                    lbits |= 1u32 << lx;
+                    any_leaf = true;
+                } else if m != Mat::Air {
+                    any_non_solid_special = true;
+                }
+            }
+            occ[ly][lz] = bits;
+            leaf_occ[ly][lz] = lbits;
+        }
+    }
+    if !any_structural && coord.y == 0 {
+        // Detect steep terrain relief (riverbanks, cliffs, deep trenches) that should cast shadows
+        for lz in 0..32usize {
+            for ly in (0..32usize).rev() {
+                let row = occ[ly][lz];
+                if row == 0 {
+                    continue;
+                }
+                let above = if ly + 1 < 32 { occ[ly + 1][lz] } else { 0 };
+                let exposed = row & !above;
+                if exposed != 0 {
+                    let yi = ly as i32;
+                    min_top_y = min_top_y.min(yi);
+                    max_top_y = max_top_y.max(yi);
+                }
+            }
+        }
+    }
+    let has_shadow_geo = any_structural || any_leaf || (max_top_y - min_top_y >= 5);
+    let casts_shadow = allow_shadow && (always_shadow || has_shadow_geo);
+
+    // 1b. If this chunk has tree canopy leaves, emit a lightweight 4×4×4 (0.5 m) inner
+    //     shadow-casting canopy core wherever a sub-block is dense with leaves, and
+    //     cull buried inner leaf faces against it!
+    let mut core_occ = [[[false; 8]; 8]; 8];
+    if any_leaf {
+        let mut core_col = [[[Vec3::ZERO; 8]; 8]; 8];
+        let mut leaf_cnts = [[[0u8; 8]; 8]; 8];
+        let mut has_solids = [[[false; 8]; 8]; 8];
+        for by in 0..8usize {
+            for bz in 0..8usize {
+                for bx in 0..8usize {
+                    let mut count = 0u32;
+                    let mut has_solid = false;
+                    let mut col_sum = Vec3::ZERO;
+                    for dy in 0..4usize {
+                        let ly = by * 4 + dy;
+                        for dz in 0..4usize {
+                            let lz = bz * 4 + dz;
+                            if ((occ[ly][lz] >> (bx * 4)) & 0xF) != 0 {
+                                has_solid = true;
+                            }
+                            let sub = (leaf_occ[ly][lz] >> (bx * 4)) & 0xF;
+                            if sub != 0 {
+                                let n = sub.count_ones();
+                                count += n;
+                                let lx = bx * 4 + sub.trailing_zeros() as usize;
+                                col_sum += ch.get(lx, ly, lz).linear_rgb() * n as f32;
+                            }
+                        }
+                    }
+                    leaf_cnts[by][bz][bx] = count as u8;
+                    has_solids[by][bz][bx] = has_solid;
+                    if count > 0 {
+                        core_col[by][bz][bx] = (col_sum / count as f32) * 0.68;
+                    }
+                    // Dense canopy pockets without embedded bark/solid blocks become 0.5 m shadow casters
+                    if count >= 14 && !has_solid {
+                        core_occ[by][bz][bx] = true;
+                    }
+                }
+            }
+        }
+        // Also collapse strictly interior canopy sub-blocks (surrounded on all 6 sides by leaves)
+        // when count >= 9, culling buried interior lacy leaf faces without altering outer silhouettes!
+        for by in 1..7usize {
+            for bz in 1..7usize {
+                for bx in 1..7usize {
+                    if core_occ[by][bz][bx] || has_solids[by][bz][bx] || leaf_cnts[by][bz][bx] < 9 {
+                        continue;
+                    }
+                    if leaf_cnts[by - 1][bz][bx] >= 4
+                        && leaf_cnts[by + 1][bz][bx] >= 4
+                        && leaf_cnts[by][bz - 1][bx] >= 4
+                        && leaf_cnts[by][bz + 1][bx] >= 4
+                        && leaf_cnts[by][bz][bx - 1] >= 4
+                        && leaf_cnts[by][bz][bx + 1] >= 4
+                    {
+                        core_occ[by][bz][bx] = true;
+                    }
+                }
+            }
+        }
+        let step = 4.0 * VOX;
+        let eps = 0.004;
+        for by in 0..8i32 {
+            for bz in 0..8i32 {
+                for bx in 0..8i32 {
+                    if !core_occ[by as usize][bz as usize][bx as usize] {
+                        continue;
+                    }
+                    let c = core_col[by as usize][bz as usize][bx as usize];
+                    let min = Vec3::new(bx as f32 * step + eps, by as f32 * step + eps, bz as f32 * step + eps);
+                    let max = Vec3::new((bx + 1) as f32 * step - eps, (by + 1) as f32 * step - eps, (bz + 1) as f32 * step - eps);
+                    for face in &FACES {
+                        let nb = IVec3::new(bx, by, bz) + face.normal;
+                        if (0..8).contains(&nb.x)
+                            && (0..8).contains(&nb.y)
+                            && (0..8).contains(&nb.z)
+                            && core_occ[nb.y as usize][nb.z as usize][nb.x as usize]
+                        {
+                            continue;
+                        }
+                        let fc = (c * face.shade).extend(1.0).to_array();
+                        solid.push_quad(face, min, max, [fc; 4], false);
+                    }
+                }
+            }
+        }
+        // Cull interior leaves buried strictly inside the opaque inner core
+        for by in 0..8usize {
+            for bz in 0..8usize {
+                for bx in 0..8usize {
+                    if !core_occ[by][bz][bx] {
+                        continue;
+                    }
+                    let mask4 = 0xFu32 << (bx * 4);
+                    for dy in 0..4usize {
+                        for dz in 0..4usize {
+                            leaf_occ[by * 4 + dy][bz * 4 + dz] &= !mask4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1c. Greedy-merged lacy outer micro-voxel leaves into the NotShadowCaster foliage mesh!
+    if any_leaf {
+        let mut lmask = [None::<[u8; 3]>; 32 * 32];
+        for fi in 0..6usize {
+            let face = &FACES[fi];
+            for d in 0..CS_I {
+                let mut any_in_slice = false;
+                for v in 0..CS_I {
+                    for u in 0..CS_I {
+                        let local = slice_to_local(fi, d, u, v);
+                        if (leaf_occ[local.y as usize][local.z as usize] & (1u32 << (local.x as u32))) == 0 {
+                            lmask[(v * 32 + u) as usize] = None;
+                            continue;
+                        }
+                        let nb = local + face.normal;
+                        let nb_hidden = if (0..CS_I).contains(&nb.x) && (0..CS_I).contains(&nb.y) && (0..CS_I).contains(&nb.z) {
+                            let bit = 1u32 << (nb.x as u32);
+                            ((occ[nb.y as usize][nb.z as usize] | leaf_occ[nb.y as usize][nb.z as usize]) & bit) != 0
+                                || core_occ[(nb.y / 4) as usize][(nb.z / 4) as usize][(nb.x / 4) as usize]
+                        } else {
+                            let nm = sampler.sample(nb.x, nb.y, nb.z).mat();
+                            nm == Mat::Leaf || occludes_face(nm)
+                        };
+                        if nb_hidden {
+                            lmask[(v * 32 + u) as usize] = None;
+                            continue;
+                        }
+                        let [r, g, b] = ch.get(local.x as usize, local.y as usize, local.z as usize).rgb_u8();
+                        // Coarse 8-step painterly foliage color bands so leaf clusters greedy-merge heavily!
+                        lmask[(v * 32 + u) as usize] = Some([r & 0xE0, g & 0xE0, b & 0xE0]);
+                        any_in_slice = true;
+                    }
+                }
+                if !any_in_slice {
+                    continue;
+                }
+                for v0 in 0..CS_I {
+                    let mut u0 = 0;
+                    while u0 < CS_I {
+                        let Some(rgb) = lmask[(v0 * 32 + u0) as usize] else {
+                            u0 += 1;
+                            continue;
+                        };
+                        let mut w = 1;
+                        while u0 + w < CS_I && lmask[(v0 * 32 + u0 + w) as usize] == Some(rgb) {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow_lh: while v0 + h < CS_I {
+                            for du in 0..w {
+                                if lmask[((v0 + h) * 32 + u0 + du) as usize] != Some(rgb) {
+                                    break 'grow_lh;
+                                }
+                            }
+                            h += 1;
+                        }
+                        let key = FaceKey { rgb, ao: [3, 3, 3, 3] };
+                        push_merged_quad(&mut grass, fi, d, u0, v0, w, h, key);
+                        for dv in 0..h {
+                            for du in 0..w {
+                                lmask[((v0 + dv) * 32 + u0 + du) as usize] = None;
+                            }
+                        }
+                        u0 += w;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Greedy-merged opaque solid faces across all 6 directions with exact 4-corner AO
+    let mut mask = [None::<FaceKey>; 32 * 32];
+    for fi in 0..6usize {
+        let face = &FACES[fi];
+        for d in 0..CS_I {
+            let mut any_in_slice = false;
+            for v in 0..CS_I {
+                for u in 0..CS_I {
+                    let local = slice_to_local(fi, d, u, v);
+                    // Quick occupancy bit check before touching chunk voxel data
+                    if (occ[local.y as usize][local.z as usize] & (1u32 << (local.x as u32))) == 0 {
+                        mask[(v * 32 + u) as usize] = None;
+                        continue;
+                    }
+                    let nb = local + face.normal;
+                    let nb_occ = if (0..CS_I).contains(&nb.x) && (0..CS_I).contains(&nb.y) && (0..CS_I).contains(&nb.z) {
+                        (occ[nb.y as usize][nb.z as usize] & (1u32 << (nb.x as u32))) != 0
+                    } else {
+                        occludes_face(sampler.sample(nb.x, nb.y, nb.z).mat())
+                    };
+                    if nb_occ {
+                        mask[(v * 32 + u) as usize] = None;
+                        continue;
+                    }
+                    let vox = ch.get(local.x as usize, local.y as usize, local.z as usize);
+                    let ao = compute_ao_levels(local, face, |p| {
+                        if (0..CS_I).contains(&p.x) && (0..CS_I).contains(&p.y) && (0..CS_I).contains(&p.z) {
+                            (occ[p.y as usize][p.z as usize] & (1u32 << (p.x as u32))) != 0
+                        } else {
+                            occludes_face(sampler.sample(p.x, p.y, p.z).mat())
+                        }
+                    });
+                    mask[(v * 32 + u) as usize] = Some(FaceKey::new(vox, ao));
+                    any_in_slice = true;
+                }
+            }
+
+            if !any_in_slice {
+                continue;
+            }
+
+            // 2D greedy rectangle sweep over this 32×32 slice
+            for v0 in 0..CS_I {
+                let mut u0 = 0;
+                while u0 < CS_I {
+                    let Some(key) = mask[(v0 * 32 + u0) as usize] else {
+                        u0 += 1;
+                        continue;
+                    };
+                    let mut w = 1;
+                    if key.mergeable_u() {
+                        while u0 + w < CS_I && mask[(v0 * 32 + u0 + w) as usize] == Some(key) {
+                            w += 1;
+                        }
+                    }
+                    let mut h = 1;
+                    if key.mergeable_v() {
+                        'grow_h: while v0 + h < CS_I {
+                            for du in 0..w {
+                                if mask[((v0 + h) * 32 + u0 + du) as usize] != Some(key) {
+                                    break 'grow_h;
+                                }
+                            }
+                            h += 1;
+                        }
+                    }
+                    push_merged_quad(&mut solid, fi, d, u0, v0, w, h, key);
+                    for dv in 0..h {
+                        for du in 0..w {
+                            mask[((v0 + dv) * 32 + u0 + du) as usize] = None;
+                        }
+                    }
+                    u0 += w;
+                }
+            }
+        }
+    }
+
+    // 2. Non-solid specials: GrassBlade & Wildflower (near chunks only, NotShadowCaster) + Water + Glass
+    if any_non_solid_special {
+        let mut water_top_mask = [None::<[u8; 3]>; 32 * 32];
+        for ly in 0..CS_I {
+            let uly = ly as usize;
+            let mut any_water_top = false;
+            for lz in 0..CS_I {
+                let ulz = lz as usize;
+                let mut non_occ = !(occ[uly][ulz] | leaf_occ[uly][ulz]);
+                while non_occ != 0 {
+                    let lx = non_occ.trailing_zeros() as i32;
+                    non_occ &= non_occ - 1;
+                    let vox = ch.get(lx as usize, uly, ulz);
+                    let mat = vox.mat();
+                    if mat == Mat::Air {
+                        continue;
+                    }
+                    let local = IVec3::new(lx, ly, lz);
+
+                    if matches!(mat, Mat::GrassBlade | Mat::Wildflower) {
+                        if grass_lod == 0 {
+                            continue;
+                        }
+                        let global = coord * CS_I + local;
+                        // Column-stable hash so stacked blades thin out together without floating tips
+                        let col_h = terrain::pcg(
+                            terrain::pcg(global.x as u32) ^ (global.z as u32).wrapping_mul(0x85eb_ca6b),
+                        );
+                        let keep_r = (col_h >> 8) as f32 / 16_777_216.0;
+                        let width_boost: f32 = match grass_lod {
+                            3 => 1.0,
+                            2 => {
+                                if mat == Mat::GrassBlade && keep_r > 0.30 {
+                                    continue;
+                                }
+                                1.28
+                            }
+                            _ => {
+                                // At outer ring (36-48 m), green blades blend into turf while wildflowers read as Monet colour dabs
+                                if mat == Mat::GrassBlade {
+                                    continue;
+                                }
+                                if mat == Mat::Wildflower && keep_r > 0.50 {
+                                    continue;
+                                }
+                                1.45
+                            }
+                        };
+                        let base_col = vox.linear_rgb();
+                        let h0 = terrain::pcg(
+                            terrain::pcg(global.x as u32)
+                                ^ (global.y as u32).wrapping_mul(0x9e37_79b9)
+                                ^ (global.z as u32).wrapping_mul(0x85eb_ca6b),
+                        );
+                        let h1 = terrain::pcg(h0 ^ 0x9e37_79b9);
+                        let h2 = terrain::pcg(h1 ^ 0x85eb_ca6b);
+                        let jx = ((h0 >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
+                        let jz = ((h1 >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
+                        let h_var = (h2 >> 8) as f32 / 16_777_216.0;
+                        let has_above = matches!(
+                            sampler.sample(lx, ly + 1, lz).mat(),
+                            Mat::GrassBlade | Mat::Wildflower
+                        );
+
+                        let (width, height) = if mat == Mat::GrassBlade {
+                            let h = if has_above { 1.0 * VOX } else { (0.48 + 0.38 * h_var) * VOX };
+                            ((0.68 * width_boost).min(0.96) * VOX, h)
+                        } else {
+                            ((0.58 * width_boost).min(0.88) * VOX, (0.58 + 0.22 * h_var) * VOX)
+                        };
+                        let hw = width * 0.5;
+                        let cx = (lx as f32 + 0.5) * VOX + jx;
+                        let cz = (lz as f32 + 0.5) * VOX + jz;
+                        let y0 = ly as f32 * VOX;
+                        let min = Vec3::new(cx - hw, y0, cz - hw);
+                        let max = Vec3::new(cx + hw, y0 + height, cz + hw);
+
+                        // Skip -Y bottom face always (blades sit on turf); cull +Y if another blade/block sits above
+                        for face in &FACES {
+                            if face.normal == IVec3::NEG_Y {
+                                continue;
+                            }
+                            if face.normal == IVec3::Y && has_above {
+                                continue;
+                            }
+                            let mut colors = [[0.0f32; 4]; 4];
+                            for (i, &(su, sv)) in CORNERS.iter().enumerate() {
+                                let dir = face.normal + face.u * su + face.v * sv;
+                                let tip_or_base = if dir.y > 0 {
+                                    if face.normal == IVec3::Y { 1.16 } else { 1.08 }
+                                } else {
+                                    0.92
+                                };
+                                colors[i] = (base_col * (face.shade * tip_or_base)).extend(1.0).to_array();
+                            }
+                            grass.push_quad(face, min, max, colors, false);
+                        }
+                    } else if mat == Mat::Water {
+                        let above_mat = sampler.sample(lx, ly + 1, lz).mat();
+                        let top_open = above_mat != Mat::Water && !occludes_face(above_mat);
+                        if top_open {
+                            // Queue top surface into 2D greedy water slice (quantize water colour cleanly so whole river merges!)
+                            let [r, g, b] = vox.rgb_u8();
+                            water_top_mask[(lz * 32 + lx) as usize] = Some([r & 0xE0, g & 0xE0, b & 0xE0]);
+                            any_water_top = true;
+                        }
+                        let y1 = if above_mat == Mat::Water {
+                            (ly + 1) as f32 * VOX
+                        } else {
+                            (ly as f32 + 0.84) * VOX
+                        };
+                        let min = local.as_vec3() * VOX;
+                        let max = Vec3::new((lx + 1) as f32 * VOX, y1, (lz + 1) as f32 * VOX);
+                        let col = vox.linear_rgb().extend(0.82).to_array();
+                        let colors = [col; 4];
+
+                        for face in &FACES {
+                            if face.normal == IVec3::Y {
+                                continue;
+                            }
+                            let nb = local + face.normal;
+                            let nb_mat = sampler.sample(nb.x, nb.y, nb.z).mat();
+                            if matches!(nb_mat, Mat::Air | Mat::GrassBlade | Mat::Wildflower) {
+                                water.push_quad(face, min, max, colors, false);
+                            }
+                        }
+                    } else if mat == Mat::Glass {
+                        let base_col = if vox.rgb_u8() == [0, 0, 0] {
+                            GLASS_TINT
+                        } else {
+                            vox.linear_rgb().lerp(GLASS_TINT, 0.35)
+                        };
+                        let min = local.as_vec3() * VOX;
+                        let max = (local + IVec3::ONE).as_vec3() * VOX;
+
+                        for face in &FACES {
+                            let nb = local + face.normal;
+                            let nb_mat = sampler.sample(nb.x, nb.y, nb.z).mat();
+                            if nb_mat != Mat::Glass && !occludes_face(nb_mat) {
+                                let col = (base_col * face.shade).extend(0.45).to_array();
+                                water.push_quad(face, min, max, [col; 4], false);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Greedy-merge exposed +Y water surface quads on this horizontal layer (100x+ reduction on rivers!)
+            if any_water_top {
+                let y1 = (ly as f32 + 0.84) * VOX;
+                let y0 = ly as f32 * VOX;
+                let face = &FACES[2]; // +Y
+                for z0 in 0..CS_I {
+                    let mut x0 = 0;
+                    while x0 < CS_I {
+                        let Some(rgb) = water_top_mask[(z0 * 32 + x0) as usize] else {
+                            x0 += 1;
+                            continue;
+                        };
+                        let mut w = 1;
+                        while x0 + w < CS_I && water_top_mask[(z0 * 32 + x0 + w) as usize] == Some(rgb) {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow_z: while z0 + h < CS_I {
+                            for dx in 0..w {
+                                if water_top_mask[((z0 + h) * 32 + x0 + dx) as usize] != Some(rgb) {
+                                    break 'grow_z;
+                                }
+                            }
+                            h += 1;
+                        }
+                        let lin = |u: u8| {
+                            let x = (u as f32 + 15.0) / 255.0;
+                            x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878)
+                        };
+                        let col = [lin(rgb[0]), lin(rgb[1]), lin(rgb[2]), 0.82];
+                        let min = Vec3::new(x0 as f32 * VOX, y0, z0 as f32 * VOX);
+                        let max = Vec3::new((x0 + w) as f32 * VOX, y1, (z0 + h) as f32 * VOX);
+                        water.push_quad(face, min, max, [col; 4], false);
+                        for dz in 0..h {
+                            for dx in 0..w {
+                                water_top_mask[((z0 + dz) * 32 + x0 + dx) as usize] = None;
+                            }
+                        }
+                        x0 += w;
+                    }
+                }
+            }
+        }
+    }
+
+    if !casts_shadow {
+        solid.extend_from(grass);
+        grass = MeshBuf::new();
+    }
+
+    ChunkMeshes {
+        solid: (!solid.is_empty()).then(|| solid.into_mesh()),
+        grass: (!grass.is_empty()).then(|| grass.into_mesh()),
+        water: (!water.is_empty()).then(|| water.into_mesh()),
+        has_shadow_geo,
+        casts_shadow,
+    }
+}
+
+/// Macro-voxel `16 × 16 × 16` (`0.25 m`) chunk mesher for mid/far live chunks (`> 26 m`).
+/// Downsamples each `2×2×2` micro-voxel cell to cut vertex/triangle counts 4–8× while
+/// preserving crisp voxel blockiness, painterly colour variation, wildflowers, and tree shadows.
+fn mesh_chunk_lod1(
+    ch: &ChunkNeighborhood,
+    grass_lod: u8,
+    allow_shadow: bool,
+    always_shadow: bool,
+) -> ChunkMeshes {
+    let coord = ch.coord;
+    let mut sampler = ChunkSampler::new(ch);
+    let mut solid = MeshBuf::new();
+    let mut grass = MeshBuf::new();
+    let mut water = MeshBuf::new();
+
+    let mut occ = [[0u16; 16]; 16];
+    let mut leaf_occ = [[0u16; 16]; 16];
+    let mut solid_rgb = [[[[0u8; 3]; 16]; 16]; 16];
+    let mut leaf_rgb = [[[[0u8; 3]; 16]; 16]; 16];
+    let mut water_cells = [[0u16; 16]; 16];
+    let mut water_hi = [[0u16; 16]; 16];
+    let mut water_rgb = [[[[0u8; 3]; 16]; 16]; 16];
+    let mut any_solid = false;
+    let mut any_leaf = false;
+    let mut any_water = false;
+    let mut any_glass = false;
+    let mut any_flower_or_blade = false;
+    let mut any_structural = coord.y >= 1;
+    let mut min_top_y = 16i32;
+    let mut max_top_y = -1i32;
+
+    for gy in 0..16usize {
+        let ly0 = gy * 2;
+        for gz in 0..16usize {
+            let lz0 = gz * 2;
+            let mut sbits = 0u16;
+            let mut lbits = 0u16;
+            let mut wbits = 0u16;
+            let mut whibits = 0u16;
+            for gx in 0..16usize {
+                let lx0 = gx * 2;
+                let mut s_cnt = 0u32;
+                let mut s_struct = false;
+                let mut s_r = 0u32;
+                let mut s_g = 0u32;
+                let mut s_b = 0u32;
+                let mut l_cnt = 0u32;
+                let mut l_r = 0u32;
+                let mut l_g = 0u32;
+                let mut l_b = 0u32;
+                let mut w_cnt = 0u32;
+                let mut w_top_hi = false;
+                let mut w_r = 0u32;
+                let mut w_g = 0u32;
+                let mut w_b = 0u32;
+
+                for dy in 0..2usize {
+                    for dz in 0..2usize {
+                        for dx in 0..2usize {
+                            let v = ch.get(lx0 + dx, ly0 + dy, lz0 + dz);
+                            let m = v.mat();
+                            if m == Mat::Air {
+                                continue;
+                            }
+                            if occludes_face(m) {
+                                let [r, g, b] = v.rgb_u8();
+                                s_cnt += 1;
+                                s_r += r as u32;
+                                s_g += g as u32;
+                                s_b += b as u32;
+                                if is_structural_shadow_caster(m) {
+                                    s_struct = true;
+                                }
+                            } else if m == Mat::Leaf {
+                                let [r, g, b] = v.rgb_u8();
+                                l_cnt += 1;
+                                l_r += r as u32;
+                                l_g += g as u32;
+                                l_b += b as u32;
+                            } else if m == Mat::Water {
+                                let [r, g, b] = v.rgb_u8();
+                                w_cnt += 1;
+                                if dy == 1 {
+                                    w_top_hi = true;
+                                }
+                                w_r += r as u32;
+                                w_g += g as u32;
+                                w_b += b as u32;
+                            } else if m == Mat::Glass {
+                                any_glass = true;
+                            } else {
+                                any_flower_or_blade = true;
+                            }
+                        }
+                    }
+                }
+
+                if s_struct {
+                    any_structural = true;
+                }
+
+                if s_cnt >= 2 || (s_cnt >= 1 && (s_struct || coord.y > 0)) {
+                    sbits |= 1u16 << gx;
+                    solid_rgb[gy][gz][gx] = [
+                        ((s_r / s_cnt) as u8) & 0xE0,
+                        ((s_g / s_cnt) as u8) & 0xE0,
+                        ((s_b / s_cnt) as u8) & 0xE0,
+                    ];
+                    any_solid = true;
+                } else if l_cnt >= 2 || (l_cnt == 1 && (((gx ^ gy ^ gz ^ (coord.x as usize)) & 1) == 0)) {
+                    lbits |= 1u16 << gx;
+                    leaf_rgb[gy][gz][gx] = [
+                        ((l_r / l_cnt) as u8) & 0xE0,
+                        ((l_g / l_cnt) as u8) & 0xE0,
+                        ((l_b / l_cnt) as u8) & 0xE0,
+                    ];
+                    any_leaf = true;
+                } else if w_cnt >= 1 {
+                    wbits |= 1u16 << gx;
+                    if w_top_hi {
+                        whibits |= 1u16 << gx;
+                    }
+                    water_rgb[gy][gz][gx] = [
+                        ((w_r / w_cnt) as u8) & 0xE0,
+                        ((w_g / w_cnt) as u8) & 0xE0,
+                        ((w_b / w_cnt) as u8) & 0xE0,
+                    ];
+                    any_water = true;
+                }
+            }
+            occ[gy][gz] = sbits;
+            leaf_occ[gy][gz] = lbits;
+            water_cells[gy][gz] = wbits;
+            water_hi[gy][gz] = whibits;
+        }
+    }
+
+    if !any_structural && coord.y == 0 && any_solid {
+        for gz in 0..16usize {
+            for gy in (0..16usize).rev() {
+                let row = occ[gy][gz];
+                if row == 0 {
+                    continue;
+                }
+                let above = if gy + 1 < 16 { occ[gy + 1][gz] } else { 0 };
+                if (row & !above) != 0 {
+                    let yi = gy as i32;
+                    min_top_y = min_top_y.min(yi);
+                    max_top_y = max_top_y.max(yi);
+                }
+            }
+        }
+    }
+    let has_shadow_geo = any_structural || any_leaf || (max_top_y - min_top_y >= 3);
+    let casts_shadow = allow_shadow && (always_shadow || has_shadow_geo);
+
+    // Helper: check if all 4 touching micro-voxels on a cross-chunk neighbor boundary are occluded
+    let border_occluded = |sampler: &mut ChunkSampler, local: IVec3, normal: IVec3, include_leaf: bool| -> bool {
+        let bx = if normal.x > 0 { 32 } else if normal.x < 0 { -1 } else { local.x * 2 };
+        let by = if normal.y > 0 { 32 } else if normal.y < 0 { -1 } else { local.y * 2 };
+        let bz = if normal.z > 0 { 32 } else if normal.z < 0 { -1 } else { local.z * 2 };
+        let sx = if normal.x == 0 { 2 } else { 1 };
+        let sy = if normal.y == 0 { 2 } else { 1 };
+        let sz = if normal.z == 0 { 2 } else { 1 };
+        for dy in 0..sy {
+            for dz in 0..sz {
+                for dx in 0..sx {
+                    let nm = sampler.sample(bx + dx, by + dy, bz + dz).mat();
+                    let ok = occludes_face(nm) || (include_leaf && nm == Mat::Leaf);
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    // 1. Optional 0.5 m inner canopy shadow core when this LOD-1 tree chunk casts shadows
+    let mut core_occ = [[[false; 8]; 8]; 8];
+    if any_leaf && casts_shadow {
+        let mut core_col = [[[Vec3::ZERO; 8]; 8]; 8];
+        for by in 0..8usize {
+            for bz in 0..8usize {
+                for bx in 0..8usize {
+                    let mut count = 0u32;
+                    let mut has_s = false;
+                    let mut col_sum = Vec3::ZERO;
+                    for dy in 0..2usize {
+                        let gy = by * 2 + dy;
+                        for dz in 0..2usize {
+                            let gz = bz * 2 + dz;
+                            if ((occ[gy][gz] >> (bx * 2)) & 0x3) != 0 {
+                                has_s = true;
+                            }
+                            let sub = (leaf_occ[gy][gz] >> (bx * 2)) & 0x3;
+                            if sub != 0 {
+                                for dx in 0..2usize {
+                                    if (sub & (1 << dx)) != 0 {
+                                        count += 1;
+                                        let rgb = leaf_rgb[gy][gz][bx * 2 + dx];
+                                        col_sum += FaceKey { rgb, ao: [3; 4] }.linear_rgb();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if count >= 3 && !has_s {
+                        core_occ[by][bz][bx] = true;
+                        core_col[by][bz][bx] = (col_sum / count as f32) * 0.68;
+                    }
+                }
+            }
+        }
+        let step = 4.0 * VOX;
+        let eps = 0.004;
+        for by in 0..8i32 {
+            for bz in 0..8i32 {
+                for bx in 0..8i32 {
+                    if !core_occ[by as usize][bz as usize][bx as usize] {
+                        continue;
+                    }
+                    let c = core_col[by as usize][bz as usize][bx as usize];
+                    let min = Vec3::new(bx as f32 * step + eps, by as f32 * step + eps, bz as f32 * step + eps);
+                    let max = Vec3::new((bx + 1) as f32 * step - eps, (by + 1) as f32 * step - eps, (bz + 1) as f32 * step - eps);
+                    for face in &FACES {
+                        let nb = IVec3::new(bx, by, bz) + face.normal;
+                        if (0..8).contains(&nb.x)
+                            && (0..8).contains(&nb.y)
+                            && (0..8).contains(&nb.z)
+                            && core_occ[nb.y as usize][nb.z as usize][nb.x as usize]
+                        {
+                            continue;
+                        }
+                        let fc = (c * face.shade).extend(1.0).to_array();
+                        solid.push_quad(face, min, max, [fc; 4], false);
+                    }
+                }
+            }
+        }
+        for by in 0..8usize {
+            for bz in 0..8usize {
+                for bx in 0..8usize {
+                    if !core_occ[by][bz][bx] {
+                        continue;
+                    }
+                    let mask2 = 0x3u16 << (bx * 2);
+                    for dy in 0..2usize {
+                        for dz in 0..2usize {
+                            leaf_occ[by * 2 + dy][bz * 2 + dz] &= !mask2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Greedy-merged LOD-1 leaves (16×16×16)
+    if any_leaf {
+        let mut lmask = [None::<[u8; 3]>; 16 * 16];
+        for fi in 0..6usize {
+            let face = &FACES[fi];
+            for d in 0..16i32 {
+                let mut any_in_slice = false;
+                for v in 0..16i32 {
+                    for u in 0..16i32 {
+                        let local = slice_to_local_16(fi, d, u, v);
+                        if (leaf_occ[local.y as usize][local.z as usize] & (1u16 << (local.x as u32))) == 0 {
+                            lmask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        let nb = local + face.normal;
+                        let nb_hidden = if (0..16).contains(&nb.x) && (0..16).contains(&nb.y) && (0..16).contains(&nb.z) {
+                            let bit = 1u16 << (nb.x as u32);
+                            ((occ[nb.y as usize][nb.z as usize] | leaf_occ[nb.y as usize][nb.z as usize]) & bit) != 0
+                                || core_occ[(nb.y / 2) as usize][(nb.z / 2) as usize][(nb.x / 2) as usize]
+                        } else {
+                            border_occluded(&mut sampler, local, face.normal, true)
+                        };
+                        if nb_hidden {
+                            lmask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        lmask[(v * 16 + u) as usize] = Some(leaf_rgb[local.y as usize][local.z as usize][local.x as usize]);
+                        any_in_slice = true;
+                    }
+                }
+                if !any_in_slice {
+                    continue;
+                }
+                for v0 in 0..16i32 {
+                    let mut u0 = 0;
+                    while u0 < 16 {
+                        let Some(rgb) = lmask[(v0 * 16 + u0) as usize] else {
+                            u0 += 1;
+                            continue;
+                        };
+                        let mut w = 1;
+                        while u0 + w < 16 && lmask[(v0 * 16 + u0 + w) as usize] == Some(rgb) {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow_lh: while v0 + h < 16 {
+                            for du in 0..w {
+                                if lmask[((v0 + h) * 16 + u0 + du) as usize] != Some(rgb) {
+                                    break 'grow_lh;
+                                }
+                            }
+                            h += 1;
+                        }
+                        push_merged_quad_16(&mut grass, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        for dv in 0..h {
+                            for du in 0..w {
+                                lmask[((v0 + dv) * 16 + u0 + du) as usize] = None;
+                            }
+                        }
+                        u0 += w;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Greedy-merged LOD-1 solid faces (16×16×16) with 4-corner AO
+    if any_solid {
+        let mut mask = [None::<FaceKey>; 16 * 16];
+        for fi in 0..6usize {
+            let face = &FACES[fi];
+            for d in 0..16i32 {
+                let mut any_in_slice = false;
+                for v in 0..16i32 {
+                    for u in 0..16i32 {
+                        let local = slice_to_local_16(fi, d, u, v);
+                        if (occ[local.y as usize][local.z as usize] & (1u16 << (local.x as u32))) == 0 {
+                            mask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        let nb = local + face.normal;
+                        let nb_occ = if (0..16).contains(&nb.x) && (0..16).contains(&nb.y) && (0..16).contains(&nb.z) {
+                            (occ[nb.y as usize][nb.z as usize] & (1u16 << (nb.x as u32))) != 0
+                        } else {
+                            border_occluded(&mut sampler, local, face.normal, false)
+                        };
+                        if nb_occ {
+                            mask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        let ao = compute_ao_levels(local, face, |p| {
+                            if (0..16).contains(&p.x) && (0..16).contains(&p.y) && (0..16).contains(&p.z) {
+                                (occ[p.y as usize][p.z as usize] & (1u16 << (p.x as u32))) != 0
+                            } else {
+                                occludes_face(sampler.sample(p.x * 2, p.y * 2, p.z * 2).mat())
+                            }
+                        });
+                        mask[(v * 16 + u) as usize] = Some(FaceKey {
+                            rgb: solid_rgb[local.y as usize][local.z as usize][local.x as usize],
+                            ao,
+                        });
+                        any_in_slice = true;
+                    }
+                }
+                if !any_in_slice {
+                    continue;
+                }
+                for v0 in 0..16i32 {
+                    let mut u0 = 0;
+                    while u0 < 16 {
+                        let Some(key) = mask[(v0 * 16 + u0) as usize] else {
+                            u0 += 1;
+                            continue;
+                        };
+                        let mut w = 1;
+                        if key.mergeable_u() {
+                            while u0 + w < 16 && mask[(v0 * 16 + u0 + w) as usize] == Some(key) {
+                                w += 1;
+                            }
+                        }
+                        let mut h = 1;
+                        if key.mergeable_v() {
+                            'grow_h: while v0 + h < 16 {
+                                for du in 0..w {
+                                    if mask[((v0 + h) * 16 + u0 + du) as usize] != Some(key) {
+                                        break 'grow_h;
+                                    }
+                                }
+                                h += 1;
+                            }
+                        }
+                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, key);
+                        for dv in 0..h {
+                            for du in 0..w {
+                                mask[((v0 + dv) * 16 + u0 + du) as usize] = None;
+                            }
+                        }
+                        u0 += w;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Greedy-merged LOD-1 water surfaces (+Y top at exact LOD-0 waterline height)
+    if any_water {
+        let vox2 = VOX * 2.0;
+        let mut wmask = [None::<([u8; 3], bool)>; 16 * 16];
+        for gy in 0..16i32 {
+            let ugy = gy as usize;
+            let mut any_top = false;
+            for gz in 0..16i32 {
+                let ugz = gz as usize;
+                let mut wbits = water_cells[ugy][ugz];
+                while wbits != 0 {
+                    let gx = wbits.trailing_zeros() as i32;
+                    wbits &= wbits - 1;
+                    let is_hi = (water_hi[ugy][ugz] & (1u16 << gx)) != 0;
+                    let above_w = if gy + 1 < 16 {
+                        is_hi && ((water_cells[(gy + 1) as usize][ugz] | occ[(gy + 1) as usize][ugz]) & (1u16 << gx)) != 0
+                    } else if is_hi {
+                        let nm = sampler.sample(gx * 2, 32, gz * 2).mat();
+                        nm == Mat::Water || occludes_face(nm)
+                    } else {
+                        false
+                    };
+                    if !above_w {
+                        wmask[(gz * 16 + gx) as usize] = Some((water_rgb[ugy][ugz][gx as usize], is_hi));
+                        any_top = true;
+                    }
+                }
+            }
+            if any_top {
+                let y0 = gy as f32 * vox2;
+                let face = &FACES[2];
+                for z0 in 0..16i32 {
+                    let mut x0 = 0;
+                    while x0 < 16 {
+                        let Some((rgb, is_hi)) = wmask[(z0 * 16 + x0) as usize] else {
+                            x0 += 1;
+                            continue;
+                        };
+                        let key = (rgb, is_hi);
+                        let mut w = 1;
+                        while x0 + w < 16 && wmask[(z0 * 16 + x0 + w) as usize] == Some(key) {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow_wz: while z0 + h < 16 {
+                            for dx in 0..w {
+                                if wmask[((z0 + h) * 16 + x0 + dx) as usize] != Some(key) {
+                                    break 'grow_wz;
+                                }
+                            }
+                            h += 1;
+                        }
+                        let lin = |u: u8| {
+                            let x = (u as f32 + 15.0) / 255.0;
+                            x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878)
+                        };
+                        let col = [lin(rgb[0]), lin(rgb[1]), lin(rgb[2]), 0.82];
+                        let y1 = ((gy * 2 + if is_hi { 1 } else { 0 }) as f32 + 0.84) * VOX;
+                        let min = Vec3::new(x0 as f32 * vox2, y0, z0 as f32 * vox2);
+                        let max = Vec3::new((x0 + w) as f32 * vox2, y1, (z0 + h) as f32 * vox2);
+                        water.push_quad(face, min, max, [col; 4], false);
+                        for dz in 0..h {
+                            for dx in 0..w {
+                                wmask[((z0 + dz) * 16 + x0 + dx) as usize] = None;
+                            }
+                        }
+                        x0 += w;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Wildflowers (and sparse mid-ring grass blades) + rare Glass windows in LOD-1 chunks
+    if (any_flower_or_blade && grass_lod > 0) || any_glass {
+        for ly in 0..CS_I {
+            let uly = ly as usize;
+            for lz in 0..CS_I {
+                let ulz = lz as usize;
+                for lx in 0..CS_I {
+                    let vox = ch.get(lx as usize, uly, ulz);
+                    let mat = vox.mat();
+                    if mat == Mat::Wildflower || (mat == Mat::GrassBlade && grass_lod >= 2) {
+                        if grass_lod == 0 {
+                            continue;
+                        }
+                        let global = coord * CS_I + IVec3::new(lx, ly, lz);
+                        let col_h = terrain::pcg(
+                            terrain::pcg(global.x as u32) ^ (global.z as u32).wrapping_mul(0x85eb_ca6b),
+                        );
+                        let keep_r = (col_h >> 8) as f32 / 16_777_216.0;
+                        let width_boost: f32 = if grass_lod >= 2 {
+                            if mat == Mat::GrassBlade && keep_r > 0.24 {
+                                continue;
+                            }
+                            1.32
+                        } else {
+                            if mat == Mat::Wildflower && keep_r > 0.45 {
+                                continue;
+                            }
+                            1.50
+                        };
+                        let base_col = vox.linear_rgb();
+                        let width = (if mat == Mat::GrassBlade { 0.68 } else { 0.62 } * width_boost).min(0.98) * VOX;
+                        let height = (if mat == Mat::GrassBlade { 0.78 } else { 0.74 }) * VOX;
+                        let hw = width * 0.5;
+                        let cx = (lx as f32 + 0.5) * VOX;
+                        let cz = (lz as f32 + 0.5) * VOX;
+                        // Seat cleanly on top of the LOD-1 solid turf cell so flowers never sink or float
+                        let gy_cell = (ly / 2) as usize;
+                        let cell_solid = (occ[gy_cell][(lz / 2) as usize] & (1u16 << ((lx / 2) as u32))) != 0;
+                        let y0 = if cell_solid { ((gy_cell + 1) * 2) as f32 * VOX } else { ly as f32 * VOX };
+                        let min = Vec3::new(cx - hw, y0, cz - hw);
+                        let max = Vec3::new(cx + hw, y0 + height, cz + hw);
+                        for face in &FACES {
+                            if face.normal == IVec3::NEG_Y {
+                                continue;
+                            }
+                            let tip = if face.normal == IVec3::Y { 1.14 } else { 1.0 };
+                            let col = (base_col * (face.shade * tip)).extend(1.0).to_array();
+                            grass.push_quad(face, min, max, [col; 4], false);
+                        }
+                    } else if mat == Mat::Glass {
+                        let base_col = if vox.rgb_u8() == [0, 0, 0] {
+                            GLASS_TINT
+                        } else {
+                            vox.linear_rgb().lerp(GLASS_TINT, 0.35)
+                        };
+                        let min = Vec3::new(lx as f32, ly as f32, lz as f32) * VOX;
+                        let max = min + Vec3::splat(VOX);
+                        for face in &FACES {
+                            let nb = IVec3::new(lx, ly, lz) + face.normal;
+                            let nb_mat = sampler.sample(nb.x, nb.y, nb.z).mat();
+                            if nb_mat != Mat::Glass && !occludes_face(nb_mat) {
+                                let col = (base_col * face.shade).extend(0.45).to_array();
+                                water.push_quad(face, min, max, [col; 4], false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !casts_shadow {
+        solid.extend_from(grass);
+        grass = MeshBuf::new();
+    }
+
+    ChunkMeshes {
+        solid: (!solid.is_empty()).then(|| solid.into_mesh()),
+        grass: (!grass.is_empty()).then(|| grass.into_mesh()),
+        water: (!water.is_empty()).then(|| water.into_mesh()),
+        has_shadow_geo,
+        casts_shadow,
+    }
+}
+
+/// Sparse micro-voxel builder for small props (crops, tools, pouches, produce, and debris)
+/// with interior face culling, 4-corner voxel AO, and directional shading.
+#[derive(Clone, Debug)]
+pub struct MiniVoxelBuilder {
+    pub scale: f32,
+    pub voxels: HashMap<IVec3, Vec3>,
+}
+
+impl MiniVoxelBuilder {
+    pub fn new(scale: f32) -> Self {
+        Self {
+            scale,
+            voxels: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, p: IVec3, linear_col: Vec3) {
+        self.voxels.insert(p, linear_col);
+    }
+
+    pub fn fill_box(&mut self, min: IVec3, max: IVec3, linear_col: Vec3) {
+        for y in min.y..=max.y {
+            for z in min.z..=max.z {
+                for x in min.x..=max.x {
+                    self.voxels.insert(IVec3::new(x, y, z), linear_col);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn fill_sphere(&mut self, center: Vec3, radius: f32, linear_col: Vec3) {
+        if radius < 0.0 {
+            return;
+        }
+        let r2 = radius * radius;
+        let lo = (center - Vec3::splat(radius)).floor().as_ivec3();
+        let hi = (center + Vec3::splat(radius)).ceil().as_ivec3();
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    let p = IVec3::new(x, y, z);
+                    if p.as_vec3().distance_squared(center) <= r2 {
+                        self.voxels.insert(p, linear_col);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn build(&self) -> Mesh {
+        if self.voxels.is_empty() {
+            return MeshBuf::new().into_mesh();
+        }
+
+        let mut coords: Vec<IVec3> = self.voxels.keys().copied().collect();
+        coords.sort_unstable_by_key(|p| (p.y, p.z, p.x));
+
+        let mut buf = MeshBuf::new();
+        for p in coords {
+            let base_col = self.voxels[&p];
+            let min = p.as_vec3() * self.scale;
+            let max = (p + IVec3::ONE).as_vec3() * self.scale;
+
+            for face in &FACES {
+                let nb = p + face.normal;
+                if self.voxels.contains_key(&nb) {
+                    continue;
+                }
+                let ao = compute_ao(p, face, |q| self.voxels.contains_key(&q));
+                let flip = ao[0] + ao[2] < ao[1] + ao[3];
+                let mut colors = [[0.0f32; 4]; 4];
+                for i in 0..4 {
+                    colors[i] = (base_col * (ao[i] * face.shade)).extend(1.0).to_array();
+                }
+                buf.push_quad(face, min, max, colors, flip);
+            }
+        }
+
+        buf.into_mesh()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voxel::Chunk;
+    use bevy::mesh::VertexAttributeValues;
+
+    fn assert_outward_ccw(mesh: &Mesh) {
+        let VertexAttributeValues::Float32x3(positions) = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .expect("mesh missing ATTRIBUTE_POSITION")
+        else {
+            panic!("ATTRIBUTE_POSITION must be Float32x3");
+        };
+        let VertexAttributeValues::Float32x3(normals) = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .expect("mesh missing ATTRIBUTE_NORMAL")
+        else {
+            panic!("ATTRIBUTE_NORMAL must be Float32x3");
+        };
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("mesh must have U32 indices");
+        };
+        assert_eq!(positions.len(), normals.len());
+        assert_eq!(indices.len() % 3, 0);
+
+        for tri in indices.chunks_exact(3) {
+            let p0 = Vec3::from_array(positions[tri[0] as usize]);
+            let p1 = Vec3::from_array(positions[tri[1] as usize]);
+            let p2 = Vec3::from_array(positions[tri[2] as usize]);
+            let n = Vec3::from_array(normals[tri[0] as usize]);
+            assert!((n.length() - 1.0).abs() < 1e-5, "non-unit normal {n:?}");
+            assert_eq!(normals[tri[0] as usize], normals[tri[1] as usize]);
+            assert_eq!(normals[tri[0] as usize], normals[tri[2] as usize]);
+            let cross = (p1 - p0).cross(p2 - p0);
+            assert!(
+                cross.dot(n) > 0.0,
+                "triangle winding is not outward CCW: cross={cross:?}, normal={n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_opaque_voxel_emits_6_faces_with_outward_ccw_normals() {
+        let mut world = VoxelWorld::default();
+        world.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+        world.set(IVec3::new(8, 8, 8), Voxel::new(Mat::Stone, 150, 150, 150));
+
+        let m = mesh_chunk(&world, IVec3::ZERO, 3);
+        assert!(m.water.is_none());
+        assert!(m.grass.is_none());
+        let mesh = m.solid.expect("single stone voxel should produce solid mesh");
+
+        assert_eq!(mesh.count_vertices(), 24);
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(indices.len(), 36);
+        assert_outward_ccw(&mesh);
+
+        let VertexAttributeValues::Float32x4(colors) = mesh
+            .attribute(Mesh::ATTRIBUTE_COLOR)
+            .expect("mesh missing ATTRIBUTE_COLOR")
+        else {
+            panic!("ATTRIBUTE_COLOR must be Float32x4");
+        };
+        assert_eq!(colors.len(), 24);
+        assert!(colors.iter().all(|c| (c[3] - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn adjacent_opaque_voxels_cull_and_greedy_merge() {
+        let mut world = VoxelWorld::default();
+        world.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+        world.set(IVec3::new(8, 8, 8), Voxel::new(Mat::Stone, 140, 140, 140));
+        world.set(IVec3::new(9, 8, 8), Voxel::new(Mat::Stone, 140, 140, 140));
+
+        let m = mesh_chunk(&world, IVec3::ZERO, 3);
+        assert!(m.water.is_none());
+        let mesh = m.solid.expect("adjacent stone voxels should produce solid mesh");
+
+        // Greedy meshing collapses the 2x1x1 stone bar to 6 merged faces (24 verts, 36 indices)!
+        assert_eq!(mesh.count_vertices(), 24);
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(indices.len(), 36);
+        assert_outward_ccw(&mesh);
+    }
+
+    #[test]
+    fn grass_blade_emits_separately_and_does_not_occlude_turf() {
+        let mut world = VoxelWorld::default();
+        world.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+        world.set(IVec3::new(8, 8, 8), Voxel::new(Mat::GrassTurf, 90, 140, 60));
+        world.set(IVec3::new(8, 9, 8), Voxel::new(Mat::GrassBlade, 100, 160, 70));
+
+        let m = mesh_chunk(&world, IVec3::ZERO, 3);
+        assert!(m.water.is_none());
+        let solid = m.solid.expect("turf should emit solid mesh");
+        let grass = m.grass.expect("blade should emit into separate grass mesh");
+
+        // Turf emits all 6 faces (24 verts), blade emits 5 faces (20 verts, -Y skipped).
+        assert_eq!(solid.count_vertices(), 24);
+        assert_eq!(grass.count_vertices(), 20);
+        assert_outward_ccw(&solid);
+        assert_outward_ccw(&grass);
+
+        // With grass_lod = 0 (distant chunk LOD), grass mesh is skipped completely.
+        let far_m = mesh_chunk(&world, IVec3::ZERO, 0);
+        assert!(far_m.grass.is_none());
+    }
+
+    #[test]
+    fn water_and_glass_emit_translucent_mesh_with_proper_culling() {
+        let mut world = VoxelWorld::default();
+        world.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+        world.set(IVec3::new(8, 8, 8), Voxel::new(Mat::Water, 50, 100, 130));
+        world.set(IVec3::new(9, 8, 8), Voxel::new(Mat::Stone, 120, 120, 120));
+
+        let m = mesh_chunk(&world, IVec3::ZERO, 3);
+        assert!(m.solid.is_some());
+        let wmesh = m.water.expect("water voxel should produce water mesh");
+        // Water borders stone on +X, so +X is culled -> 5 faces (20 verts, 30 indices).
+        assert_eq!(wmesh.count_vertices(), 20);
+        assert_outward_ccw(&wmesh);
+
+        let VertexAttributeValues::Float32x4(colors) = wmesh
+            .attribute(Mesh::ATTRIBUTE_COLOR)
+            .expect("water mesh missing ATTRIBUTE_COLOR")
+        else {
+            panic!("ATTRIBUTE_COLOR must be Float32x4");
+        };
+        assert!(colors.iter().all(|c| (c[3] - 0.82).abs() < 1e-6));
+
+        let VertexAttributeValues::Float32x3(positions) = wmesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .expect("water mesh missing ATTRIBUTE_POSITION")
+        else {
+            panic!("ATTRIBUTE_POSITION must be Float32x3");
+        };
+        let max_y = positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_y - (8.0 + 0.84) * VOX).abs() < 1e-6);
+
+        // Two adjacent Glass voxels share a culled interior face and cull against opaque Stone.
+        let mut gworld = VoxelWorld::default();
+        gworld.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+        gworld.set(IVec3::new(12, 8, 8), Voxel::new(Mat::Glass, 180, 210, 225));
+        gworld.set(IVec3::new(13, 8, 8), Voxel::new(Mat::Glass, 180, 210, 225));
+        gworld.set(IVec3::new(14, 8, 8), Voxel::new(Mat::Stone, 120, 120, 120));
+
+        let gm = mesh_chunk(&gworld, IVec3::ZERO, 3);
+        assert!(gm.solid.is_some());
+        let gmesh = gm.water.expect("glass voxels should produce translucent mesh");
+        // 2 glass cubes (12 faces) - 2 shared glass-glass faces - 1 glass-stone face = 9 faces (36 verts).
+        assert_eq!(gmesh.count_vertices(), 36);
+        assert_outward_ccw(&gmesh);
+
+        let VertexAttributeValues::Float32x4(gcolors) = gmesh
+            .attribute(Mesh::ATTRIBUTE_COLOR)
+            .expect("glass mesh missing ATTRIBUTE_COLOR")
+        else {
+            panic!("ATTRIBUTE_COLOR must be Float32x4");
+        };
+        assert!(gcolors.iter().all(|c| (c[3] - 0.45).abs() < 1e-6));
+    }
+
+    #[test]
+    fn mini_voxel_builder_culls_interior_faces_and_applies_ao() {
+        let empty = MiniVoxelBuilder::new(0.05).build();
+        assert_eq!(empty.count_vertices(), 0);
+        assert_eq!(empty.primitive_topology(), PrimitiveTopology::TriangleList);
+
+        let mut b = MiniVoxelBuilder::new(0.05);
+        // 2x2 floor at y=0 plus a raised step at (0, 1, 0) to create an AO corner pocket.
+        b.fill_box(IVec3::new(0, 0, 0), IVec3::new(1, 0, 1), Vec3::ONE);
+        b.set(IVec3::new(0, 1, 0), Vec3::ONE);
+
+        let mesh = b.build();
+        // 5 cubes (30 raw faces) minus 10 shared faces (8 horizontal in 2x2 + 2 vertical at (0,0,0)/(0,1,0)) = 20 faces.
+        assert_eq!(mesh.count_vertices(), 80);
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("expected U32 indices");
+        };
+        assert_eq!(indices.len(), 120);
+        assert_outward_ccw(&mesh);
+
+        // Verify AO darkens the concave vertices on the +Y faces adjacent to (0, 1, 0).
+        let VertexAttributeValues::Float32x3(normals) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap() else {
+            unreachable!();
+        };
+        let VertexAttributeValues::Float32x4(colors) = mesh.attribute(Mesh::ATTRIBUTE_COLOR).unwrap() else {
+            unreachable!();
+        };
+        let mut min_top_ao = 1.0f32;
+        let mut max_top_ao = 0.0f32;
+        for (n, c) in normals.iter().zip(colors.iter()) {
+            if n[1] > 0.5 {
+                min_top_ao = min_top_ao.min(c[0]);
+                max_top_ao = max_top_ao.max(c[0]);
+            }
+        }
+        assert!((min_top_ao - AO_LUT[2]).abs() < 1e-5, "expected AO darkening on concave top corner, got {min_top_ao}");
+        assert!((max_top_ao - 1.0).abs() < 1e-5, "expected unoccluded top corner = 1.0, got {max_top_ao}");
+
+        let mut sphere = MiniVoxelBuilder::new(0.04);
+        sphere.fill_sphere(Vec3::ZERO, 2.2, Vec3::new(0.8, 0.2, 0.2));
+        let sphere_mesh = sphere.build();
+        assert!(sphere_mesh.count_vertices() > 0);
+        assert_outward_ccw(&sphere_mesh);
+    }
+
+    #[test]
+    fn lod1_macro_voxel_mesh_has_valid_ccw_winding_and_merges_when_non_shadow() {
+        let mut world = VoxelWorld::default();
+        world.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+        // 4×4 grass turf floor + leaves + wildflower
+        for z in 4..8 {
+            for x in 4..8 {
+                world.set(IVec3::new(x, 2, z), Voxel::new(Mat::GrassTurf, 90, 140, 60));
+            }
+        }
+        for y in 8..12 {
+            for z in 4..8 {
+                for x in 4..8 {
+                    world.set(IVec3::new(x, y, z), Voxel::new(Mat::Leaf, 70, 130, 55));
+                }
+            }
+        }
+        world.set(IVec3::new(5, 3, 5), Voxel::new(Mat::Wildflower, 240, 60, 60));
+
+        // Shadow-casting LOD-1 keeps solid & grass separate
+        let sh = mesh_chunk_lod(&world, IVec3::ZERO, 2, 1, true, false);
+        assert!(sh.casts_shadow);
+        let solid = sh.solid.expect("LOD-1 should produce solid mesh");
+        let grass = sh.grass.expect("LOD-1 shadow chunk should keep leaves/flowers in grass mesh");
+        assert_outward_ccw(&solid);
+        assert_outward_ccw(&grass);
+
+        // Non-shadow LOD-1 merges grass directly into solid so only 1 entity is needed
+        let nosh = mesh_chunk_lod(&world, IVec3::ZERO, 2, 1, false, false);
+        assert!(!nosh.casts_shadow);
+        assert!(nosh.grass.is_none(), "non-shadow chunk should merge grass into solid");
+        let merged = nosh.solid.expect("non-shadow LOD-1 should produce merged solid mesh");
+        assert_outward_ccw(&merged);
+    }
+}

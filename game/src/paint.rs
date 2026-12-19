@@ -31,9 +31,9 @@ const PAINT_SHADER: Handle<Shader> = uuid_handle!("5f0c3a64-0b0e-4c1e-9d0e-6a3f2
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Style {
+    #[default]
     Clean,
     Pixels,
-    #[default]
     Dots,
 }
 
@@ -53,6 +53,22 @@ impl Style {
     }
 }
 
+/// Toggle for cozy soft voxel shading & gentle painterly edge-softening (`H` key, `VILLAGE_COZY=0|1`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CozyShading {
+    pub enabled: bool,
+}
+
+impl Default for CozyShading {
+    fn default() -> Self {
+        let enabled = std::env::var("VILLAGE_COZY")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        Self { enabled }
+    }
+}
+
 /// The paint settings, on the camera.
 #[derive(Component, ExtractComponent, Clone, Copy, ShaderType, Default)]
 #[extract_app(RenderApp)]
@@ -65,16 +81,24 @@ pub struct Paint {
     pub levels: f32,
     /// saturation boost
     pub saturation: f32,
+    /// x: dreamy soft-glow & star-cross halation (0 or 1), y: cozy painterly edge-soften (0 or 1), zw: reserved
+    pub dream: Vec4,
 }
 
 impl Paint {
-    pub fn new(style: Style, screen_height: f32, scale: f32) -> Paint {
+    pub fn new(style: Style, screen_height: f32, scale: f32, dream_glow: bool, cozy_soft: bool) -> Paint {
         // sized to the screen, so the picture reads the same in a window or a render
         let unit = (screen_height / 420.0).max(1.0) * scale;
+        let dream = Vec4::new(
+            if dream_glow { 1.0 } else { 0.0 },
+            if cozy_soft { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        );
         match style {
-            Style::Clean => Paint { mode: 0.0, size: 1.0, levels: 256.0, saturation: 1.0 },
-            Style::Pixels => Paint { mode: 1.0, size: (unit * 1.2).round().max(2.0), levels: 14.0, saturation: 1.1 },
-            Style::Dots => Paint { mode: 2.0, size: unit.max(3.0), levels: 7.0, saturation: 1.08 },
+            Style::Clean => Paint { mode: 0.0, size: 1.0, levels: 256.0, saturation: 1.0, dream },
+            Style::Pixels => Paint { mode: 1.0, size: (unit * 1.2).round().max(2.0), levels: 14.0, saturation: 1.1, dream },
+            Style::Dots => Paint { mode: 2.0, size: unit.max(3.0), levels: 7.0, saturation: 1.08, dream },
         }
     }
 }
@@ -95,6 +119,7 @@ pub struct PaintPlugin;
 impl Plugin for PaintPlugin {
     fn build(&self, app: &mut App) {
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(&PAINT_SHADER, Shader::from_wesl(include_str!("paint.wesl"), "village_game/paint.wesl"));
-        app.add_plugins(FullscreenMaterialPlugin::<Paint>::default());
+        app.init_resource::<CozyShading>()
+            .add_plugins(FullscreenMaterialPlugin::<Paint>::default());
     }
 }

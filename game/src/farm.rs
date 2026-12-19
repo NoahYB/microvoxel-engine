@@ -313,6 +313,7 @@ impl Builder {
 // ---------------------------------------------------------------------------
 
 /// A tree, for what goes on round its foot and under it.
+#[derive(Clone, Copy)]
 pub struct Tree {
     pub at: Vec2,
     /// the trunk's radius at the ground, flare and all
@@ -322,12 +323,16 @@ pub struct Tree {
 }
 
 pub struct Farm {
-    geo: Vec<Geo>,
-    /// each tree's bark, leaf masses and leaves
-    tree_geo: Vec<(u32, [Geo; 3])>,
+    pub geo: Vec<Geo>,
+    /// each map-placed tree's bark, leaf masses and leaves (legacy triangle mesh)
+    pub tree_geo: Vec<(u32, [Geo; 3])>,
+    /// each map-placed tree's native micro-voxel representation
+    pub tree_voxels: Vec<(u32, trees::VoxelTree)>,
     /// what was placed on the map when the game started
     pub items: Vec<map::Item>,
-    tracks: Vec<Vec<Vec2>>,
+    /// procedurally populated valley forest, willow riverbanks, and boulders
+    pub forest: Vec<map::Item>,
+    pub tracks: Vec<Vec<Vec2>>,
     pub trees: Vec<Tree>,
 }
 
@@ -366,16 +371,47 @@ impl Farm {
         } else {
             map::load()
         };
-        let mut trees = vec![];
-        let mut tree_geo = vec![];
-        for it in items.iter().filter(|it| it.kind.is_tree()) {
-            let (tree, geo) = build_tree(it);
-            trees.push(tree);
-            tree_geo.push((it.id, geo));
+        let tree_items: Vec<&map::Item> = items.iter().filter(|it| it.kind.is_tree()).collect();
+        let mut trees = Vec::with_capacity(tree_items.len());
+        let mut tree_voxels = Vec::with_capacity(tree_items.len());
+        if !tree_items.is_empty() {
+            let built: Vec<(u32, Tree, trees::VoxelTree)> = std::thread::scope(|s| {
+                let handles: Vec<_> = tree_items
+                    .iter()
+                    .map(|it| {
+                        s.spawn(move || {
+                            let kind = it.kind.tree_kind().unwrap_or(trees::TreeKind::PastureOak);
+                            let fd = crate::forest::depth(it.at);
+                            let (tree, vox) = trees::build_voxel_tree(kind, it.at, it.size, it.leaning(), it.seed, fd);
+                            (it.id, tree, vox)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (id, tree, vox) in built {
+                trees.push(tree);
+                tree_voxels.push((id, vox));
+            }
         }
 
         let tracks = vec![vec![Vec2::new(240.0, 14.0), Vec2::new(120.0, 8.0), Vec2::new(60.0, 3.5), Vec2::new(25.0, 1.4), Vec2::new(6.0, 0.6), Vec2::new(2.2, 0.6)]];
-        Farm { geo: b.geo, tree_geo, tracks, trees, items }
+        let forest = if std::env::var("VILLAGE_SHOWCASE").is_ok() {
+            vec![]
+        } else {
+            generate_procedural_forest(&items, &tracks)
+        };
+        for it in &forest {
+            if let Some(tk) = it.kind.tree_kind() {
+                let spec = tk.spec();
+                trees.push(Tree {
+                    at: it.at,
+                    trunk: spec.trunk_radius * it.size,
+                    crown: spec.crown_radius * it.size,
+                });
+            }
+        }
+        Farm { geo: b.geo, tree_geo: vec![], tree_voxels, tracks, trees, items, forest }
     }
 
     /// Is this spot under the farmhouse, on the track, or at a tree's foot (no rocks there)?
@@ -463,6 +499,291 @@ pub fn showcase_items() -> Vec<map::Item> {
             }
         })
         .collect()
+}
+
+/// Number of procedural archetype variants per `TreeKind` (3 × 10 = 30 archetypes).
+pub const ARCHETYPES_PER_SPECIES: usize = 3;
+
+/// Archetype index for a procedural tree `(kind, seed)`.
+pub fn archetype_index(tk: trees::TreeKind, seed: u32) -> usize {
+    let sp = trees::TreeKind::ALL.iter().position(|&k| k == tk).unwrap_or(0);
+    sp * ARCHETYPES_PER_SPECIES + (seed as usize % ARCHETYPES_PER_SPECIES)
+}
+
+/// Lazily pre-built local-space micro-voxel trees (`base at vy = 0`) for every
+/// species archetype so hundreds of procedural trees can be stamped and
+/// downsampled to distant macro-voxel proxies rapidly.
+pub fn species_voxel_archetypes() -> &'static Vec<trees::VoxelTree> {
+    static ARCH: OnceLock<Vec<trees::VoxelTree>> = OnceLock::new();
+    ARCH.get_or_init(|| {
+        let base_vy = (terrain::height(Vec2::ZERO) * crate::voxel::VOX_PER_M).floor() as i32;
+        let jobs: Vec<(usize, trees::TreeKind, usize)> = trees::TreeKind::ALL
+            .iter()
+            .enumerate()
+            .flat_map(|(si, &tk)| (0..ARCHETYPES_PER_SPECIES).map(move |v| (si, tk, v)))
+            .collect();
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(jobs.len());
+        let chunk_len = jobs.len().div_ceil(threads);
+        let mut out: Vec<Option<trees::VoxelTree>> = vec![None; jobs.len()];
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for (ti, slice) in jobs.chunks(chunk_len).enumerate() {
+                let start = ti * chunk_len;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::with_capacity(slice.len());
+                    for &(si, tk, v) in slice {
+                        let seed = 8001 + (si as u32) * 97 + (v as u32) * 31;
+                        let sign = if v % 2 == 0 { 1.0 } else { -1.0 };
+                        let lean = match tk {
+                            trees::TreeKind::Willow => Vec2::new(0.08 * sign, 0.03 * if v < 2 { 1.0 } else { -1.0 }),
+                            trees::TreeKind::ScotsPine => Vec2::new(0.04 * sign, -0.025),
+                            _ => Vec2::new(0.028 * sign, 0.018 * if v < 2 { 1.0 } else { -1.0 }),
+                        };
+                        let fd = if v == ARCHETYPES_PER_SPECIES - 1 { 0.35 } else { 0.0 };
+                        let (_, mut vox) = trees::build_voxel_tree(tk, Vec2::ZERO, 1.0, lean, seed, fd);
+                        for (c, _, _) in &mut vox.voxels {
+                            c.y -= base_vy;
+                        }
+                        local.push(vox);
+                    }
+                    (start, local)
+                }));
+            }
+            for h in handles {
+                let (start, local) = h.join().unwrap();
+                for (i, v) in local.into_iter().enumerate() {
+                    out[start + i] = Some(v);
+                }
+            }
+        });
+        out.into_iter().map(Option::unwrap).collect()
+    })
+}
+
+/// Lazily pre-built local-space geometry (`base at (0, 0, 0)`) for every species
+/// archetype so hundreds of procedural trees can be stamped and rendered rapidly.
+pub fn species_archetypes() -> &'static Vec<[Geo; 3]> {
+    static ARCH: OnceLock<Vec<[Geo; 3]>> = OnceLock::new();
+    ARCH.get_or_init(|| {
+        let base_y = terrain::height(Vec2::ZERO);
+        let mut out = Vec::with_capacity(trees::TreeKind::ALL.len() * ARCHETYPES_PER_SPECIES);
+        for (si, &tk) in trees::TreeKind::ALL.iter().enumerate() {
+            for v in 0..ARCHETYPES_PER_SPECIES {
+                let seed = 8001 + (si as u32) * 97 + (v as u32) * 31;
+                let lean = match tk {
+                    trees::TreeKind::Willow => Vec2::new(0.08, 0.0),
+                    trees::TreeKind::ScotsPine => Vec2::new(0.03, -0.02),
+                    _ => Vec2::new(0.025 * if v == 0 { 1.0 } else { -1.0 }, 0.015),
+                };
+                let (_, mut geo) = trees::build_tree(tk, Vec2::ZERO, 1.0, lean, seed);
+                for g in &mut geo {
+                    for p in &mut g.pos {
+                        p.y -= base_y;
+                    }
+                }
+                out.push(geo);
+            }
+        }
+        out
+    })
+}
+
+/// Procedurally populate the entire valley with:
+/// - Lush weeping willows lining both banks of the river ("willow bank")
+/// - Mixed groves, blossom orchards, and forested hills across the 380 m horizon
+/// - Mossy boulders along outcrops and river edges
+fn generate_procedural_forest(existing: &[map::Item], tracks: &[Vec<Vec2>]) -> Vec<map::Item> {
+    let mut out = Vec::new();
+    let mut next_id = 10_000u32;
+    let mut placed_pos: Vec<(Vec2, f32)> = existing.iter().map(|it| (it.at, it.reach().min(7.5))).collect();
+
+    let rnd = |seed: u32| -> f32 { (pcg(seed) >> 8) as f32 / 16_777_216.0 };
+
+    let house_center = crate::house::HOUSE_ORIGIN.xz();
+    let on_track = |p: Vec2| -> bool {
+        tracks.iter().any(|l| l.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 6.2))
+    };
+    let in_farm_clearing = |p: Vec2| -> bool {
+        (p.x > -22.0 && p.x < 16.0 && p.y > -32.0 && p.y < 17.5)
+            || p.distance(house_center) < 25.0
+            || crate::house::under_house(p)
+    };
+    let too_close = |placed: &[(Vec2, f32)], p: Vec2, min_r: f32| -> bool {
+        placed.iter().any(|&(q, r)| p.distance_squared(q) < (min_r + r * 0.45).powi(2))
+    };
+
+    // 1. FAR RIVERBANK: occasional solitary giant willows & highland birches well away from the farm
+    let mut z = -230.0_f32;
+    let mut wi = 0u32;
+    while z <= 230.0 {
+        for side in [-1.0_f32, 1.0_f32] {
+            let s = wi.wrapping_mul(131).wrapping_add(if side > 0.0 { 5001 } else { 9001 });
+            let zj = z + (rnd(s) - 0.5) * 18.0;
+            // Keep the near valley stretch of the river wide open so the farmhouse & glen breathe
+            if zj > -68.0 && zj < 68.0 {
+                continue;
+            }
+            if rnd(s + 1) > 0.30 {
+                continue;
+            }
+            let rx = terrain::river_x(zj);
+            let bank_off = RIVER_HALF + 4.0 + 5.0 * rnd(s + 2);
+            let p = Vec2::new(rx + side * bank_off, zj);
+            if in_farm_clearing(p) || on_track(p) || too_close(&placed_pos, p, 34.0) {
+                continue;
+            }
+            let turn = if side > 0.0 { std::f32::consts::PI } else { 0.0 } + (rnd(s + 3) - 0.5) * 0.7;
+            let size = 0.88 + 0.30 * rnd(s + 4);
+            let roll = rnd(s + 5);
+            let kind = if roll < 0.58 {
+                trees::TreeKind::Willow
+            } else if roll < 0.84 {
+                trees::TreeKind::SilverBirch
+            } else {
+                trees::TreeKind::ScotsPine
+            };
+            out.push(map::Item {
+                id: next_id,
+                kind: map::Kind::Tree(kind),
+                at: p,
+                size,
+                lean: Vec2::ZERO,
+                turn,
+                seed: s + 7,
+            });
+            placed_pos.push((p, 11.0));
+            next_id += 1;
+        }
+        z += 56.0;
+        wi += 1;
+    }
+
+    // 2. OPEN HIGHLAND GLEN & ANCIENT CALEDONIAN HILLSIDES
+    //    Very sparse solitary giants in the open valley; looser ancient pine & oak groves on the rising slopes.
+    let cell = 26.0_f32;
+    let half_cells = 11i32; // ±286 m
+    for gz in -half_cells..=half_cells {
+        for gx in -half_cells..=half_cells {
+            let s = pcg((gx as u32).wrapping_mul(73856093) ^ (gz as u32).wrapping_mul(19349663) ^ 0x51a7);
+            let p = Vec2::new(
+                (gx as f32 + 0.15 + 0.70 * rnd(s)) * cell,
+                (gz as f32 + 0.15 + 0.70 * rnd(s + 1)) * cell,
+            );
+            let dist0 = p.length();
+            if dist0 > 310.0 || in_farm_clearing(p) || on_track(p) {
+                continue;
+            }
+            // the woods up the road grow their own trees (forest.rs)
+            if crate::forest::depth(p) > 0.15 {
+                continue;
+            }
+            let rdist = terrain::river_dist(p);
+            if rdist < RIVER_HALF + 12.0 {
+                continue;
+            }
+
+            let h = terrain::height(p);
+            let grove = terrain::fbm(p / 64.0 + Vec2::new(19.0, -27.0), 2, 311) * 0.5 + 0.5;
+            let away_from_house = terrain::smoothstep(56.0, 125.0, p.distance(house_center));
+            let hill = terrain::smoothstep(4.5, 16.0, h);
+            // Sweeping open valley floor (very rare lone trees), rising into sparse Caledonian hillside groves
+            let valley_d = 0.032 + 0.048 * grove;
+            let hill_d = 0.12 + 0.24 * grove;
+            let density = ((valley_d + (hill_d - valley_d) * hill) * away_from_house).clamp(0.0, 0.42);
+            if rnd(s + 2) > density {
+                continue;
+            }
+
+            let min_spacing = if h > 7.5 { 21.0 } else { 36.0 };
+            if too_close(&placed_pos, p, min_spacing) {
+                continue;
+            }
+
+            // Cohesive ancient Scottish woodland palette: Scots pines, monumental sessile oaks, silver birches & beeches
+            let sp_roll = rnd(s + 3);
+            let tk = if h > 7.5 {
+                if sp_roll < 0.52 {
+                    trees::TreeKind::ScotsPine
+                } else if sp_roll < 0.72 {
+                    trees::TreeKind::PastureOak
+                } else if sp_roll < 0.88 {
+                    trees::TreeKind::SilverBirch
+                } else {
+                    trees::TreeKind::Beech
+                }
+            } else if sp_roll < 0.38 {
+                trees::TreeKind::PastureOak
+            } else if sp_roll < 0.68 {
+                trees::TreeKind::ScotsPine
+            } else if sp_roll < 0.84 {
+                trees::TreeKind::SilverBirch
+            } else if sp_roll < 0.94 {
+                trees::TreeKind::Beech
+            } else {
+                trees::TreeKind::MeadowAsh
+            };
+
+            let size = 0.86 + 0.36 * rnd(s + 4);
+            let turn = rnd(s + 5) * std::f32::consts::TAU;
+            out.push(map::Item {
+                id: next_id,
+                kind: map::Kind::Tree(tk),
+                at: p,
+                size,
+                lean: Vec2::ZERO,
+                turn,
+                seed: s + 11,
+            });
+            placed_pos.push((p, 11.0));
+            next_id += 1;
+        }
+    }
+
+    // 2b. The woods at the foot of the eastern hill, up the track
+    out.extend(crate::forest::trees(&mut placed_pos, tracks, &mut next_id));
+
+    // 3. Mossy boulders across the open valley: lone ones, plus outcrops of a
+    //    big stone with smaller ones tumbled round it
+    let mut add_rock = |out: &mut Vec<map::Item>, placed: &mut Vec<(Vec2, f32)>, p: Vec2, size: f32, s: u32| {
+        if in_farm_clearing(p) || on_track(p) || terrain::river_dist(p) < RIVER_HALF + 1.2 || too_close(placed, p, 1.2 * size) {
+            return;
+        }
+        out.push(map::Item {
+            id: next_id,
+            kind: map::Kind::Rock,
+            at: p,
+            size,
+            lean: Vec2::ZERO,
+            turn: rnd(s + 3) * std::f32::consts::TAU,
+            seed: s + 17,
+        });
+        placed.push((p, 0.6 * size));
+        next_id += 1;
+    };
+    for ri in 0..200u32 {
+        let s = ri.wrapping_mul(193).wrapping_add(44001);
+        let ang = rnd(s) * std::f32::consts::TAU;
+        let rad = 22.0 + 260.0 * rnd(s + 1).sqrt();
+        let p = Vec2::new(ang.cos() * rad, ang.sin() * rad);
+        add_rock(&mut out, &mut placed_pos, p, 0.9 + 2.2 * rnd(s + 2).powi(2), s);
+    }
+    for ci in 0..46u32 {
+        let s = ci.wrapping_mul(271).wrapping_add(61001);
+        let ang = rnd(s) * std::f32::consts::TAU;
+        let rad = 28.0 + 250.0 * rnd(s + 1).sqrt();
+        let c = Vec2::new(ang.cos() * rad, ang.sin() * rad);
+        add_rock(&mut out, &mut placed_pos, c, 2.4 + 1.8 * rnd(s + 2), s);
+        let n = 3 + (rnd(s + 4) * 5.0) as u32;
+        for k in 0..n {
+            let ks = s.wrapping_add(1000 + k * 37);
+            let a = rnd(ks) * std::f32::consts::TAU;
+            let d = 2.5 + 5.5 * rnd(ks + 1);
+            let p = c + Vec2::new(a.cos(), a.sin()) * d;
+            add_rock(&mut out, &mut placed_pos, p, 0.6 + 1.4 * rnd(ks + 2).powi(2), ks);
+        }
+    }
+
+    out
 }
 
 /// A tree as placed on the map, grown from its own seed: the same seed,

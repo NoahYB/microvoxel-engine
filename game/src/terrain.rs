@@ -97,13 +97,17 @@ pub fn river_dist(p: Vec2) -> f32 {
 pub fn height(p: Vec2) -> f32 {
     // the farm's own ground: gentle, a few hand-spans of rise and fall
     let farm = 0.35 + 0.7 * fbm(p / 60.0, 2, 41) + 0.15 * vnoise(p / 9.0, 40);
-    // the valley sides
+    // the valley sides (skip 8 noise octaves across the flat valley floor |x - 12| <= 55 m)
     let side = smoothstep(55.0, 260.0, (p.x - 12.0).abs());
-    let big = fbm(p / 420.0, 4, 10) * 0.5 + 0.6;
-    let hills = fbm(p / 130.0 + Vec2::new(3.1, -7.7), 3, 20);
-    let r = 1.0 - vnoise(p / 240.0, 30).abs();
-    let wall = big * 70.0 + hills * 16.0 + r * r * 9.0;
-    let mut h = farm + side.powf(1.4) * wall.max(0.0);
+    let mut h = if side > 0.0 {
+        let big = fbm(p / 420.0, 4, 10) * 0.5 + 0.6;
+        let hills = fbm(p / 130.0 + Vec2::new(3.1, -7.7), 3, 20);
+        let r = 1.0 - vnoise(p / 240.0, 30).abs();
+        let wall = big * 70.0 + hills * 16.0 + r * r * 9.0;
+        farm + side.powf(1.4) * wall.max(0.0)
+    } else {
+        farm
+    };
     // the banks stay above the water, then drop to the bed
     let d = river_dist(p);
     h = h.max(0.25 * smoothstep(RIVER_HALF + 12.0, RIVER_HALF + 3.0, d));
@@ -252,9 +256,9 @@ fn spawn_props(commands: &mut Commands, parent: Entity, c: IVec2, assets: &World
             }
             let (h, n) = ground(pos);
             let steep = smoothstep(0.92, 0.75, n.y);
-            // stones in and along the river, a few on the hillsides, none in the farmyard
+            // stones in and along the river, more on the hillsides and open ground, none in the farmyard
             let river = smoothstep(RIVER_HALF + 5.0, RIVER_HALF - 1.0, river_dist(pos));
-            if hash2(k, 203) > 0.004 + 0.5 * river + 0.4 * steep || crate::farm::farm().occupied(pos) {
+            if hash2(k, 203) > 0.012 + 0.5 * river + 0.4 * steep || crate::farm::farm().occupied(pos) {
                 continue;
             }
             let s = 0.4 + 1.4 * hash2(k, 204).powi(2) + steep * 0.8;
