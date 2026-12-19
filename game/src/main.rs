@@ -129,6 +129,11 @@ impl Player {
         self.vel_y + self.dip_vel
     }
 
+    /// How fast you're moving over the ground.
+    pub fn ground_speed(&self) -> f32 {
+        if self.flying { 0.0 } else { self.vel_xz.length() }
+    }
+
     fn step(&mut self, t: &mut Transform, dir: Vec3, hurry: bool, jump_pressed: bool, dt: f32, voxels: Option<&voxel::VoxelWorld>) {
         let floor_fn = |p: Vec2, f: f32| match voxels {
             Some(vw) => vw.floor_at(p, f),

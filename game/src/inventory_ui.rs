@@ -657,7 +657,11 @@ fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                             row_gap: px(3),
                             padding: UiRect::axes(px(10), px(8)),
                             margin: UiRect::top(px(4)),
-                            min_height: px(46),
+                            // fixed size, as wide as the slot grid: if it followed its text the panel
+                            // would resize under the cursor as you hover from slot to slot
+                            width: px(HOTBAR as f32 * SATCHEL_SLOT + (HOTBAR - 1) as f32 * 4.0),
+                            height: px(72),
+                            overflow: Overflow::clip(),
                             border: UiRect::all(px(1)),
                             ..default()
                         },
@@ -670,7 +674,7 @@ fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                                 row.spawn((TooltipTitle, text("", 15.0, TEXT_GOLD)));
                                 row.spawn((TooltipMeta, text("", 12.5, TEXT_MUTED)));
                             });
-                        tip.spawn((TooltipBody, text("", 12.5, TEXT_MUTED)));
+                        tip.spawn((TooltipBody, text("", 12.5, TEXT_MUTED), Node { width: percent(100), ..default() }));
                     });
             });
         });

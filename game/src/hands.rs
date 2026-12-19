@@ -401,6 +401,7 @@ pub struct Hands {
     /// walking bob, and the lag of the hand behind the look and jump
     bob: f32,
     ground: f32,
+    speed: f32,
     sway: Vec2,
     last_eye: Vec3,
     /// a held pose for the windowless renders: VILLAGE_HAND=swing:0.2
@@ -413,7 +414,7 @@ impl Default for Hands {
             let (m, t) = v.split_once(':').unwrap_or((&v, "0"));
             Some((Motion::parse(m)?, t.parse().ok()?))
         });
-        Hands { motion: Motion::Idle, t: 0.0, fired: false, cell: IVec2::ZERO, spot: Vec3::ZERO, vox: None, plant_vox: None, wild: None, shown: None, raise: 0.0, bob: 0.0, ground: 1.0, sway: Vec2::ZERO, last_eye: Vec3::ZERO, frozen }
+        Hands { motion: Motion::Idle, t: 0.0, fired: false, cell: IVec2::ZERO, spot: Vec3::ZERO, vox: None, plant_vox: None, wild: None, shown: None, raise: 0.0, bob: 0.0, ground: 1.0, speed: 0.0, sway: Vec2::ZERO, last_eye: Vec3::ZERO, frozen }
     }
 }
 
@@ -904,9 +905,16 @@ fn move_hand(
     let on_foot = player.as_ref().is_none_or(|p| !p.flying && p.grounded);
     let vy = player.as_ref().map_or(0.0, |p| p.vertical_speed());
     hands.ground += ((if on_foot { 1.0 } else { 0.0 }) - hands.ground) * (1.0 - (-12.0 * dt).exp());
+    // the player's own velocity when there is one: working it out from the hand's last
+    // position was noisy frame to frame (and fed the bob back into itself), so the hand shook
     let eye = g.translation() - g.rotation() * HAND_AT;
-    let speed = ((eye - hands.last_eye).xz().length() / dt.max(1e-4)).min(10.0);
+    let speed = match player.as_ref() {
+        Some(p) => p.ground_speed(),
+        None => ((eye - hands.last_eye).xz().length() / dt.max(1e-4)).min(10.0),
+    };
     hands.last_eye = eye;
+    hands.speed += (speed - hands.speed) * (1.0 - (-10.0 * dt).exp());
+    let speed = hands.speed;
     hands.bob += dt * speed * 2.2 * hands.ground;
     let stride = (speed / 3.2).min(1.5) * hands.ground;
     let bob = Vec3::new(hands.bob.sin() * 0.012, -(hands.bob.sin().abs()) * 0.016, 0.0) * stride;
