@@ -87,12 +87,44 @@ fn vnoise3(p: Vec3, seed: u32) -> f32 {
 /// hollows and warm golden buttercup highlights.
 #[inline]
 fn meadow_colour(p: Vec2) -> Vec3 {
+    let (clover, straw, _) = turf_patches(p);
+    meadow_colour_with(p, clover, straw, yard_mown(p))
+}
+
+/// 1–4 m patches that break up the turf with texture rather than colour:
+/// blue-green clover, straw-yellow seeding grass, and a few small bare scuffs
+/// of earth. Each is 0..1; clover covers roughly a fifth of the meadow, bare
+/// earth only a few percent.
+#[inline]
+fn turf_patches(p: Vec2) -> (f32, f32, f32) {
+    let clover = smoothstep(0.22, 0.42, fbm(p / 2.8 + Vec2::new(5.3, -11.7), 2, 81));
+    let straw = smoothstep(0.12, 0.42, fbm(p / 4.5 + Vec2::new(-21.0, 4.4), 2, 82)) * (1.0 - clover);
+    let bare = smoothstep(0.50, 0.62, fbm(p / 2.2 + Vec2::new(13.9, 27.1), 2, 83)) * (1.0 - clover);
+    (clover, straw, bare)
+}
+
+/// 1 inside the yard fence, where the grass is kept short; 0 out in the long
+/// meadow grass, with a soft edge along the fence line.
+#[inline]
+fn yard_mown(p: Vec2) -> f32 {
+    // negative inside the fenced rectangle x -17..2, z -12..12 (farm.rs)
+    let d = (p.x - 2.0).max(-17.0 - p.x).max(p.y - 12.0).max(-12.0 - p.y);
+    1.0 - smoothstep(-0.6, 0.3, d)
+}
+
+#[inline]
+fn meadow_colour_with(p: Vec2, clover: f32, straw: f32, mown: f32) -> Vec3 {
     let f = smoothstep(0.02, 0.34, fbm(p / 210.0 + Vec2::new(-90.0, 30.0), 3, 50));
     let lush = fbm(p / 65.0 + Vec2::new(-3.0, 8.0), 2, 60);
     let moist = fbm(p / 150.0 + Vec2::new(40.0, -20.0), 2, 61);
     let mut c = srgb(0.22, 0.62, 0.17).lerp(srgb(0.52, 0.78, 0.16), smoothstep(-0.28, 0.36, lush));
     c = c.lerp(srgb(0.76, 0.72, 0.22), smoothstep(0.05, 0.38, -moist) * 0.45);
     c = c.lerp(srgb(0.11, 0.48, 0.26), f * 0.52);
+    // mid-scale texture: cool clover hollows, warm seeding grass (less of it on the mown lawn)
+    c = c.lerp(srgb(0.10, 0.44, 0.27), clover * 0.5);
+    c = c.lerp(srgb(0.60, 0.68, 0.24), straw * 0.28 * (1.0 - 0.6 * mown));
+    // the mown yard: a little more even and fresh than the meadow beyond the fence
+    c = c.lerp(srgb(0.30, 0.66, 0.19), mown * 0.25);
     // the woods up the road: dark moss and litter instead of sunlit grass
     let fd = forest::depth(p);
     if fd > 0.0 {
@@ -1916,12 +1948,15 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                 }
 
                 let needs_surface = y1 >= top_vy;
+                // clover / seeding grass / bare-earth patches and the mown yard, once per column
+                let (clover, straw, bare) = if needs_surface { turf_patches(p) } else { (0.0, 0.0, 0.0) };
+                let mown = if needs_surface { yard_mown(p) } else { 0.0 };
                 let (worn, tree_bare, tree_shade, mc, dab_mul, slope) = if needs_surface {
                     let track_w = if near_track { track_wear(p, &f.tracks) } else { 0.0 };
                     let path_w = if near_path { path_wear(p) } else { 0.0 };
                     let worn = track_w.max(path_w * 0.85);
                     let (tb, ts) = if near_trees.is_empty() { (0.0, 0.0) } else { tree_bare_and_shade(p, &near_trees) };
-                    let mc = meadow_colour(p);
+                    let mc = meadow_colour_with(p, clover, straw, mown);
                     let dab = hash2(IVec2::new(vx, vz), 70);
                     let dx = (heights[gz * GRID + (gx + 1)] - heights[gz * GRID + (gx - 1)]) / (2.0 * VOX);
                     let dz = (heights[(gz + 1) * GRID + gx] - heights[(gz - 1) * GRID + gx]) / (2.0 * VOX);
@@ -1997,8 +2032,12 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                             };
                             let k = 0.85 + 0.3 * n;
                             Voxel::from_srgb_f32(Mat::ForestHumus, r * k, g * k, b * k)
+                        } else if bare > 0.55 && fd < 0.3 && house_clear {
+                            // a small scuff of bare earth in the grass
+                            Voxel::from_srgb_f32(Mat::Soil, 0.36 + 0.07 * n, 0.27 + 0.05 * n, 0.17 + 0.04 * n)
                         } else {
-                            Voxel::from_linear(Mat::GrassTurf, mc * 0.96 * dab_mul)
+                            let earth = srgb(0.36, 0.27, 0.17);
+                            Voxel::from_linear(Mat::GrassTurf, (mc * 0.96 * dab_mul).lerp(earth, bare * 0.55))
                         }
                     } else if vy > top_vy && vy <= water_top_vy && in_river_zone {
                         let depth = (WATER_Y - h).max(0.0);
@@ -2090,20 +2129,32 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         let bank = smoothstep(RIVER_HALF + 3.6, RIVER_HALF + 0.6, rdist);
                         let patch = smoothstep(0.14, 0.54, fbm(p / 5.2 + Vec2::new(17.3, -9.1), 2, 71));
                         let sub_clump = smoothstep(0.10, 0.62, vnoise(p * 2.4, 73));
-                        let in_yard = p.x > -17.5 && p.x < 3.0 && p.y > -13.0 && p.y < 12.5;
-                        let yard_mul = if in_yard { 0.58 } else { 1.0 };
+                        // long meadow grass outside the fence, a short lawn inside it
+                        let wild = 1.0 - mown;
                         let shade_mul = (1.0 - 0.42 * tree_shade).max(0.15);
                         let wear_mul = (1.0 - 0.85 * worn).max(0.0);
 
-                        let cluster = (patch * (0.40 + 0.60 * sub_clump) * yard_mul).max(bank * (0.45 + 0.55 * sub_clump));
-                        let tuft_chance = (0.14 + cluster * 0.74) * shade_mul * wear_mul;
+                        let cluster = (patch * (0.40 + 0.60 * sub_clump) * wild).max(bank * (0.45 + 0.55 * sub_clump));
+                        let long_grass = 0.30 + 0.50 * cluster + 0.20 * clover;
+                        let lawn = 0.10 + 0.25 * clover;
+                        let tuft_chance = (long_grass * wild + lawn * mown) * shade_mul * wear_mul * (1.0 - bare);
                         let g_roll = hash2(IVec2::new(vx, vz), 501);
                         let f_roll = hash2(IVec2::new(vx, vz), 502);
                         let h_roll = hash2(IVec2::new(vx, vz), 505);
+                        let t_roll = hash2(IVec2::new(vx, vz), 509);
+                        let a_roll = hash2(IVec2::new(vx, vz), 510);
 
-                        let flower_patch = smoothstep(0.16, 0.56, fbm(p / 7.5 + Vec2::new(-13.0, 22.0), 2, 74));
-                        let flower_chance = (0.14 + 0.48 * flower_patch) * (1.0 - bank * 0.55);
-                        let is_flower = g_roll < tuft_chance && f_roll < flower_chance;
+                        // Flowers grow only in drifts (about a fifth of the meadow, dense inside),
+                        // leaving the rest calm green; none on the mown lawn
+                        let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74));
+                        let flower_chance = drift * 0.6 * wild * (1.0 - bank * 0.55) * (1.0 - bare) * shade_mul * wear_mul;
+                        let is_flower = f_roll < flower_chance;
+                        // Tuft height: 1 voxel on the lawn and in clover, up to 3 in seeding grass
+                        let tuft_top = if mown > 0.5 || clover > 0.5 {
+                            1
+                        } else {
+                            1 + (t_roll < 0.40 + 0.35 * straw) as i32 + (t_roll < 0.04 + 0.16 * straw) as i32
+                        };
                         // Tall 2-voxel and 3-voxel flowers so blooms rise above the turf
                         let flower_top = if h_roll > 0.86 { 3 } else if h_roll > 0.46 { 2 } else { 1 };
                         let is_cattail = bank > 0.42 && g_roll < bank * sub_clump * 0.42 * shade_mul;
@@ -2157,9 +2208,32 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                     (fb * v_jit).min(1.0),
                                 )
                             }
-                        } else if dy == 1 && g_roll < tuft_chance {
+                        } else if dy == 1 && bare > 0.55 && a_roll < 0.06 {
+                            // a pebble on the bare earth
+                            Voxel::from_srgb_f32(Mat::Stone, 0.50 + 0.10 * n, 0.47 + 0.09 * n, 0.42 + 0.08 * n)
+                        } else if dy == 1 && mown > 0.5 && a_roll < 0.006 {
+                            // a daisy in the lawn
+                            Voxel::from_srgb_f32(Mat::Wildflower, 0.99, 0.97, 0.90)
+                        } else if dy == 1 && clover > 0.5 && a_roll < 0.012 * clover * wild {
+                            // white clover heads, a few with a pink blush
+                            if t_roll < 0.25 {
+                                Voxel::from_srgb_f32(Mat::Wildflower, 0.96, 0.78, 0.84)
+                            } else {
+                                Voxel::from_srgb_f32(Mat::Wildflower, 0.95, 0.96, 0.90)
+                            }
+                        } else if dy >= 1 && dy <= tuft_top && g_roll < tuft_chance {
                             let tint = 0.94 + 0.22 * hash2(IVec2::new(vx, vz), 503);
-                            let tip_col = (mc * tint).lerp(srgb(0.56, 0.80, 0.20), 0.18 + 0.16 * bank);
+                            let mut tip_col = (mc * tint).lerp(srgb(0.56, 0.80, 0.20), 0.18 + 0.16 * bank);
+                            if clover > 0.3 {
+                                // low, dark, blue-green clover leaves
+                                tip_col = (mc * 0.92).lerp(srgb(0.09, 0.40, 0.25), 0.45 * clover);
+                            }
+                            if dy == 3 || (dy == 2 && tuft_top == 2 && straw > 0.65) {
+                                // ripe seed heads on the tall grass
+                                tip_col = tip_col.lerp(srgb(0.74, 0.70, 0.40), 0.20 + 0.30 * straw);
+                            } else if dy == 2 {
+                                tip_col = tip_col.lerp(srgb(0.62, 0.74, 0.26), 0.15 + 0.25 * straw);
+                            }
                             Voxel::from_linear(Mat::GrassBlade, tip_col)
                         } else if dy == 2 && bank > 0.30 && g_roll < bank * sub_clump * 0.42 * shade_mul {
                             let tip_col = (mc * 1.08).lerp(srgb(0.66, 0.78, 0.24), 0.28);
@@ -2296,7 +2370,9 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
                 // Crisp per-cell meadow tuft & wildflower accents on mid-distance 1 m / 2 m steps
                 if step <= 2.1 {
                     let speck = hash2(cell_id, 73);
-                    if speck > 0.935 && rd > RIVER_HALF + 1.5 {
+                    // the same flower drifts as the live meadow, none on the mown yard
+                    let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74)) * (1.0 - yard_mown(p));
+                    if speck > 1.0 - 0.3 * drift && rd > RIVER_HALF + 1.5 {
                         let fh = hash2(cell_id, 83);
                         let flower = if fh < 0.25 {
                             srgb(0.94, 0.80, 0.18)
