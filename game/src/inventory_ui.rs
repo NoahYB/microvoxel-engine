@@ -982,7 +982,10 @@ fn refresh_cursor_and_tooltip(
     let inspect = hovered.0.and_then(|s| inv.slots[s]).or(held.0);
     if let Some(st) = inspect {
         tip_title.0 = st.item.name().to_string();
-        tip_meta.0 = format!("{}  •  {} / {}", st.item.category_name(), st.count, st.item.max_stack());
+        tip_meta.0 = match crate::deposit::price(st.item) {
+            Some(p) => format!("{}  •  {} / {}  •  {p} coins each", st.item.category_name(), st.count, st.item.max_stack()),
+            None => format!("{}  •  {} / {}", st.item.category_name(), st.count, st.item.max_stack()),
+        };
         tip_body.0 = st.item.description().to_string();
     } else {
         tip_title.0 = "Satchel Controls".to_string();

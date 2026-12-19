@@ -17,6 +17,7 @@
 
 mod character;
 mod crops;
+mod deposit;
 mod dream;
 #[allow(dead_code)]
 mod editor;
@@ -323,6 +324,7 @@ fn main() {
             crops::CropsPlugin { demo: headless },
             items::ItemsPlugin { stocked: headless && std::env::var("VILLAGE_SHOWCASE").is_err() },
             hands::HandsPlugin,
+            deposit::DepositPlugin,
             character::CharacterPlugin,
             inventory_ui::InventoryUiPlugin { interactive: !headless },
             menu::MenuPlugin { interactive: !headless },
@@ -670,6 +672,8 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "character".into(), eye: on_ground(4.2, 2.2, 1.45), at: on_ground(1.6, 0.4, 0.95) },
         // at the gate, the demo plot and farmhouse in the yard
         View { name: "gate".into(), eye: on_ground(4.0, 0.8, EYE), at: on_ground(-8.0, -9.5, 1.4) },
+        // the deposit box by the porch steps, where crops are sold
+        View { name: "deposit".into(), eye: on_ground(-3.6, -6.6, EYE), at: on_ground(-5.25, -8.7, 0.4) },
         // the old Pennsylvania farmhouse and its sagging front porch, from the yard
         View { name: "house".into(), eye: on_ground(1.5, -3.5, EYE), at: Vec3::new(-8.5, 2.3, -14.5) },
         // inside the open vaulted farmhouse, looking across the wide floorboards to the stone hearth

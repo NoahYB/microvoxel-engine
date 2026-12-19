@@ -119,7 +119,7 @@ impl Item {
             Item::Dirt => "Loose excavated earth. Click to pour and sculpt terrain.",
             Item::WaterBucket => "Brimming with river water. Click to pour flowing water.",
             Item::Seeds(_) => "Plant in tilled or fertile soil to grow a crop.",
-            Item::Produce(_) => "Freshly harvested from the farm. Set on the table or keep in your satchel.",
+            Item::Produce(_) => "Freshly harvested from the farm. Sell it in the deposit box by the porch steps.",
             Item::Sword => "Found in the moss deep in the woods. Old, but the edge still holds.",
         }
     }

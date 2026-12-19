@@ -49,6 +49,8 @@ pub struct Aim {
     pub plant_vox: Option<IVec3>,
     /// the patch of ground, and what your hand would do there
     pub cell: Option<(IVec2, Action)>,
+    /// the deposit box, to sell crops into
+    pub deposit: bool,
     /// what to tell the player about it
     pub hint: String,
 }
@@ -127,6 +129,7 @@ pub(crate) fn aim(
         }
     }
     let table = table_hit(o, d, REACH);
+    let deposit = crate::deposit::box_hit(o, d, REACH);
     let vox_hit = voxels.as_ref().and_then(|vw| vw.raycast(o, d, REACH));
     let held = inv.held();
     let held_item = held.map(|s| s.item);
@@ -136,6 +139,7 @@ pub(crate) fn aim(
         best_wild.map(|b| b.1),
         best_ripe_plant.map(|b| b.2),
         table,
+        deposit,
         vox_hit.map(|h| h.dist),
     ]
     .into_iter()
@@ -166,6 +170,10 @@ pub(crate) fn aim(
             0.22,
             Color::srgb(1.0, 0.94, 0.62),
         );
+    } else if deposit.is_some_and(|t| t <= nearest) {
+        aim.deposit = true;
+        let col = if crate::deposit::quote(&inv).is_some() { Color::srgb(1.0, 0.9, 0.5) } else { Color::srgba(1.0, 1.0, 1.0, 0.35) };
+        gizmos.cube(crate::deposit::outline(), col);
     } else if table.is_some_and(|t| t <= nearest) {
         aim.spot = Some(o + d * table.unwrap());
     } else if let Some(hit) = vox_hit {
@@ -286,6 +294,11 @@ pub(crate) fn aim(
         if let Ok((_, wp)) = wild_plants.get(e) {
             hint = format!("wild {} - click to gather seeds", wp.crop.name());
         }
+    } else if aim.deposit {
+        hint = match crate::deposit::quote(&inv) {
+            Some(sale) => format!("click: sell {} for {} coins", sale.what(), sale.coins),
+            None => "deposit box - bring crops here to sell them".into(),
+        };
     } else if let Some((_, a)) = aim.cell.filter(|(_, a)| matches!(a, Action::Harvest(_))) {
         hint = a.describe();
     } else if let Some(hit) = aim.vox {
@@ -472,6 +485,7 @@ fn use_hands(
     looks: Option<Res<ItemLooks>>,
     mut items: Query<(&mut WorldItem, &Transform)>,
     rig: Query<&GlobalTransform, With<HandRig>>,
+    mut shop: (ResMut<crate::deposit::DepositBox>, ResMut<crate::deposit::Purse>),
 ) {
     if piano.as_ref().is_some_and(|p| p.hovered.is_some() || p.near_keybed || p.consumed_click) {
         return;
@@ -499,7 +513,19 @@ fn use_hands(
         return;
     }
 
-    // forage a wild plant for seeds & produce
+    // sell crops into the deposit box
+    if clicked && aim.deposit {
+        if let Some((sale, gone)) = crate::deposit::sell(&mut inv) {
+            let mouth = crate::deposit::mouth();
+            hands.start(Motion::Put, IVec2::ZERO, mouth);
+            let from = rig.iter().next().map(|g| g.translation()).unwrap_or(mouth);
+            let (state, purse) = (&mut shop.0, &mut shop.1);
+            state.take(&mut commands, &looks, purse, sale, &gone, from);
+        }
+        return;
+    }
+
+        // forage a wild plant for seeds & produce
     if clicked && let Some(e) = aim.wild {
         hands.start(Motion::Pull, IVec2::ZERO, aim.spot.unwrap_or_default());
         hands.wild = Some(e);

@@ -1392,6 +1392,48 @@ fn stamp_table(buf: &mut StampBuf) {
 }
 
 // ---------------------------------------------------------------------------
+// Landmark 4b: The deposit box by the porch steps (its lid is a mesh in deposit.rs)
+// ---------------------------------------------------------------------------
+
+fn stamp_deposit_box(buf: &mut StampBuf) {
+    use crate::deposit::{BODY_VOX, BOX_VX, BOX_VZ, base_vy, ground_range};
+    let base = base_vy();
+    let foot = (ground_range().0 * VOX_PER_M).floor() as i32 - 1;
+    let top = base + BODY_VOX;
+    let teal = |v: IVec3, k: f32| {
+        let g = hash3(v, 431);
+        // plank seams: every other course a shade darker
+        let course = if (v.y - base).rem_euclid(2) == 0 { 1.0 } else { 0.86 };
+        let k = k * course * (0.94 + 0.1 * g);
+        Voxel::from_srgb_f32(Mat::PaintedWood, 0.16 * k, 0.52 * k, 0.55 * k)
+    };
+    let cream = |v: IVec3| {
+        let g = hash3(v, 432);
+        Voxel::from_srgb_f32(Mat::PaintedWood, 0.93 - 0.05 * g, 0.88 - 0.05 * g, 0.74 - 0.05 * g)
+    };
+    for vz in BOX_VZ.0..=BOX_VZ.1 {
+        for vx in BOX_VX.0..=BOX_VX.1 {
+            let corner = (vx == BOX_VX.0 || vx == BOX_VX.1) && (vz == BOX_VZ.0 || vz == BOX_VZ.1);
+            for vy in foot..=top {
+                let v = IVec3::new(vx, vy, vz);
+                let rim = vy == top && (vx == BOX_VX.0 || vx == BOX_VX.1 || vz == BOX_VZ.0 || vz == BOX_VZ.1);
+                buf.set(v, if corner || rim { cream(v) } else { teal(v, 1.0) });
+            }
+            // room for the lid, and nothing growing through it
+            for vy in top + 1..=top + 3 {
+                buf.set(IVec3::new(vx, vy, vz), Voxel::AIR);
+            }
+        }
+    }
+    // a painted gold coin on the front, so you know what it's for
+    let mid = (BOX_VX.0 + BOX_VX.1) / 2;
+    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let v = IVec3::new(mid + dx, base + 2 + dy, BOX_VZ.1);
+        buf.set(v, Voxel::from_srgb_f32(Mat::PaintedWood, 0.95, 0.74, 0.20));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Landmark 5: Demo mode tilled crop plot & river-fed irrigation channel
 // ---------------------------------------------------------------------------
 
@@ -1698,6 +1740,7 @@ impl WorldStamps {
         stamp_trees_and_rocks(&mut buf, f);
         let t_trees = t0.elapsed().as_secs_f32();
         stamp_table(&mut buf);
+        stamp_deposit_box(&mut buf);
         stamp_world_details(&mut buf);
         if demo {
             stamp_demo_plot_and_channel(&mut buf);
@@ -2037,6 +2080,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         && h >= WATER_Y + 0.08
                         && house_clear
                         && !items::under_table(p)
+                        && !crate::deposit::under_box(p)
                         && worn <= 0.26
                         && tree_bare <= 0.45
                         && slope <= 0.36
