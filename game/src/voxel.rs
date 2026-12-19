@@ -343,6 +343,9 @@ pub struct Chunk {
     pub water_tris: u32,
     /// True once a mesh has been applied for this chunk (even an empty one).
     pub meshed: bool,
+    /// Contains tree leaves (set at generation): canopy chunks switch to the cheaper
+    /// `0.25 m` mesh LOD closer in, where their dense, noisy faces cost the most.
+    pub canopy: bool,
     /// Bitmask over the 3×3×3 neighbourhood (`nb_index`) of neighbours that were not
     /// loaded when the current mesh was built, so their arrival can trigger a remesh.
     pub mesh_missing_nb: u32,
@@ -377,6 +380,7 @@ impl Chunk {
             grass_tris: 0,
             water_tris: 0,
             meshed: false,
+            canopy: false,
             mesh_missing_nb: 0,
         }
     }
@@ -403,6 +407,7 @@ impl Chunk {
             grass_tris: 0,
             water_tris: 0,
             meshed: false,
+            canopy: cached.canopy,
             mesh_missing_nb: 0,
         }
     }
@@ -484,6 +489,7 @@ struct CachedChunk {
     has_water: bool,
     modified: bool,
     has_shadow_geo: bool,
+    canopy: bool,
     last_used: u64,
 }
 
@@ -535,6 +541,7 @@ impl ChunkCache {
                 has_water: chunk.has_water,
                 modified: chunk.modified,
                 has_shadow_geo: chunk.has_shadow_geo,
+                canopy: chunk.canopy,
                 last_used: self.clock,
             },
         );

@@ -84,10 +84,14 @@ const GRASS_MID_RADIUS_CHUNKS: i32 = 9;
 const GRASS_OUTER_RADIUS_CHUNKS: i32 = 12;
 /// Radius in chunks for full `0.125 m` LOD-0 micro-voxel meshing (`9 * 4 m = 36 m`; beyond uses `0.25 m` LOD-1).
 const FULL_DETAIL_RADIUS_CHUNKS: i32 = 9;
+/// Full-detail radius for canopy (leafy) chunks (`5 * 4 m = 20 m`): leaves are noisy and barely
+/// greedy-merge, so beyond this they use the `0.25 m` LOD (4–8× fewer triangles).
+const CANOPY_FULL_DETAIL_RADIUS_CHUNKS: i32 = 5;
 /// Radius in chunks where even flat ground casts shadows (matches near shadow cascade `18 m`).
 const NEAR_SHADOW_RADIUS_CHUNKS: i32 = 4;
-/// Radius in chunks for shadow-casting live chunks (`12 * 4 m = 48 m`).
-const SHADOW_RADIUS_CHUNKS: i32 = 12;
+/// Radius in chunks for shadow-casting live chunks (`10 * 4 m = 40 m`; was 48 m, which
+/// redrew the whole forest canopy into both shadow cascades for no visible gain).
+const SHADOW_RADIUS_CHUNKS: i32 = 10;
 /// Radius for stepped macro-voxel distant horizon chunks (`64 m` each).
 #[allow(dead_code)]
 const FAR_RADIUS_M: f32 = 420.0;
@@ -204,6 +208,8 @@ struct PendingFarJob {
 struct AsyncStreamTasks {
     gen_tasks: HashMap<IVec3, Task<crate::voxel::Chunk>>,
     mesh_tasks: HashMap<IVec3, (u8, u8, u32, Task<ChunkMeshes>)>,
+    /// Finished meshes waiting for a GPU upload slot (`MAX_MESH_UPLOAD_PER_FRAME`).
+    mesh_ready: HashMap<IVec3, (u8, u8, u32, ChunkMeshes)>,
     /// Wanted chunks not yet generated (queued or in flight). Chunks next to one of
     /// these wait to mesh, so their borders are built against real neighbour data.
     awaiting: HashSet<IVec3>,
@@ -215,6 +221,7 @@ impl AsyncStreamTasks {
     fn clear(&mut self) {
         self.gen_tasks.clear();
         self.mesh_tasks.clear();
+        self.mesh_ready.clear();
         self.awaiting.clear();
         self.far_queue.clear();
         self.far_tasks.clear();
@@ -223,6 +230,7 @@ impl AsyncStreamTasks {
     fn is_idle(&self) -> bool {
         self.gen_tasks.is_empty()
             && self.mesh_tasks.is_empty()
+            && self.mesh_ready.is_empty()
             && self.far_queue.is_empty()
             && self.far_tasks.is_empty()
     }
@@ -1172,17 +1180,30 @@ fn sync_soft_voxel_lighting(
     }
 }
 
+/// Generate a chunk and flag whether it holds tree canopy (see `Chunk::canopy`).
+fn generate_marked(c: IVec3, stamps: &WorldStamps, local_ov: &[(IVec3, Voxel)]) -> crate::voxel::Chunk {
+    let mut ch = generate_chunk_local(c, stamps, local_ov);
+    ch.canopy = ch.non_air > 0 && ch.data.iter().any(|v| v.mat() == Mat::Leaf);
+    ch
+}
+
 #[inline]
-fn mesh_lod_for(d2: i32) -> u8 {
-    let r_full = FULL_DETAIL_RADIUS_CHUNKS * FULL_DETAIL_RADIUS_CHUNKS + FULL_DETAIL_RADIUS_CHUNKS;
-    if d2 <= r_full { 0 } else { 1 }
+fn full_detail_radius(canopy: bool) -> i32 {
+    if canopy { CANOPY_FULL_DETAIL_RADIUS_CHUNKS } else { FULL_DETAIL_RADIUS_CHUNKS }
+}
+
+#[inline]
+fn mesh_lod_for(d2: i32, canopy: bool) -> u8 {
+    let rf = full_detail_radius(canopy);
+    if d2 <= rf * rf + rf { 0 } else { 1 }
 }
 
 /// Mesh LOD with 1-chunk hysteresis so stepping across a single boundary never thrashes a whole ring.
 #[inline]
-fn mesh_lod_with_hyst(d2: i32, current: u8) -> u8 {
-    let r_in = FULL_DETAIL_RADIUS_CHUNKS * FULL_DETAIL_RADIUS_CHUNKS + FULL_DETAIL_RADIUS_CHUNKS;
-    let r_out = (FULL_DETAIL_RADIUS_CHUNKS + 1) * (FULL_DETAIL_RADIUS_CHUNKS + 1) + (FULL_DETAIL_RADIUS_CHUNKS + 1);
+fn mesh_lod_with_hyst(d2: i32, current: u8, canopy: bool) -> u8 {
+    let rf = full_detail_radius(canopy);
+    let r_in = rf * rf + rf;
+    let r_out = (rf + 1) * (rf + 1) + (rf + 1);
     if current == 0 {
         if d2 > r_out { 1 } else { 0 }
     } else if d2 <= r_in {
@@ -1649,9 +1670,9 @@ fn stream_voxels(
                 continue;
             }
             let (want_grass, want_mesh_lod) = if do_flush {
-                (grass_lod_for(d2, c.y), mesh_lod_for(d2))
+                (grass_lod_for(d2, c.y), mesh_lod_for(d2, ch.canopy))
             } else {
-                (grass_lod_with_hyst(d2, c.y, ch.grass_lod), mesh_lod_with_hyst(d2, ch.mesh_lod))
+                (grass_lod_with_hyst(d2, c.y, ch.grass_lod), mesh_lod_with_hyst(d2, ch.mesh_lod, ch.canopy))
             };
             let s_r2 = if !do_flush && ch.casts_shadow { shadow_r2_out } else { shadow_r2 };
             let ns_r2 = if !do_flush && ch.casts_shadow { near_shadow_r2_out } else { near_shadow_r2 };
@@ -1697,6 +1718,7 @@ fn stream_voxels(
             world.active_sim.remove(&c);
             tasks.gen_tasks.remove(&c);
             tasks.mesh_tasks.remove(&c);
+            tasks.mesh_ready.remove(&c);
         }
         // Cancel any in-flight generation tasks that fell out of keep_chunks
         tasks.gen_tasks.retain(|c, _| keep_chunks.contains(c));
@@ -1733,7 +1755,7 @@ fn stream_voxels(
                     s.spawn(move || {
                         out.reserve(batch.len());
                         for (c, local_ov) in batch {
-                            out.push((*c, generate_chunk_local(*c, stamps_ref, local_ov)));
+                            out.push((*c, generate_marked(*c, stamps_ref, local_ov)));
                         }
                     });
                 }
@@ -1773,7 +1795,7 @@ fn stream_voxels(
                         for &c in slice {
                             let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
                             let grass_lod = grass_lod_for(d2, c.y);
-                            let mesh_lod = mesh_lod_for(d2);
+                            let mesh_lod = mesh_lod_for(d2, world_ref.chunks.get(&c).is_some_and(|ch| ch.canopy));
                             let allow_shadow = d2 <= shadow_r2 && c.y >= 0;
                             let always_shadow = d2 <= near_shadow_r2 && c.y >= 0;
                             out.push((
@@ -1907,7 +1929,7 @@ fn stream_voxels(
         }
         let local_overrides = world.local_overrides_for(c);
         let stamps_clone = stamps.clone();
-        let task = pool.spawn(async move { generate_chunk_local(c, &stamps_clone, &local_overrides) });
+        let task = pool.spawn(async move { generate_marked(c, &stamps_clone, &local_overrides) });
         tasks.gen_tasks.insert(c, task);
     }
 
@@ -1927,9 +1949,10 @@ fn stream_voxels(
             for c in urgent.into_iter().take(SYNC_MODIFIED_MESH_BUDGET) {
                 world.dirty_meshes.remove(&c);
                 tasks.mesh_tasks.remove(&c);
+                tasks.mesh_ready.remove(&c);
                 let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
                 let grass_lod = grass_lod_for(d2, c.y);
-                let mesh_lod = mesh_lod_for(d2);
+                let mesh_lod = mesh_lod_for(d2, world.chunks.get(&c).is_some_and(|ch| ch.canopy));
                 let allow_shadow = d2 <= shadow_r2 && c.y >= 0;
                 let always_shadow = d2 <= near_shadow_r2 && c.y >= 0;
                 let missing = world_missing_mask(&world, c);
@@ -1940,38 +1963,50 @@ fn stream_voxels(
     }
 
     // 2b. Poll completed background chunk meshes and upload smoothly under MAX_MESH_UPLOAD_PER_FRAME
-    let mut mesh_done: Vec<(IVec3, u8, u8, u32, ChunkMeshes)> = Vec::new();
+    //     Every task is polled each frame (polling in map order and stopping at the upload budget
+    //     starved whichever tasks sat late in that order, leaving holes for seconds).
     let mesh_keys: Vec<IVec3> = tasks.mesh_tasks.keys().copied().collect();
     for c in mesh_keys {
-        if mesh_done.len() >= MAX_MESH_UPLOAD_PER_FRAME {
-            break;
-        }
         if let Some((_, _, _, task)) = tasks.mesh_tasks.get_mut(&c) {
             if let Some(cm) = future::block_on(poll_once(task)) {
                 if let Some((gl, ml, missing, _)) = tasks.mesh_tasks.remove(&c) {
-                    mesh_done.push((c, gl, ml, missing, cm));
+                    tasks.mesh_ready.insert(c, (gl, ml, missing, cm));
                 }
             }
         }
     }
-    for (c, grass_lod, mesh_lod, missing, cm) in mesh_done {
-        apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, missing, cm);
+    if !tasks.mesh_ready.is_empty() {
+        let mut order: Vec<(bool, i32, IVec3)> = tasks
+            .mesh_ready
+            .keys()
+            .map(|&c| {
+                let shown = world.chunks.get(&c).is_some_and(|ch| ch.meshed);
+                (shown, (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2), c)
+            })
+            .collect();
+        order.sort_unstable_by_key(|&(shown, d2, _)| (shown, d2));
+        for (_, _, c) in order.into_iter().take(MAX_MESH_UPLOAD_PER_FRAME) {
+            if let Some((grass_lod, mesh_lod, missing, cm)) = tasks.mesh_ready.remove(&c) {
+                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, missing, cm);
+            }
+        }
     }
 
     // Spawn new background chunk meshing tasks for remaining dirty chunks (nearest first!)
-    if tasks.mesh_tasks.len() < MAX_INFLIGHT_MESH && !world.dirty_meshes.is_empty() {
+    let mesh_busy = tasks.mesh_tasks.len() + tasks.mesh_ready.len();
+    if mesh_busy < MAX_INFLIGHT_MESH && !world.dirty_meshes.is_empty() {
         let mut dirty: Vec<IVec3> = world
             .dirty_meshes
             .iter()
             .copied()
-            .filter(|c| !tasks.mesh_tasks.contains_key(c))
+            .filter(|c| !tasks.mesh_tasks.contains_key(c) && !tasks.mesh_ready.contains_key(c))
             .collect();
         // Chunks never shown yet come first (they hold the live ring in), then LOD/neighbour remeshes; nearest first.
         dirty.sort_by_key(|c| {
             let shown = world.chunks.get(c).is_some_and(|ch| ch.meshed);
             (shown, (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2))
         });
-        let mut slots = MAX_INFLIGHT_MESH.saturating_sub(tasks.mesh_tasks.len());
+        let mut slots = MAX_INFLIGHT_MESH.saturating_sub(mesh_busy);
         for c in dirty {
             if slots == 0 {
                 break;
@@ -1996,9 +2031,9 @@ fn stream_voxels(
                 grass_lod_for(d2, c.y)
             };
             let mesh_lod = if cur_ch.solid_entity.is_some() {
-                mesh_lod_with_hyst(d2, cur_ch.mesh_lod)
+                mesh_lod_with_hyst(d2, cur_ch.mesh_lod, cur_ch.canopy)
             } else {
-                mesh_lod_for(d2)
+                mesh_lod_for(d2, cur_ch.canopy)
             };
             let allow_shadow = d2 <= shadow_r2 && c.y >= 0;
             let always_shadow = d2 <= near_shadow_r2 && c.y >= 0;
@@ -2106,7 +2141,7 @@ fn stream_voxels(
     for &c in &tasks.awaiting {
         ready_r = ready_r.min(col_dist(c));
     }
-    for &c in world.dirty_meshes.iter().chain(tasks.mesh_tasks.keys()) {
+    for &c in world.dirty_meshes.iter().chain(tasks.mesh_tasks.keys()).chain(tasks.mesh_ready.keys()) {
         if world.chunks.get(&c).is_some_and(|ch| !ch.meshed && ch.non_air > 0) {
             ready_r = ready_r.min(col_dist(c));
         }
