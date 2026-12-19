@@ -436,8 +436,9 @@ pub(crate) fn toggle_menu(
     mut cursor: Single<&mut CursorOptions>,
     mut backdrop: Single<&mut Visibility, With<MenuBackdrop>>,
     mut crosshair: Query<&mut Visibility, (With<Crosshair>, Without<MenuBackdrop>)>,
+    shop: Option<Res<crate::hermit::ShopState>>,
 ) {
-    if inv_open.open || inv_open.consumed_escape || editing.is_some_and(|e| e.0) {
+    if inv_open.open || inv_open.consumed_escape || editing.is_some_and(|e| e.0) || shop.is_some_and(|s| s.open || s.consumed_escape) {
         return;
     }
     if keys.just_pressed(KeyCode::Escape) {

@@ -82,6 +82,7 @@ pub(crate) fn aim(
     voxels: Option<Res<VoxelWorld>>,
     inv: Res<Inventory>,
     piano: Option<Res<crate::piano::PianoState>>,
+    hermit_shop: Option<Res<crate::hermit::ShopState>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut items: Query<(Entity, &WorldItem, &mut Transform), Without<Dropping>>,
     wild_plants: Query<(Entity, &WildPlant)>,
@@ -89,8 +90,9 @@ pub(crate) fn aim(
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
-    if let Some(p) = piano.as_ref().filter(|p| !p.hint.is_empty()) {
-        *aim = Aim { hint: p.hint.clone(), ..default() };
+    let other_hint = piano.as_ref().map(|p| p.hint.as_str()).filter(|h| !h.is_empty()).or(hermit_shop.as_ref().map(|s| s.hint.as_str()).filter(|h| !h.is_empty()));
+    if let Some(h) = other_hint {
+        *aim = Aim { hint: h.to_string(), ..default() };
         for (_, w, mut t) in &mut items {
             t.translation = t.translation.lerp(w.rest.translation, 0.3);
         }
@@ -480,6 +482,7 @@ fn use_hands(
     cursor: Single<&CursorOptions>,
     aim: Res<Aim>,
     piano: Option<Res<crate::piano::PianoState>>,
+    hermit_shop: Option<Res<crate::hermit::ShopState>>,
     mut hands: ResMut<Hands>,
     mut inv: ResMut<Inventory>,
     looks: Option<Res<ItemLooks>>,
@@ -488,6 +491,9 @@ fn use_hands(
     mut shop: (ResMut<crate::deposit::DepositBox>, ResMut<crate::deposit::Purse>),
 ) {
     if piano.as_ref().is_some_and(|p| p.hovered.is_some() || p.near_keybed || p.consumed_click) {
+        return;
+    }
+    if hermit_shop.as_ref().is_some_and(|s| s.open || s.consumed_click || !s.hint.is_empty()) {
         return;
     }
     if cursor.grab_mode == CursorGrabMode::None || hands.busy() {

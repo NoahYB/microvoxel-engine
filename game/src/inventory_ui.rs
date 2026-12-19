@@ -357,7 +357,7 @@ fn art(item: Item) -> Vec<String> {
     }
 }
 
-fn icon_image(item: Item) -> Image {
+pub(crate) fn icon_image(item: Item) -> Image {
     let rows = art(item);
     let mut data = vec![0u8; 16 * 16 * 4];
     for (y, row) in rows.iter().enumerate() {
@@ -762,8 +762,12 @@ pub(crate) fn toggle_inventory(
     voxels: Option<Res<VoxelWorld>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut world_items: Query<&mut WorldItem>,
+    shop: Option<Res<crate::hermit::ShopState>>,
 ) {
     open.consumed_escape = false;
+    if shop.is_some_and(|s| s.open || s.consumed_escape) {
+        return;
+    }
     let in_editor = editing.as_ref().is_some_and(|e| e.0);
     let in_menu = menu_open.as_ref().is_some_and(|m| m.open);
     let want_toggle = keys.any_just_pressed([KeyCode::Tab, KeyCode::KeyI]);

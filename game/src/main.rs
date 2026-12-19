@@ -25,6 +25,7 @@ mod editor;
 mod farm;
 mod forest;
 mod hands;
+mod hermit;
 #[allow(dead_code)]
 mod house;
 mod inventory_ui;
@@ -349,6 +350,7 @@ fn main() {
             inventory_ui::InventoryUiPlugin { interactive: !headless },
             menu::MenuPlugin { interactive: !headless },
             piano::PianoPlugin { interactive: !headless },
+            hermit::HermitPlugin { interactive: !headless },
         ))
         .add_systems(Startup, setup_scene)
         .add_systems(Update, apply_brush)
@@ -357,10 +359,12 @@ fn main() {
             (
                 controls
                     .after(piano::interact_piano)
+                    .after(hermit::interact_hermit)
                     .after(inventory_ui::toggle_inventory)
                     .after(menu::toggle_menu),
                 look_around,
                 walk,
+                hermit::keep_clear,
                 update_hud,
             )
                 .chain()
@@ -544,9 +548,10 @@ fn walk(
     voxels: Option<Res<voxel::VoxelWorld>>,
     inv_open: Res<inventory_ui::InventoryOpen>,
     menu_open: Res<menu::MenuOpen>,
+    shop: Res<hermit::ShopState>,
     player: Single<(&mut Transform, &mut Player)>,
 ) {
-    if inv_open.open || menu_open.open {
+    if inv_open.open || menu_open.open || shop.open {
         return;
     }
     let (mut t, mut player) = player.into_inner();
@@ -589,8 +594,9 @@ fn controls(
     inv_open: Res<inventory_ui::InventoryOpen>,
     menu_open: Res<menu::MenuOpen>,
     piano: Option<Res<piano::PianoState>>,
+    shop: Option<Res<hermit::ShopState>>,
 ) {
-    if inv_open.open || menu_open.open {
+    if inv_open.open || menu_open.open || shop.as_ref().is_some_and(|s| s.open || s.consumed_click) {
         return;
     }
     // in the editor (or while clicking piano keys) the pointer stays free
@@ -608,6 +614,7 @@ fn update_hud(
     cursor: Single<&CursorOptions>,
     inv_open: Res<inventory_ui::InventoryOpen>,
     menu_open: Res<menu::MenuOpen>,
+    shop: Res<hermit::ShopState>,
     diagnostics: Res<Time>,
     mut hud: Single<&mut Text, With<HudText>>,
     mut fps: Local<f32>,
@@ -626,7 +633,7 @@ fn update_hud(
         atmo.render_distance,
         *fps,
     );
-    if cursor.grab_mode == CursorGrabMode::None && !inv_open.open && !menu_open.open {
+    if cursor.grab_mode == CursorGrabMode::None && !inv_open.open && !menu_open.open && !shop.open {
         s += "\nclick to look around (or click piano keys to play)";
     }
     hud.0 = s;
@@ -722,6 +729,8 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "woods_edge".into(), eye: on_ground(72.0, 4.0, EYE), at: on_ground(115.0, 7.5, 3.0) },
         // deep in, on the track under the canopy
         View { name: "woods".into(), eye: on_ground(128.0, 8.4, EYE), at: on_ground(150.0, 0.0, 3.5) },
+        // Bramble the hermit in his bear suit, at his camp by the track
+        View { name: "hermit".into(), eye: on_ground(hermit::HERMIT_AT.x + 1.0, hermit::HERMIT_AT.y + 3.2, 1.55), at: on_ground(hermit::HERMIT_AT.x, hermit::HERMIT_AT.y, 1.05) },
         // the old sword in the moss, from a few steps off
         View { name: "sword".into(), eye: on_ground(forest::SWORD_AT.x - 2.6, forest::SWORD_AT.y + 2.0, EYE), at: on_ground(forest::SWORD_AT.x, forest::SWORD_AT.y, 0.1) },
     ]
