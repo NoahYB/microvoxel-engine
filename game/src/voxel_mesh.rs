@@ -204,6 +204,17 @@ impl ChunkNeighborhood {
         Some(Self { coord, center, neighbors })
     }
 
+    /// Bitmask (`voxel::nb_index`) of neighbours that were unloaded at capture time.
+    pub fn missing_mask(&self) -> u32 {
+        let mut m = 0u32;
+        for (i, n) in self.neighbors.iter().enumerate() {
+            if n.is_none() {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+
     #[inline]
     fn get(&self, lx: usize, ly: usize, lz: usize) -> Voxel {
         self.center[local_idx(lx, ly, lz)]

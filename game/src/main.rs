@@ -275,6 +275,24 @@ pub(crate) const BLOOMS: [f32; 3] = [0.0, 0.12, 0.3];
 #[derive(Resource)]
 struct ShotTarget(Handle<Image>);
 
+/// Bevy gives background (async compute) work only a quarter of the cores by
+/// default. Chunk generation and meshing all run there, so with ~2 threads the
+/// world could not keep up with walking: give it ~40% of cores (3..6 threads).
+fn task_pools() -> TaskPoolPlugin {
+    TaskPoolPlugin {
+        task_pool_options: TaskPoolOptions {
+            async_compute: bevy::app::TaskPoolThreadAssignmentPolicy {
+                min_threads: 3,
+                max_threads: 6,
+                percent: 0.4,
+                on_thread_spawn: None,
+                on_thread_destroy: None,
+            },
+            ..default()
+        },
+    }
+}
+
 fn main() {
     let headless = shots_dir().is_some();
     let mut app = App::new();
@@ -304,6 +322,7 @@ fn main() {
         app.add_plugins((
             DefaultPlugins
                 .set(asset_plugin)
+                .set(task_pools())
                 .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
                 .disable::<WinitPlugin>(),
             ScheduleRunnerPlugin::run_loop(Duration::ZERO),
@@ -312,6 +331,7 @@ fn main() {
         app.add_plugins(
             DefaultPlugins
                 .set(asset_plugin)
+                .set(task_pools())
                 .set(WindowPlugin {
                     primary_window: Some(Window { title: "Farm".into(), ..default() }),
                     ..default()
@@ -805,20 +825,21 @@ fn shots(
             if walk_bench {
                 // Sprint forward ~0.45 m/frame (~54 m over 120 frames, crossing 13 chunk borders & multiple FarHorizon shifts!)
                 let fwd = player.forward().as_vec3().with_y(0.0).normalize_or(Vec3::NEG_X);
-                player.translation += fwd * 0.45;
+                player.translation += fwd * env_or("VILLAGE_BENCH_STEP", 0.45);
                 player.translation.y = terrain::height(player.translation.xz()) + EYE;
             }
         }
-        if state.frame == 135 {
+        let bench_frames = env_or("VILLAGE_BENCH_FRAMES", 120.0) as u32;
+        if state.frame == 15 + bench_frames {
             let secs = state.bench_start.unwrap().elapsed().as_secs_f32();
-            let fps = 120.0 / secs;
+            let fps = bench_frames as f32 / secs;
             state.frame_ms.sort_by(|a, b| a.total_cmp(b));
             let p50 = state.frame_ms[state.frame_ms.len() / 2];
             let p95 = state.frame_ms[(state.frame_ms.len() * 95) / 100];
             let max_ms = state.frame_ms.last().copied().unwrap_or(0.0);
             let tag = if walk_bench { "walk" } else { "steady" };
             info!(
-                "bench {tag}: 120 frames in {:.2}s -> {:.1} FPS ({:.2} ms avg | p50={:.2} ms | p95={:.2} ms | max={:.2} ms)",
+                "bench {tag}: {bench_frames} frames in {:.2}s -> {:.1} FPS ({:.2} ms avg | p50={:.2} ms | p95={:.2} ms | max={:.2} ms)",
                 secs, fps, 1000.0 / fps, p50, p95, max_ms
             );
             exit.write(AppExit::Success);

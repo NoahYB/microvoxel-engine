@@ -69,7 +69,7 @@ use crate::light::Look;
 use crate::paint::CozyShading;
 
 use crate::terrain::{self, CHUNK as FAR_CHUNK, RIVER_HALF, WATER_Y, pcg};
-use crate::voxel::{CHUNK_M, CS, CS_I, Mat, Voxel, VoxelWorld, split_vox, vox_center};
+use crate::voxel::{CHUNK_M, CS, CS_I, Mat, Voxel, VoxelWorld, nb_index, split_vox, vox_center};
 use crate::voxel_mesh::{ChunkMeshes, ChunkNeighborhood, mesh_chunk_lod, mesh_chunk_snapshot};
 use crate::voxel_world::{DistantChunkMeshes, WorldStamps, build_instanced_tree_mesh, distant_voxel_mesh, generate_chunk_local};
 
@@ -92,13 +92,13 @@ const SHADOW_RADIUS_CHUNKS: i32 = 12;
 #[allow(dead_code)]
 const FAR_RADIUS_M: f32 = 420.0;
 /// Max concurrent background chunk generation tasks on `AsyncComputeTaskPool`.
-const MAX_INFLIGHT_GEN: usize = 8;
+const MAX_INFLIGHT_GEN: usize = 16;
 /// Max finished generated chunks integrated per frame on the main thread.
-const MAX_GEN_APPLY_PER_FRAME: usize = 10;
+const MAX_GEN_APPLY_PER_FRAME: usize = 24;
 /// Max concurrent background chunk meshing tasks on `AsyncComputeTaskPool`.
-const MAX_INFLIGHT_MESH: usize = 10;
+const MAX_INFLIGHT_MESH: usize = 16;
 /// Max completed chunk meshes uploaded to the GPU per frame during interactive walking.
-const MAX_MESH_UPLOAD_PER_FRAME: usize = 6;
+const MAX_MESH_UPLOAD_PER_FRAME: usize = 8;
 /// Max player-modified / cellular-sim chunks remeshed immediately per frame (for instant dig feedback).
 const SYNC_MODIFIED_MESH_BUDGET: usize = 4;
 /// Max concurrent background `FarHorizon` chunk rebuild tasks on `AsyncComputeTaskPool`.
@@ -134,8 +134,7 @@ struct DistantTreeProxy {
 
 #[derive(Resource, Default)]
 struct DistantTreesSync {
-    last_center: Option<IVec2>,
-    last_r: i32,
+    last_ring: Option<LiveRing>,
     last_far_m: f32,
 }
 
@@ -204,7 +203,10 @@ struct PendingFarJob {
 #[derive(Resource, Default)]
 struct AsyncStreamTasks {
     gen_tasks: HashMap<IVec3, Task<crate::voxel::Chunk>>,
-    mesh_tasks: HashMap<IVec3, (u8, u8, Task<ChunkMeshes>)>,
+    mesh_tasks: HashMap<IVec3, (u8, u8, u32, Task<ChunkMeshes>)>,
+    /// Wanted chunks not yet generated (queued or in flight). Chunks next to one of
+    /// these wait to mesh, so their borders are built against real neighbour data.
+    awaiting: HashSet<IVec3>,
     far_queue: Vec<PendingFarJob>,
     far_tasks: HashMap<IVec2, (f32, Task<DistantChunkMeshes>)>,
 }
@@ -213,6 +215,7 @@ impl AsyncStreamTasks {
     fn clear(&mut self) {
         self.gen_tasks.clear();
         self.mesh_tasks.clear();
+        self.awaiting.clear();
         self.far_queue.clear();
         self.far_tasks.clear();
     }
@@ -222,6 +225,64 @@ impl AsyncStreamTasks {
             && self.mesh_tasks.is_empty()
             && self.far_queue.is_empty()
             && self.far_tasks.is_empty()
+    }
+}
+
+/// The disc around the streamer where live chunks are drawn and the `FarHorizon`
+/// (and distant tree proxies) are cut away. Its radius shrinks to the edge of what
+/// is actually meshed while streaming catches up, so the horizon fills in instead
+/// of leaving holes.
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
+pub struct LiveRing {
+    pub center: Vec2,
+    pub radius: f32,
+}
+
+#[inline]
+fn nb_offsets() -> impl Iterator<Item = IVec3> {
+    (0..27).filter(|&i| i != 13).map(|i| IVec3::new(i % 3 - 1, i / 9 - 1, (i / 3) % 3 - 1))
+}
+
+/// Bitmask (`nb_index`) of the 26 neighbours of `c` that are not loaded.
+fn world_missing_mask(world: &VoxelWorld, c: IVec3) -> u32 {
+    let mut m = 0;
+    for d in nb_offsets() {
+        if !world.chunks.contains_key(&(c + d)) {
+            m |= 1 << nb_index(d);
+        }
+    }
+    m
+}
+
+/// Chunk `c` just became present: remesh already-meshed neighbours that were built without it.
+fn on_chunk_arrived(world: &mut VoxelWorld, c: IVec3) {
+    for d in nb_offsets() {
+        let a = c + d;
+        if let Some(ach) = world.chunks.get(&a) {
+            if ach.meshed && ach.non_air > 0 && ach.mesh_missing_nb & (1 << nb_index(-d)) != 0 {
+                world.dirty_meshes.insert(a);
+            }
+        }
+    }
+}
+
+#[inline]
+fn neighbours_awaited(awaiting: &HashSet<IVec3>, c: IVec3) -> bool {
+    !awaiting.is_empty() && nb_offsets().any(|d| awaiting.contains(&(c + d)))
+}
+
+fn apply_ring(far_mats: &mut Assets<FarCutoutMat>, mats: &VoxelMaterials, ring: LiveRing) {
+    let r2 = ring.radius * ring.radius;
+    let ring_solid = Vec4::new(ring.center.x, ring.center.y, r2, 1.0);
+    let ring_water = Vec4::new(ring.center.x, ring.center.y, r2, 0.0);
+    if let Some(mut m) = far_mats.get_mut(&mats.far_solid) {
+        m.extension.ring = ring_solid;
+    }
+    if let Some(mut m) = far_mats.get_mut(&mats.far_forest_solid) {
+        m.extension.ring = ring_solid;
+    }
+    if let Some(mut m) = far_mats.get_mut(&mats.far_water) {
+        m.extension.ring = ring_water;
     }
 }
 
@@ -1006,24 +1067,30 @@ fn setup_distant_trees(
 fn sync_distant_trees(
     mut commands: Commands,
     world: Res<VoxelWorld>,
+    live_ring: Res<LiveRing>,
     atmo: Res<crate::light::AtmosphereSettings>,
     mut sync: ResMut<DistantTreesSync>,
     mats: Option<Res<VoxelMaterials>>,
     mut trees: Query<(Entity, &mut DistantTreeProxy, &mut Mesh3d, &mut Visibility)>,
 ) {
     let Some(mats) = mats else { return };
-    let Some(center_col) = world.stream_center else { return };
-    let r = atmo.stream_radius_chunks();
-    let far_m = atmo.far_radius_m();
-    if sync.last_center == Some(center_col) && sync.last_r == r && (sync.last_far_m - far_m).abs() < 0.5 {
+    if world.stream_center.is_none() {
         return;
     }
-    sync.last_center = Some(center_col);
-    sync.last_r = r;
+    let ring = *live_ring;
+    let far_m = atmo.far_radius_m();
+    let unchanged = sync
+        .last_ring
+        .is_some_and(|l| l.center == ring.center && (l.radius - ring.radius).abs() < 1.0);
+    if unchanged && (sync.last_far_m - far_m).abs() < 0.5 {
+        return;
+    }
+    sync.last_ring = Some(ring);
     sync.last_far_m = far_m;
 
-    let skip_radius = (r as f32 - 0.1) * CHUNK_M;
-    let skip_center = (center_col.as_vec2() + 0.5) * CHUNK_M;
+    // Hide proxies only where live chunks are actually meshed (the live ring).
+    let skip_radius = ring.radius;
+    let skip_center = ring.center;
     let hide_inner_r2 = (skip_radius - 6.0).max(0.0).powi(2);
     let seam_outer_r2 = (skip_radius + 14.0).powi(2);
     let near_tier_r2 = 165.0_f32 * 165.0_f32;
@@ -1176,10 +1243,17 @@ fn apply_chunk_meshes(
     c: IVec3,
     grass_lod: u8,
     mesh_lod: u8,
+    missing: u32,
     cm: ChunkMeshes,
 ) {
+    // A neighbour that was missing when this mesh was captured may have arrived since.
+    if missing != 0 && missing & !world_missing_mask(world, c) != 0 {
+        world.dirty_meshes.insert(c);
+    }
     let Some(ch) = world.chunks.get_mut(&c) else { return };
     let cast_shadow = cm.casts_shadow;
+    ch.meshed = true;
+    ch.mesh_missing_nb = missing;
     ch.dirty_mesh = false;
     ch.urgent_mesh = false;
     ch.grass_lod = grass_lod;
@@ -1455,6 +1529,7 @@ fn stream_voxels(
     mut meshes: ResMut<Assets<Mesh>>,
     mut far_mats: ResMut<Assets<FarCutoutMat>>,
     mats: Option<Res<VoxelMaterials>>,
+    mut live_ring: ResMut<LiveRing>,
     streamer: Single<&Transform, With<terrain::Streamer>>,
 ) {
     let Some(mats) = mats else { return };
@@ -1470,8 +1545,12 @@ fn stream_voxels(
     let center_changed = world.stream_center != Some(center_col) || settings_changed;
     let do_flush = flush.flush_all || world.stream_center.is_none();
 
+    let skip_radius = (r as f32 - 0.1) * CHUNK_M;
+    let skip_center = (center_col.as_vec2() + 0.5) * CHUNK_M;
+
     // Fast path: when stationary and all streaming/meshing/async work is caught up, do zero work!
-    if !center_changed && !do_flush && world.pending_gen.is_empty() && world.dirty_meshes.is_empty() && tasks.is_idle() {
+    let ring_open = live_ring.center == skip_center && live_ring.radius >= skip_radius - 0.01;
+    if !center_changed && !do_flush && ring_open && world.pending_gen.is_empty() && world.dirty_meshes.is_empty() && tasks.is_idle() {
         return;
     }
 
@@ -1484,21 +1563,8 @@ fn stream_voxels(
     let near_shadow_r2 = near_shadow_r * near_shadow_r + near_shadow_r;
     let near_shadow_r2_out = (near_shadow_r + 1) * (near_shadow_r + 1) + (near_shadow_r + 1);
 
-    // Update GPU cutout ring uniform whenever live stream center moves (0.0001 ms, zero FarHorizon rebuilds!)
-    let skip_radius = (r as f32 - 0.1) * CHUNK_M;
-    let skip_center = (center_col.as_vec2() + 0.5) * CHUNK_M;
+    // The GPU cutout ring itself is set at the end of this system (see `LiveRing`).
     if center_changed || do_flush {
-        let ring_solid = Vec4::new(skip_center.x, skip_center.y, skip_radius * skip_radius, 1.0);
-        let ring_water = Vec4::new(skip_center.x, skip_center.y, skip_radius * skip_radius, 0.0);
-        if let Some(mut m) = far_mats.get_mut(&mats.far_solid) {
-            m.extension.ring = ring_solid;
-        }
-        if let Some(mut m) = far_mats.get_mut(&mats.far_forest_solid) {
-            m.extension.ring = ring_solid;
-        }
-        if let Some(mut m) = far_mats.get_mut(&mats.far_water) {
-            m.extension.ring = ring_water;
-        }
         // Only the ~9 FarHorizon chunks intersecting the 60 m live ring need the GPU discard shader;
         // the other ~165 outer chunks use SoftVoxelMat (no discard) for full TBDR Early-Z / HSR!
         for (&fc, entry) in &mut far.chunks {
@@ -1547,7 +1613,7 @@ fn stream_voxels(
 
         let mut keep_chunks: HashSet<IVec3> = HashSet::new();
         let mut missing: std::collections::VecDeque<IVec3> = std::collections::VecDeque::new();
-        for &(d2, col) in &wanted_cols {
+        for &(_, col) in &wanted_cols {
             let (y0, y1) = *world.col_ranges.entry(col).or_insert_with(|| stamps.column_y_range(col.x, col.y));
             for cy in y0..=y1 {
                 let c = IVec3::new(col.x, cy, col.y);
@@ -1558,17 +1624,8 @@ fn stream_voxels(
                         world.chunks.insert(c, ch);
                         if has_content {
                             world.dirty_meshes.insert(c);
-                            if d2 <= 64 {
-                                for off in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
-                                    let nc = c + off;
-                                    if let Some(nch) = world.chunks.get(&nc) {
-                                        if nch.non_air > 0 && (nch.solid_entity.is_some() || nch.water_entity.is_some()) {
-                                            world.dirty_meshes.insert(nc);
-                                        }
-                                    }
-                                }
-                            }
                         }
+                        on_chunk_arrived(&mut world, c);
                     } else {
                         missing.push_back(c);
                     }
@@ -1643,6 +1700,8 @@ fn stream_voxels(
         }
         // Cancel any in-flight generation tasks that fell out of keep_chunks
         tasks.gen_tasks.retain(|c, _| keep_chunks.contains(c));
+        let awaiting: HashSet<IVec3> = world.pending_gen.iter().copied().chain(tasks.gen_tasks.keys().copied()).collect();
+        tasks.awaiting = awaiting;
         for c in lod_toggles {
             world.dirty_meshes.insert(c);
         }
@@ -1728,7 +1787,8 @@ fn stream_voxels(
                 }
             });
             for (c, grass_lod, mesh_lod, cm) in results.into_iter().flatten() {
-                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, cm);
+                let missing = world_missing_mask(&world, c);
+                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, missing, cm);
             }
         }
 
@@ -1798,6 +1858,9 @@ fn stream_voxels(
             }
         }
 
+        tasks.awaiting.clear();
+        *live_ring = LiveRing { center: skip_center, radius: skip_radius };
+        apply_ring(&mut far_mats, &mats, *live_ring);
         world.stream_center = Some(center_col);
         flush.flush_all = false;
         return;
@@ -1823,21 +1886,11 @@ fn stream_voxels(
     for (c, ch) in gen_done {
         let has_content = ch.non_air > 0;
         world.chunks.insert(c, ch);
+        tasks.awaiting.remove(&c);
         if has_content {
             world.dirty_meshes.insert(c);
-            let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
-            // Only re-mesh already-rendered inner neighbors (inside ~32 m) where cross-chunk detail/stamps matter
-            if d2 <= 64 {
-                for off in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
-                    let nc = c + off;
-                    if let Some(nch) = world.chunks.get(&nc) {
-                        if nch.non_air > 0 && (nch.solid_entity.is_some() || nch.water_entity.is_some()) {
-                            world.dirty_meshes.insert(nc);
-                        }
-                    }
-                }
-            }
         }
+        on_chunk_arrived(&mut world, c);
     }
 
     // Spawn new background chunk generation tasks up to MAX_INFLIGHT_GEN
@@ -1845,7 +1898,11 @@ fn stream_voxels(
         let Some(c) = world.pending_gen.pop_front() else {
             break;
         };
-        if world.chunks.contains_key(&c) || tasks.gen_tasks.contains_key(&c) {
+        if world.chunks.contains_key(&c) {
+            tasks.awaiting.remove(&c);
+            continue;
+        }
+        if tasks.gen_tasks.contains_key(&c) {
             continue;
         }
         let local_overrides = world.local_overrides_for(c);
@@ -1875,29 +1932,30 @@ fn stream_voxels(
                 let mesh_lod = mesh_lod_for(d2);
                 let allow_shadow = d2 <= shadow_r2 && c.y >= 0;
                 let always_shadow = d2 <= near_shadow_r2 && c.y >= 0;
+                let missing = world_missing_mask(&world, c);
                 let cm = mesh_chunk_lod(&world, c, grass_lod, mesh_lod, allow_shadow, always_shadow);
-                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, cm);
+                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, missing, cm);
             }
         }
     }
 
     // 2b. Poll completed background chunk meshes and upload smoothly under MAX_MESH_UPLOAD_PER_FRAME
-    let mut mesh_done: Vec<(IVec3, u8, u8, ChunkMeshes)> = Vec::new();
+    let mut mesh_done: Vec<(IVec3, u8, u8, u32, ChunkMeshes)> = Vec::new();
     let mesh_keys: Vec<IVec3> = tasks.mesh_tasks.keys().copied().collect();
     for c in mesh_keys {
         if mesh_done.len() >= MAX_MESH_UPLOAD_PER_FRAME {
             break;
         }
-        if let Some((_, _, task)) = tasks.mesh_tasks.get_mut(&c) {
+        if let Some((_, _, _, task)) = tasks.mesh_tasks.get_mut(&c) {
             if let Some(cm) = future::block_on(poll_once(task)) {
-                if let Some((gl, ml, _)) = tasks.mesh_tasks.remove(&c) {
-                    mesh_done.push((c, gl, ml, cm));
+                if let Some((gl, ml, missing, _)) = tasks.mesh_tasks.remove(&c) {
+                    mesh_done.push((c, gl, ml, missing, cm));
                 }
             }
         }
     }
-    for (c, grass_lod, mesh_lod, cm) in mesh_done {
-        apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, cm);
+    for (c, grass_lod, mesh_lod, missing, cm) in mesh_done {
+        apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, grass_lod, mesh_lod, missing, cm);
     }
 
     // Spawn new background chunk meshing tasks for remaining dirty chunks (nearest first!)
@@ -1908,15 +1966,28 @@ fn stream_voxels(
             .copied()
             .filter(|c| !tasks.mesh_tasks.contains_key(c))
             .collect();
-        dirty.sort_by_key(|c| (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2));
-        let slots = MAX_INFLIGHT_MESH.saturating_sub(tasks.mesh_tasks.len());
-        for c in dirty.into_iter().take(slots) {
+        // Chunks never shown yet come first (they hold the live ring in), then LOD/neighbour remeshes; nearest first.
+        dirty.sort_by_key(|c| {
+            let shown = world.chunks.get(c).is_some_and(|ch| ch.meshed);
+            (shown, (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2))
+        });
+        let mut slots = MAX_INFLIGHT_MESH.saturating_sub(tasks.mesh_tasks.len());
+        for c in dirty {
+            if slots == 0 {
+                break;
+            }
+            // Wait until every neighbour that is going to load has loaded, so borders mesh once and correctly.
+            if neighbours_awaited(&tasks.awaiting, c) {
+                continue;
+            }
             world.dirty_meshes.remove(&c);
             let Some(nb) = ChunkNeighborhood::capture(&world, c) else {
                 // Chunk is empty or unloaded: clear any leftover meshes
-                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, 0, 0, ChunkMeshes::default());
+                apply_chunk_meshes(&mut commands, &mut meshes, &mats, &mut world, c, 0, 0, 0, ChunkMeshes::default());
                 continue;
             };
+            slots -= 1;
+            let missing = nb.missing_mask();
             let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
             let cur_ch = &world.chunks[&c];
             let grass_lod = if cur_ch.solid_entity.is_some() {
@@ -1934,7 +2005,7 @@ fn stream_voxels(
             let task = pool.spawn(async move {
                 mesh_chunk_snapshot(&nb, grass_lod, mesh_lod, allow_shadow, always_shadow)
             });
-            tasks.mesh_tasks.insert(c, (grass_lod, mesh_lod, task));
+            tasks.mesh_tasks.insert(c, (grass_lod, mesh_lod, missing, task));
         }
     }
 
@@ -2025,12 +2096,33 @@ fn stream_voxels(
         tasks.far_tasks.insert(job.fc, (job.step, task));
     }
 
+    // Shrink the cutout ring to the edge of what is actually meshed, so the FarHorizon
+    // shows through (instead of sky) wherever live chunks have not arrived yet.
+    let col_dist = |c: IVec3| {
+        let lo = Vec2::new(c.x as f32, c.z as f32) * CHUNK_M;
+        skip_center.clamp(lo, lo + CHUNK_M).distance(skip_center)
+    };
+    let mut ready_r = skip_radius;
+    for &c in &tasks.awaiting {
+        ready_r = ready_r.min(col_dist(c));
+    }
+    for &c in world.dirty_meshes.iter().chain(tasks.mesh_tasks.keys()) {
+        if world.chunks.get(&c).is_some_and(|ch| !ch.meshed && ch.non_air > 0) {
+            ready_r = ready_r.min(col_dist(c));
+        }
+    }
+    let ring = LiveRing { center: skip_center, radius: ready_r };
+    if live_ring.center != ring.center || (live_ring.radius - ring.radius).abs() > 0.25 || (ring.radius == skip_radius && live_ring.radius != skip_radius) {
+        *live_ring = ring;
+        apply_ring(&mut far_mats, &mats, ring);
+    }
+
     if do_profile {
         let ms = t_start.elapsed().as_secs_f32() * 1000.0;
         if ms > 1.5 || far_uploaded > 0 {
             info!(
-                "stream_voxels: {:.2}ms | center_ch={} moved_far={} | gen_in={} mesh_in={} far_in={} far_up={} | dirty={} pend={}",
-                ms, center_changed, moved_far, tasks.gen_tasks.len(), tasks.mesh_tasks.len(), tasks.far_tasks.len(), far_uploaded, world.dirty_meshes.len(), world.pending_gen.len()
+                "stream_voxels: {:.2}ms | center_ch={} moved_far={} | gen_in={} mesh_in={} far_in={} far_up={} | dirty={} pend={} | ring={:.1}/{:.1}m",
+                ms, center_changed, moved_far, tasks.gen_tasks.len(), tasks.mesh_tasks.len(), tasks.far_tasks.len(), far_uploaded, world.dirty_meshes.len(), world.pending_gen.len(), live_ring.radius, skip_radius
             );
         }
     }
@@ -2088,6 +2180,7 @@ impl Plugin for VoxelPlugin {
             .init_resource::<FlushVoxels>()
             .init_resource::<SimTimer>()
             .init_resource::<DistantTreesSync>()
+            .init_resource::<LiveRing>()
             .add_systems(Startup, setup_voxel_assets)
             .add_systems(PostStartup, setup_distant_trees)
             .add_systems(Update, (tick_sim, sync_soft_voxel_lighting))

@@ -341,6 +341,17 @@ pub struct Chunk {
     pub solid_tris: u32,
     pub grass_tris: u32,
     pub water_tris: u32,
+    /// True once a mesh has been applied for this chunk (even an empty one).
+    pub meshed: bool,
+    /// Bitmask over the 3×3×3 neighbourhood (`nb_index`) of neighbours that were not
+    /// loaded when the current mesh was built, so their arrival can trigger a remesh.
+    pub mesh_missing_nb: u32,
+}
+
+/// Index of neighbour offset `d` (each axis in -1..=1) within a 3×3×3 neighbourhood.
+#[inline]
+pub const fn nb_index(d: IVec3) -> usize {
+    (((d.y + 1) * 3 + (d.z + 1)) * 3 + (d.x + 1)) as usize
 }
 
 impl Chunk {
@@ -365,6 +376,8 @@ impl Chunk {
             solid_tris: 0,
             grass_tris: 0,
             water_tris: 0,
+            meshed: false,
+            mesh_missing_nb: 0,
         }
     }
 
@@ -389,6 +402,8 @@ impl Chunk {
             solid_tris: 0,
             grass_tris: 0,
             water_tris: 0,
+            meshed: false,
+            mesh_missing_nb: 0,
         }
     }
 
