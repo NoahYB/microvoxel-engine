@@ -143,7 +143,6 @@ fn setup_wildlife(
         // Monarch vibrant orange
         materials.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.48, 0.08),
-            emissive: LinearRgba::new(0.32, 0.12, 0.01, 1.0),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
@@ -151,7 +150,6 @@ fn setup_wildlife(
         // Morpho electric azure blue
         materials.add(StandardMaterial {
             base_color: Color::srgb(0.16, 0.56, 1.0),
-            emissive: LinearRgba::new(0.05, 0.22, 0.45, 1.0),
             cull_mode: None,
             perceptual_roughness: 0.5,
             ..default()
@@ -159,23 +157,20 @@ fn setup_wildlife(
         // Brimstone sunlit yellow
         materials.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.90, 0.16),
-            emissive: LinearRgba::new(0.32, 0.28, 0.02, 1.0),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
         }),
-        // Swallowtail rose-magenta
+        // Cabbage white
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.98, 0.28, 0.64),
-            emissive: LinearRgba::new(0.32, 0.06, 0.18, 1.0),
+            base_color: Color::srgb(0.98, 0.95, 0.86),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
         }),
-        // Lilac-violet fritillary
+        // Small copper
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.72, 0.42, 1.0),
-            emissive: LinearRgba::new(0.20, 0.10, 0.36, 1.0),
+            base_color: Color::srgb(1.0, 0.62, 0.22),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
@@ -202,7 +197,7 @@ fn setup_wildlife(
         Vec2::new(14.0, 18.0),
     ];
 
-    for i in 0..36u32 {
+    for i in 0..14u32 {
         let s = i.wrapping_mul(53).wrapping_add(901);
         let base = butterfly_homes[(i as usize) % butterfly_homes.len()];
         let home = base + Vec2::new((hash01(s) - 0.5) * 7.0, (hash01(s + 1) - 0.5) * 7.0);
@@ -265,17 +260,21 @@ fn setup_wildlife(
         }),
     ];
 
-    for i in 0..16u32 {
+    // One loose flock wheeling over the valley together, rather than lone birds
+    // scattered everywhere: a single thing to look up and follow.
+    for i in 0..13u32 {
         let s = i.wrapping_mul(71).wrapping_add(1401);
-        let center = Vec2::new((hash01(s) - 0.5) * 55.0 - 8.0, (hash01(s + 1) - 0.5) * 70.0 + 10.0);
-        let rx = 18.0 + 28.0 * hash01(s + 2);
-        let rz = 16.0 + 26.0 * hash01(s + 3);
-        let altitude = 13.0 + 16.0 * hash01(s + 4);
-        let speed = 0.14 + 0.10 * hash01(s + 5);
-        let phase = hash01(s + 6) * TAU;
-        let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let rank = i.div_ceil(2) as f32;
+        let wing = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let center = Vec2::new(-10.0, 12.0);
+        let rx = 46.0 + wing * rank * 1.5 + hash01(s + 2);
+        let rz = 38.0 + wing * rank * 1.5 + hash01(s + 3);
+        let altitude = 19.0 + 1.6 * hash01(s + 4);
+        let speed = 0.13;
+        let phase = 2.2 - rank * 0.035 - 0.012 * hash01(s + 6);
+        let dir = 1.0;
         let flap_rate = 5.5 + 2.5 * hash01(s + 7);
-        let mat = bird_mats[(i as usize) % bird_mats.len()].clone();
+        let mat = bird_mats[(i as usize) % 2].clone();
 
         commands
             .spawn((

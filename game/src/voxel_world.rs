@@ -99,7 +99,7 @@ fn meadow_colour(p: Vec2) -> Vec3 {
 fn turf_patches(p: Vec2) -> (f32, f32, f32) {
     let clover = smoothstep(0.22, 0.42, fbm(p / 2.8 + Vec2::new(5.3, -11.7), 2, 81));
     let straw = smoothstep(0.12, 0.42, fbm(p / 4.5 + Vec2::new(-21.0, 4.4), 2, 82)) * (1.0 - clover);
-    let bare = smoothstep(0.50, 0.62, fbm(p / 2.2 + Vec2::new(13.9, 27.1), 2, 83)) * (1.0 - clover);
+    let bare = smoothstep(0.64, 0.74, fbm(p / 2.2 + Vec2::new(13.9, 27.1), 2, 83)) * (1.0 - clover);
     (clover, straw, bare)
 }
 
@@ -391,13 +391,17 @@ fn fieldstone_voxel(v: IVec3, w: Vec3, north_face: bool) -> Voxel {
         Vec3::new(0.51, 0.43, 0.34) // warm ironstone
     };
 
+    // keep the stones one family, so the wall reads as a wall first
+    c = c.lerp(Vec3::new(0.57, 0.51, 0.42), 0.5);
+
     // Subtle mortar crease at bottom of every 2-voxel course & block joints
     let is_mortar_y = v.y.rem_euclid(2) == 0 && fine < 0.35;
     let is_mortar_u = (v.x + v.z + stagger).rem_euclid(4) == 0 && fine < 0.42;
     if is_mortar_y || is_mortar_u {
-        c = Vec3::new(0.44, 0.41, 0.36) * (0.90 + 0.14 * fine);
+        c = Vec3::new(0.46, 0.42, 0.36);
     } else {
-        c *= 0.88 + 0.22 * fine;
+        // whole tones only: the mesher rounds each channel by itself, so fine
+        // grain here comes out as pink and green blotches
     }
 
     // Damp moss along lower ~0.55 m courses (stronger on damp north wall)
@@ -462,12 +466,13 @@ fn rusty_tin_voxel(v: IVec3, w: Vec3) -> Voxel {
     let sheet_tone = hash2(IVec2::new(sheet, v.z.signum()), 121);
     let streak = fbm(Vec2::new(w.x * 2.2, w.z * 0.45), 3, 122) * 0.5 + 0.5;
     let fine = hash3(v, 123);
-    let rust = smoothstep(0.32, 0.72, streak + 0.28 * sheet_tone - 0.15);
+    // in four clear steps, so the rust runs in streaks instead of speckling
+    let rust = (smoothstep(0.32, 0.72, streak + 0.28 * sheet_tone - 0.15) * 3.0).round() / 3.0;
 
-    let galv = Vec3::new(0.42, 0.45, 0.47) * (0.88 + 0.24 * sheet_tone);
+    let galv = Vec3::new(0.46, 0.47, 0.47);
     let iron_orange = Vec3::new(0.68, 0.33, 0.13);
     let deep_rust = Vec3::new(0.41, 0.19, 0.09);
-    let rust_col = deep_rust.lerp(iron_orange, (fine * 0.7 + streak * 0.3).clamp(0.0, 1.0));
+    let rust_col = deep_rust.lerp(iron_orange, (((fine * 0.1 + streak * 0.8) * 3.0).round() / 3.0).clamp(0.0, 1.0));
     let mut c = galv.lerp(rust_col, rust);
     // Subtle ridge/rib highlight along standing seam every 4 voxels
     if v.x.rem_euclid(4) == 0 {
@@ -1165,12 +1170,15 @@ fn stamp_painted_fences(buf: &mut StampBuf, geo: &farm::Geo) {
             // Subtle peeling paint / weathering matching weathered.wesl kind 4
             let peel = vnoise(Vec2::new(p.x + p.z * 0.71, p.y * 2.0) * 3.0, 97);
             if peel > 0.34 {
-                lin = lin.lerp(srgb(0.46, 0.42, 0.35), 0.75);
+                lin = lin.lerp(srgb(0.46, 0.42, 0.35), 0.35);
             }
             let damp = 1.0 - smoothstep(0.0, 0.45, p.y - terrain::height(p.xz()));
             if damp > 0.1 {
                 lin = lin.lerp(lin * Vec3::new(0.62, 0.72, 0.46), damp * 0.65);
             }
+            // old white paint in a few warm tones
+            let tone = (lin.dot(Vec3::new(0.30, 0.59, 0.11)).max(0.0).sqrt() * 7.0).round() / 7.0;
+            let lin = Vec3::new(1.0, 0.955, 0.86) * (tone * tone);
             buf.set(vx, Voxel::from_linear(Mat::PaintedWood, lin));
         });
     }
@@ -1629,7 +1637,7 @@ fn stamp_world_details(buf: &mut StampBuf) {
                     if d <= 1.0 + lump {
                         let n = hash3(v, seed + 13);
                         // Bright blossom clusters on the outer sunlit shell
-                        let is_bloom = d > 0.68 && q.y > -0.25 && n > 0.74;
+                        let is_bloom = d > 0.68 && q.y > -0.25 && vnoise3(w * 2.6, seed + 41) > 0.22 && n > 0.30;
                         let vox = if is_bloom {
                             let b_jit = 0.90 + 0.18 * hash3(v, seed + 29);
                             Voxel::from_srgb_f32(
@@ -1945,13 +1953,14 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                     let dx = (heights[gz * GRID + (gx + 1)] - heights[gz * GRID + (gx - 1)]) / (2.0 * VOX);
                     let dz = (heights[(gz + 1) * GRID + gx] - heights[(gz - 1) * GRID + gx]) / (2.0 * VOX);
                     let slope = (dx * dx + dz * dz).sqrt();
-                    (worn, tb, ts, mc, 0.90 + 0.20 * dab, slope)
+                    (worn, tb, ts, mc, 0.98 + 0.04 * dab, slope)
                 } else if y1 >= top_vy - 2 {
                     let (tb, _) = if near_trees.is_empty() { (0.0, 0.0) } else { tree_bare_and_shade(p, &near_trees) };
                     (0.0, tb, 0.0, Vec3::ZERO, 1.0, 0.0)
                 } else {
                     (0.0, 0.0, 0.0, Vec3::ZERO, 1.0, 0.0)
                 };
+                let grain = (0.5 + 0.75 * vnoise(p / 0.8, 204)).clamp(0.0, 1.0);
                 let house_clear = !house::under_house(p);
                 let fd = if needs_surface { forest::depth(p) } else { 0.0 };
                 let by_sword = fd > 0.0 && p.distance_squared(forest::SWORD_AT) < 1.4 * 1.4;
@@ -1960,7 +1969,9 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                 for ly in 0..=ly_end {
                     let vy = y0 + ly as i32;
                     let v = IVec3::new(vx, vy, vz);
-                    let n = hash3(v, 202);
+                    // mostly a smooth patch, with only a breath of per-voxel grain, so earth,
+                    // sand and stone read as calm masses rather than confetti
+                    let n = (grain * 0.85 + 0.15 * hash3(v, 202)).clamp(0.0, 1.0);
 
                     let vox = if vy <= top_vy - 6 {
                         Voxel::from_srgb_f32(Mat::Stone, 0.35 + 0.08 * n, 0.33 + 0.07 * n, 0.31 + 0.07 * n)
@@ -2161,8 +2172,9 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                 Voxel::from_srgb_f32(Mat::GrassBlade, 0.18, 0.54, 0.16)
                             } else {
                                 // 8 vivid Monet wildflower colours, coherent per bouquet drift with occasional accents
-                                let drift_cell = IVec2::new(vx.div_euclid(10), vz.div_euclid(10));
-                                let kind = if hash2(IVec2::new(vx, vz), 506) < 0.82 {
+                                let bed = p / 6.5 + Vec2::new(vnoise(p / 2.6, 511), vnoise(p / 2.6, 512)) * 0.45;
+                                let drift_cell = bed.floor().as_ivec2();
+                                let kind = if hash2(IVec2::new(vx, vz), 506) < 0.95 {
                                     hash2(drift_cell, 504)
                                 } else {
                                     hash2(IVec2::new(vx, vz), 507)
@@ -2192,7 +2204,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                     (fb * v_jit).min(1.0),
                                 )
                             }
-                        } else if dy == 1 && bare > 0.55 && a_roll < 0.06 {
+                        } else if dy == 1 && bare > 0.55 && a_roll < 0.02 {
                             // a pebble on the bare earth
                             Voxel::from_srgb_f32(Mat::Stone, 0.50 + 0.10 * n, 0.47 + 0.09 * n, 0.42 + 0.08 * n)
                         } else if dy == 1 && mown > 0.5 && a_roll < 0.006 {
@@ -2206,7 +2218,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                 Voxel::from_srgb_f32(Mat::Wildflower, 0.95, 0.96, 0.90)
                             }
                         } else if dy >= 1 && dy <= tuft_top && g_roll < tuft_chance {
-                            let tint = 0.94 + 0.22 * hash2(IVec2::new(vx, vz), 503);
+                            let tint = 1.02 + 0.06 * hash2(IVec2::new(vx, vz), 503);
                             let mut tip_col = (mc * tint).lerp(srgb(0.56, 0.80, 0.20), 0.18 + 0.16 * bank);
                             if clover > 0.3 {
                                 // low, dark, blue-green clover leaves

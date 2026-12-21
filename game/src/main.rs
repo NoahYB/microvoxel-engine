@@ -30,6 +30,7 @@ mod hermit;
 mod house;
 mod inventory_ui;
 mod items;
+mod life;
 mod light;
 #[allow(dead_code)]
 mod map;
@@ -339,7 +340,7 @@ fn main() {
                 }),
         );
     }
-    app.add_plugins((light::LightPlugin, paint::PaintPlugin, dream::DreamPlugin, voxel_sim::VoxelPlugin { demo: headless }, wildlife::WildlifePlugin, forest::ForestPlugin))
+    app.add_plugins((light::LightPlugin, paint::PaintPlugin, dream::DreamPlugin, voxel_sim::VoxelPlugin { demo: headless }, (wildlife::WildlifePlugin, life::LifePlugin), forest::ForestPlugin))
         .init_resource::<editor::Editing>()
         .add_plugins((
             crops::CropsPlugin { demo: headless },
@@ -717,6 +718,14 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "river".into(), eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
         // the hand-dug micro-voxel irrigation trench feeding from the river into the yard
         View { name: "trench".into(), eye: on_ground(-14.2, -1.6, 2.7), at: on_ground(-25.0, -3.9, -0.6) },
+        // the open meadow, for the wind and the cloud shadows
+        View { name: "meadow".into(), eye: on_ground(6.0, 14.0, 3.2), at: on_ground(40.0, 34.0, 0.0) },
+        // the hen and her ducklings on the river
+        View { name: "ducks".into(), eye: on_ground(-25.0, 22.0, 1.4), at: on_ground(-31.0, 18.0, -0.8) },
+        // rabbits grazing on the lawn
+        View { name: "rabbits".into(), eye: on_ground(-3.6, 2.4, 1.3), at: on_ground(-10.5, 5.0, 0.2) },
+        // robins along the fence
+        View { name: "robins".into(), eye: on_ground(7.4, -1.0, EYE), at: on_ground(2.0, -4.0, 1.5) },
         // the old oak, over the back fence
         View { name: "oak".into(), eye: on_ground(9.0, 3.0, EYE), at: on_ground(-5.0, 27.0, 7.0) },
         // the old oak against the sun, its edges lit through

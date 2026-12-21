@@ -4,11 +4,13 @@
 // Bevy's cascaded shadows, point lights, fog, and Early-Z intact.
 
 import bevy_pbr::render::{
-    forward_io::{VertexOutput, FragmentOutput},
+    forward_io::{Vertex, VertexOutput, FragmentOutput, decompress_vertex},
+    mesh_functions,
+    view_transformations::position_world_to_clip,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     mesh_view_bindings as view_bindings,
-    mesh_view_bindings::view,
+    mesh_view_bindings::{view, globals},
     shadow_sampling::sample_shadow_map_hardware,
     shadows::{get_cascade_index, world_to_directional_light_local},
     utils::interleaved_gradient_noise,
@@ -24,6 +26,76 @@ struct SoftVoxel {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> soft: SoftVoxel;
+
+// ---- wind and weather, shared word for word by soft_voxel.wesl and far_cutout.wesl ----
+
+fn air_hash(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let r = q + dot(q, q.yx + 33.33);
+    return fract((r.x + r.y) * (r.x * r.y + 7.13));
+}
+
+fn air_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(air_hash(i), air_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+               mix(air_hash(i + vec2<f32>(0.0, 1.0)), air_hash(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+// Gusts: broad fronts rolling over the land, 0 (still) to 1.
+fn gust(xz: vec2<f32>, t: f32) -> f32 {
+    let along = dot(xz, vec2<f32>(0.86, 0.51));
+    let across = dot(xz, vec2<f32>(-0.51, 0.86));
+    let bend = sin(across * 0.13 + t * 0.21) * 1.5 + sin(across * 0.31 - t * 0.13) * 0.5;
+    let wave = 0.5 + 0.5 * sin(along * 0.30 - t * 1.35 + bend);
+    let lull = air_noise(xz * 0.035 - vec2<f32>(0.86, 0.51) * t * 0.12);
+    return wave * wave * wave * (0.25 + 0.75 * smoothstep(0.25, 0.65, lull));
+}
+
+// How much sun gets through the clouds here: 1 in the open, less under one.
+fn cloud_light(xz: vec2<f32>, t: f32, night: f32) -> f32 {
+    let p = xz * 0.026 - vec2<f32>(0.86, 0.51) * t * 0.075;
+    let n = air_noise(p) * 0.68 + air_noise(p * 2.3 + vec2<f32>(7.0, 3.0)) * 0.32;
+    return 1.0 - 0.72 * smoothstep(0.47, 0.62, n) * (1.0 - night);
+}
+
+// A gust shows as a paler sheen running over the grass as the blades lie down.
+fn wind_sheen(albedo: vec3<f32>, up: f32, xz: vec2<f32>, t: f32) -> f32 {
+    let green = smoothstep(1.15, 1.6, albedo.g / max(max(albedo.r, albedo.b), 1e-3));
+    return 1.0 + 0.30 * gust(xz, t) * green * smoothstep(0.4, 0.9, up);
+}
+
+// Everything rooted stays put; what is higher on its stalk leans further with the
+// gust and trembles a little. The weight arrives as 1 - vertex alpha.
+@vertex
+fn vertex(in: Vertex) -> VertexOutput {
+    var out: VertexOutput;
+    let v = decompress_vertex(in, in.instance_index);
+    let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
+    var p = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(v.position, 1.0));
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(v.normal, in.instance_index);
+@if(VERTEX_COLORS) {
+    let w = 1.0 - v.color.a;
+    if w > 0.001 {
+        let t = globals.time;
+        let g = gust(p.xz, t - p.y * 0.12);
+        let tremble = sin(t * 2.3 + p.x * 1.1 + p.z * 0.8 + p.y * 0.6) * 0.045;
+        let lean = w * (0.34 * g + tremble);
+        p.x += 0.86 * lean;
+        p.z += 0.51 * lean;
+        p.y -= w * w * 0.12 * g;
+    }
+    out.color = v.color;
+}
+    out.world_position = p;
+    out.position = position_world_to_clip(p.xyz);
+@if(VERTEX_OUTPUT_INSTANCE_INDEX)
+    out.instance_index = in.instance_index;
+@if(VISIBILITY_RANGE_DITHER)
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(in.instance_index, world_from_local[3]);
+    return out;
+}
 
 // How dark a full shadow gets: a little of the sun always scatters in, so a
 // shadow stays in the colour of the thing it falls on.
@@ -99,6 +171,9 @@ fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
     let cozy = soft.light_cozy.w;
+    // vertex alpha carries the wind weight, not opacity
+    pbr.material.base_color.a = 1.0;
+    let cloud = cloud_light(in.world_position.xz, globals.time, soft.warm_fill.w);
 
     if cozy > 0.001 {
         let p = in.world_position.xyz;
@@ -125,7 +200,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
         // Use our own soft shadow in place of Bevy's: a huge normal offset puts its
         // lookup outside the shadow map (fully lit), then the factor scales the sun.
-        let sun_seen = soft_sun(p, raw_n, in.position.xy);
+        let sun_seen = soft_sun(p, raw_n, in.position.xy) * cloud;
         pbr.directional_shadow_factor = sun_seen;
         pbr.world_normal = normalize(soft.light_cozy.xyz) * 1.0e6;
         var lit = apply_pbr_lighting(pbr);
@@ -141,8 +216,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // 4. Soft storybook hemisphere fill: warm meadow bounce from below, airy tint on shaded sides.
         let albedo = pbr.material.base_color.rgb;
         let shadow_side = smoothstep(0.35, -0.55, ndotl);
-        let bounce = albedo * (soft.warm_fill.rgb * wrap_extra + soft.cool_fill.rgb * (0.35 + 0.65 * shadow_side)) * cozy;
-        lit = vec4<f32>(lit.rgb + bounce, lit.a);
+        let bounce = albedo * (soft.warm_fill.rgb * wrap_extra * cloud + soft.cool_fill.rgb * (0.35 + 0.65 * shadow_side)) * cozy;
+        lit = vec4<f32>((lit.rgb + bounce) * wind_sheen(albedo, raw_n.y, p.xz, globals.time), lit.a);
 
         var out: FragmentOutput;
         out.color = main_pass_post_lighting_processing(pbr, lit);

@@ -17,6 +17,10 @@ use crate::voxel::{CHUNK_VOL, CS_I, Mat, VOX, VOX_PER_M, Voxel, VoxelWorld, loca
 
 /// 4-level ambient occlusion brightness LUT indexed by unoccluded neighbor count `0..=3`.
 /// Softened for cozy storybook creases without harsh black corners.
+/// How freely leaves move in the wind (see `MeshBuf::sway`).
+const LEAF_SWAY: f32 = 0.55;
+/// Height above the ground at which a stalk moves most.
+const STALK: f32 = 4.0 * VOX;
 const AO_LUT: [f32; 4] = [0.56, 0.74, 0.88, 1.0];
 
 /// Crisp pale blue-grey glass linear RGB tint.
@@ -171,6 +175,16 @@ impl MeshBuf {
         self.col.extend(col);
         let tris = if flip_diag { [1, 2, 3, 1, 3, 0] } else { [0, 1, 2, 0, 2, 3] };
         self.idx.extend(tris.map(|i| base + i));
+    }
+
+    /// Let everything pushed since vertex `from` move in the wind. The weight is kept
+    /// in vertex alpha (1 = still, 0 = moves most), which opaque chunks don't otherwise
+    /// use; it runs from `base` at height `y0` to `tip` at `y1`.
+    fn sway(&mut self, from: usize, y0: f32, y1: f32, base: f32, tip: f32) {
+        for i in from..self.pos.len() {
+            let u = ((self.pos[i][1] - y0) / (y1 - y0).max(1e-4)).clamp(0.0, 1.0);
+            self.col[i][3] = 1.0 - (base + (tip - base) * u);
+        }
     }
 
     fn into_mesh(self) -> Mesh {
@@ -730,7 +744,9 @@ fn mesh_chunk_lod0(
                             h += 1;
                         }
                         let key = FaceKey { rgb, ao: [3, 3, 3, 3] };
+                        let from = grass.pos.len();
                         push_merged_quad(&mut grass, fi, d, u0, v0, w, h, key);
+                        grass.sway(from, 0.0, 1.0, LEAF_SWAY, LEAF_SWAY);
                         for dv in 0..h {
                             for du in 0..w {
                                 lmask[((v0 + dv) * 32 + u0 + du) as usize] = None;
@@ -954,7 +970,11 @@ fn mesh_chunk_lod0(
                             let j1 = terrain::pcg(j0 ^ 0x9e37_79b9);
                             let j = |h: u32| ((h >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
                             let at = Vec3::new((lx as f32 + 0.5) * VOX + j(j0), (ly as f32 + 0.32) * VOX + lift, (lz as f32 + 0.5) * VOX + j(j1));
+                            let from = grass.pos.len();
                             push_blossom(&mut grass, at, (0.50 + 0.18 * h_var) * VOX * width_boost.min(1.3), base_col, h1);
+                            // nods with the top of its own stem
+                            let nod = (((global.y - root.y) as f32 + 0.32) * VOX / STALK).min(1.0);
+                            grass.sway(from, 0.0, 1.0, nod, nod);
                             continue;
                         }
                         let has_above = matches!(
@@ -1313,6 +1333,7 @@ impl GroundSkin {
 /// triangles for the middle distance.
 #[allow(clippy::too_many_arguments)]
 fn push_tuft(buf: &mut MeshBuf, root: Vec3, height: f32, base: Vec3, tip: Vec3, seed: u32, blades: u32, width: f32, curved: bool) {
+    let from = buf.pos.len();
     let mut h = seed;
     let mut rnd = || {
         h = terrain::pcg(h ^ 0x9e37_79b9);
@@ -1352,6 +1373,7 @@ fn push_tuft(buf: &mut MeshBuf, root: Vec3, height: f32, base: Vec3, tip: Vec3, 
             buf.idx.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 1]);
         }
     }
+    buf.sway(from, root.y, root.y + STALK, 0.0, 1.0);
 }
 
 /// A thin three-sided stem.
@@ -1369,6 +1391,7 @@ fn push_stem(buf: &mut MeshBuf, foot: Vec3, top: Vec3, width: f32, colour: Vec3)
         let (a, b) = (i + k, i + (k + 1) % 3);
         buf.idx.extend_from_slice(&[a, a + 3, b + 3, a, b + 3, b]);
     }
+    buf.sway(i as usize, foot.y, foot.y + STALK, 0.0, 1.0);
 }
 
 /// An open flower head: five petals cupped round a golden (or dark) eye.
@@ -1733,7 +1756,9 @@ fn mesh_chunk_lod1(
                             }
                             h += 1;
                         }
+                        let from = grass.pos.len();
                         push_merged_quad_16(&mut grass, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        grass.sway(from, 0.0, 1.0, LEAF_SWAY, LEAF_SWAY);
                         for dv in 0..h {
                             for du in 0..w {
                                 lmask[((v0 + dv) * 16 + u0 + du) as usize] = None;

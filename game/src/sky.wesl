@@ -92,7 +92,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if dream > 0.01 && day > 0.01 {
         let band = exp(-up * 6.5);
         let opalescent = mix(vec3<f32>(0.98, 0.72, 0.68), vec3<f32>(0.78, 0.70, 0.98), 0.5 + 0.5 * sin(atan2(d.z, d.x) * 2.0 + 0.8));
-        c = mix(c, opalescent * 0.92, band * 0.34 * dream * day);
+        c = mix(c, opalescent * 0.92, band * 0.12 * dream * day);
     }
 
     // The sun's glow and disc (smoothly fades out as sun dips below horizon)
@@ -125,7 +125,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // Starfield: rich multi-layer twinkling stars at night + faint daytime dream stars
-    let star_vis = max(smoothstep(0.18, 0.88, night), dream * 0.28 * day);
+    // (stars belong to the night: by day they only read as specks)
+    let star_vis = smoothstep(0.18, 0.88, night);
     if star_vis > 0.01 && d.y > 0.04 {
         // Primary bright constellations
         let stars_bright = star_layer(d, 44.0, mix(0.962, 0.935, night), 201u, mix(1.4, 2.8, night), cs, cm);

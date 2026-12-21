@@ -38,6 +38,11 @@ pub struct SoftVoxelExt {
 }
 
 impl MaterialExtension for SoftVoxelExt {
+    /// bends grass, flowers and leaves in the wind (see `soft_voxel.wesl`)
+    fn vertex_shader() -> ShaderRef {
+        SOFT_VOXEL_SHADER.into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         SOFT_VOXEL_SHADER.into()
     }

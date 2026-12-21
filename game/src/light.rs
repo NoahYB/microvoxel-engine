@@ -44,11 +44,11 @@ pub const DEFAULT_START_HOUR: f32 = 14.5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FogMood {
     /// Cool silvery-slate mist: luminous, atmospheric, and quietly mysterious.
-    #[default]
     Mysterious,
     /// Deeper eerie teal-indigo haze: moody, overcast, and spooky.
     Haunted,
     /// Follows the natural time-of-day sky horizon palette.
+    #[default]
     Natural,
 }
 
@@ -97,7 +97,7 @@ impl Default for AtmosphereSettings {
 }
 
 impl AtmosphereSettings {
-    pub const DEFAULT_FOG: f32 = 0.60;
+    pub const DEFAULT_FOG: f32 = 0.24;
     pub const DEFAULT_RENDER_DIST: f32 = 135.0;
     pub const MIN_RENDER_DIST: f32 = 70.0;
     pub const MAX_RENDER_DIST: f32 = 420.0;
@@ -430,9 +430,9 @@ const DREAM_KEYS: &[SkyKeyframe] = &[
         hour: 8.5,
         sun_rgb: [1.0, 0.89, 0.74],
         sun_lux: 31_000.0,
-        sky_rgb: [0.80, 0.82, 0.98],
+        sky_rgb: [0.82, 0.86, 0.93],
         sky_brightness: 3_850.0,
-        fog_rgb: [0.82, 0.84, 0.94],
+        fog_rgb: [0.77, 0.86, 0.90],
         fog_density: 0.00155,
         zenith_rgb: [0.18, 0.40, 0.86],
         ev100: 12.72,
@@ -441,9 +441,9 @@ const DREAM_KEYS: &[SkyKeyframe] = &[
         hour: 12.0,
         sun_rgb: [1.0, 0.94, 0.82],
         sun_lux: 38_500.0,
-        sky_rgb: [0.82, 0.84, 0.98],
+        sky_rgb: [0.82, 0.86, 0.93],
         sky_brightness: 4_400.0,
-        fog_rgb: [0.83, 0.86, 0.95],
+        fog_rgb: [0.76, 0.87, 0.91],
         fog_density: 0.00145,
         zenith_rgb: [0.17, 0.40, 0.88],
         ev100: 12.92,
@@ -452,9 +452,9 @@ const DREAM_KEYS: &[SkyKeyframe] = &[
         hour: 15.0,
         sun_rgb: [1.0, 0.90, 0.72],
         sun_lux: 34_000.0,
-        sky_rgb: [0.80, 0.80, 0.98],
+        sky_rgb: [0.82, 0.86, 0.93],
         sky_brightness: 4_100.0,
-        fog_rgb: [0.82, 0.83, 0.93],
+        fog_rgb: [0.77, 0.86, 0.88],
         fog_density: 0.00155,
         zenith_rgb: [0.18, 0.38, 0.86],
         ev100: 12.78,

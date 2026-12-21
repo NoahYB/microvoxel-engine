@@ -1021,7 +1021,8 @@ fn animate_wild_plants(
     }
     for (sp, mut t) in &mut sparkles {
         let bob = (now * 2.2 + sp.phase).sin() * 0.10;
-        let pulse = 0.72 + 0.42 * (now * 3.4 + sp.phase).sin().abs();
+        // a glint now and then, not a lamp: each plant catches the light in turn
+        let pulse = 0.65 * (now * 0.9 + sp.phase).sin().max(0.0).powi(10);
         t.translation.y = sp.base_y + bob;
         t.rotation = Quat::from_rotation_y(now * 1.8 + sp.phase);
         t.scale = Vec3::splat(pulse);

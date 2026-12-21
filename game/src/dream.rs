@@ -129,11 +129,11 @@ struct DriftingFluff {
     cached_ground: f32,
 }
 
-const MOTE_COUNT: usize = 220;
+const MOTE_COUNT: usize = 70;
 const MOTE_BOX_XZ: f32 = 26.0;
 const MOTE_BOX_Y: f32 = 10.0;
 
-const FLUFF_COUNT: usize = 64;
+const FLUFF_COUNT: usize = 14;
 const FLUFF_BOX_XZ: f32 = 34.0;
 const FLUFF_BOX_Y: f32 = 11.0;
 
@@ -246,21 +246,21 @@ fn setup_dream_entities(
         }),
         // Starlight pearl
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(1.9, 2.0, 2.4, 1.0)),
+            base_color: Color::LinearRgba(LinearRgba::new(1.7, 2.0, 0.9, 1.0)),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         }),
         // Bright diamond pearl
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(3.4, 3.5, 4.2, 1.0)),
+            base_color: Color::LinearRgba(LinearRgba::new(3.0, 3.4, 1.3, 1.0)),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         }),
         // Soft rose-lavender stardust
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(2.4, 1.65, 2.35, 1.0)),
+            base_color: Color::LinearRgba(LinearRgba::new(2.4, 1.9, 0.9, 1.0)),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
@@ -309,7 +309,7 @@ fn setup_dream_entities(
     // --- 5. Sunbeams & Drifting Fluff/Petals ---
     let beam_mesh = meshes.add(sunbeam_mesh());
     let beam_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(0.14, 0.115, 0.08, 1.0)),
+        base_color: Color::LinearRgba(LinearRgba::new(0.040, 0.033, 0.021, 1.0)),
         unlit: true,
         alpha_mode: AlphaMode::Add,
         cull_mode: None,
@@ -341,10 +341,7 @@ fn setup_dream_entities(
     let beam_spots: &[(f32, f32, f32, f32)] = &[
         // (x, z, radius, height)
         (-7.5, 25.5, 2.2, 15.5),
-        (-3.2, 28.0, 2.5, 16.5),
         (-5.4, 23.0, 1.9, 14.0),
-        (-1.5, 24.5, 2.0, 14.5),
-        (-8.8, 29.2, 2.3, 15.0),
         // Yard / farmhouse golden shafts
         (-3.5, -5.5, 2.4, 15.0),
         (1.2, -2.0, 2.0, 13.5),
@@ -470,7 +467,7 @@ fn animate_stardust(
             m.cached_xz = world_xz;
             m.cached_ground = terrain::height(world_xz) + 0.25;
         }
-        let pos = Vec3::new(world_xz.x, (cam.y + ry).max(m.cached_ground), world_xz.y);
+        let pos = Vec3::new(world_xz.x, m.cached_ground + 0.15 + (ry + 2.0) * 0.22, world_xz.y);
 
         // Twinkle + distance fade + backlit glint when looking toward the sun
         let to_mote = pos - cam;
@@ -483,7 +480,9 @@ fn animate_stardust(
             0.0
         };
         let twinkle = 0.38 + 0.62 * (0.5 + 0.5 * (t * m.twinkle_rate + m.phase).sin()).powi(3);
-        let s = m.base_scale * twinkle * (1.0 + 0.65 * backlit) * near_fade * far_fade;
+        // fireflies after dark; by day only a little pollen, seen against the sun
+        let presence = 1.5 * look.night + (1.0 - look.night) * 0.45 * backlit;
+        let s = m.base_scale * twinkle * presence * near_fade * far_fade;
 
         tf.translation = pos;
         tf.rotation = Quat::from_rotation_y(t * 0.8 + m.phase);
