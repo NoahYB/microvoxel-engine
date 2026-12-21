@@ -76,22 +76,21 @@ use crate::voxel_world::{DistantChunkMeshes, WorldStamps, build_instanced_tree_m
 /// Horizontal live micro-voxel radius in chunks (`15 * 4 m = 60 m`, 120 m across).
 #[allow(dead_code)]
 pub const STREAM_RADIUS_CHUNKS: i32 = 15;
-/// Radius in chunks for full 100% micro-voxel grass blades & wildflowers (`4 * 4 m = 16 m`).
-const GRASS_FULL_RADIUS_CHUNKS: i32 = 4;
-/// Radius in chunks for mid-density grass & full wildflowers (`9 * 4 m = 36 m`).
-const GRASS_MID_RADIUS_CHUNKS: i32 = 9;
-/// Radius in chunks for tapered outer wildflower dabs (`12 * 4 m = 48 m`).
-const GRASS_OUTER_RADIUS_CHUNKS: i32 = 12;
-/// Radius in chunks for full `0.125 m` LOD-0 micro-voxel meshing (`9 * 4 m = 36 m`; beyond uses `0.25 m` LOD-1).
-const FULL_DETAIL_RADIUS_CHUNKS: i32 = 9;
-/// Full-detail radius for canopy (leafy) chunks (`5 * 4 m = 20 m`): leaves are noisy and barely
-/// greedy-merge, so beyond this they use the `0.25 m` LOD (4–8× fewer triangles).
-const CANOPY_FULL_DETAIL_RADIUS_CHUNKS: i32 = 5;
-/// Radius in chunks where even flat ground casts shadows (matches near shadow cascade `18 m`).
-const NEAR_SHADOW_RADIUS_CHUNKS: i32 = 4;
-/// Radius in chunks for shadow-casting live chunks (`10 * 4 m = 40 m`; was 48 m, which
-/// redrew the whole forest canopy into both shadow cascades for no visible gain).
-const SHADOW_RADIUS_CHUNKS: i32 = 10;
+/// Radius in chunks for full 100% micro-voxel grass blades & wildflowers (`3 * 4 m = 12 m`).
+const GRASS_FULL_RADIUS_CHUNKS: i32 = 3;
+/// Radius in chunks for mid-density grass & full wildflowers (`6 * 4 m = 24 m`).
+const GRASS_MID_RADIUS_CHUNKS: i32 = 6;
+/// Radius in chunks for tapered outer wildflower dabs (`9 * 4 m = 36 m`).
+const GRASS_OUTER_RADIUS_CHUNKS: i32 = 9;
+/// Radius in chunks for full `0.125 m` LOD-0 micro-voxel meshing (`5 * 4 m = 20 m`; beyond uses `0.25 m` LOD-1).
+const FULL_DETAIL_RADIUS_CHUNKS: i32 = 5;
+/// Full-detail radius for canopy (leafy) chunks (`3 * 4 m = 12 m`): keeps nearby
+/// trees at crisp `0.125 m` micro-voxel detail while mid/far canopies use `0.25 m` LOD.
+const CANOPY_FULL_DETAIL_RADIUS_CHUNKS: i32 = 3;
+/// Radius in chunks where even flat ground casts shadows (matches near shadow cascade `14 m`).
+const NEAR_SHADOW_RADIUS_CHUNKS: i32 = 3;
+/// Radius in chunks for shadow-casting live chunks (`7 * 4 m = 28 m`).
+const SHADOW_RADIUS_CHUNKS: i32 = 7;
 /// Radius for stepped macro-voxel distant horizon chunks (`64 m` each).
 #[allow(dead_code)]
 const FAR_RADIUS_M: f32 = 420.0;
@@ -995,31 +994,62 @@ fn setup_distant_trees(
     let f = crate::farm::farm();
     let archetypes = crate::farm::species_voxel_archetypes();
 
-    // Build shared GPU-instanced crisp archetype meshes:
+    // Build shared GPU-instanced crisp archetype meshes in parallel:
     // - 0.25 m near-distant (60..165 m): matches live LOD-1 resolution seamlessly
     // - 0.42 m far-distant (165..420 m): nearly 3x finer than old 1.15 m horizon cubes
-    let near_handles: Vec<Option<Handle<Mesh>>> = archetypes
-        .iter()
-        .map(|vt| build_instanced_tree_mesh(vt, 0.25).map(|m| meshes.add(m)))
-        .collect();
-    let far_handles: Vec<Option<Handle<Mesh>>> = archetypes
-        .iter()
-        .map(|vt| build_instanced_tree_mesh(vt, 0.42).map(|m| meshes.add(m)))
-        .collect();
+    let tree_vox_by_id: HashMap<u32, &crate::trees::VoxelTree> = f.tree_voxels.iter().map(|(id, v)| (*id, v)).collect();
+    let hero_items: Vec<&crate::map::Item> = f.items.iter().filter(|it| it.kind.is_tree() && tree_vox_by_id.contains_key(&it.id)).collect();
+    let n_arch = archetypes.len();
+    let n_hero = hero_items.len();
+
+    let (arch_meshes, hero_meshes): (Vec<(Option<Mesh>, Option<Mesh>)>, Vec<(Option<Mesh>, Option<Mesh>)>) = {
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let total = n_arch + n_hero;
+        let slice_len = total.div_ceil(n_threads).max(1);
+        let mut results: Vec<Vec<(usize, Option<Mesh>, Option<Mesh>)>> = (0..n_threads).map(|_| Vec::new()).collect();
+        let tree_vox_ref = &tree_vox_by_id;
+        let hero_ref = &hero_items;
+        std::thread::scope(|s| {
+            for (ti, out) in results.iter_mut().enumerate() {
+                let lo = ti * slice_len;
+                if lo >= total {
+                    continue;
+                }
+                let hi = (lo + slice_len).min(total);
+                s.spawn(move || {
+                    out.reserve(hi - lo);
+                    for idx in lo..hi {
+                        let vt = if idx < n_arch {
+                            &archetypes[idx]
+                        } else {
+                            tree_vox_ref[&hero_ref[idx - n_arch].id]
+                        };
+                        out.push((idx, build_instanced_tree_mesh(vt, 0.25), build_instanced_tree_mesh(vt, 0.42)));
+                    }
+                });
+            }
+        });
+        let mut am: Vec<(Option<Mesh>, Option<Mesh>)> = (0..n_arch).map(|_| (None, None)).collect();
+        let mut hm: Vec<(Option<Mesh>, Option<Mesh>)> = (0..n_hero).map(|_| (None, None)).collect();
+        for (idx, nm, fm) in results.into_iter().flatten() {
+            if idx < n_arch {
+                am[idx] = (nm, fm);
+            } else {
+                hm[idx - n_arch] = (nm, fm);
+            }
+        }
+        (am, hm)
+    };
+
+    let near_handles: Vec<Option<Handle<Mesh>>> = arch_meshes.iter().map(|(nm, _)| nm.as_ref().map(|m| meshes.add(m.clone()))).collect();
+    let far_handles: Vec<Option<Handle<Mesh>>> = arch_meshes.into_iter().map(|(_, fm)| fm.map(|m| meshes.add(m))).collect();
 
     // 1. Hero map-placed trees (`f.tree_voxels`, already in world-space voxel coords)
-    let tree_vox_by_id: HashMap<u32, &crate::trees::VoxelTree> = f.tree_voxels.iter().map(|(id, v)| (*id, v)).collect();
     let mut spawned = 0usize;
-    for it in &f.items {
-        if !it.kind.is_tree() {
-            continue;
-        }
-        let Some(vt) = tree_vox_by_id.get(&it.id) else { continue };
-        let Some(near_m) = build_instanced_tree_mesh(vt, 0.25) else { continue };
+    for (it, (near_m, far_m)) in hero_items.into_iter().zip(hero_meshes.into_iter()) {
+        let Some(near_m) = near_m else { continue };
         let near_h = meshes.add(near_m);
-        let far_h = build_instanced_tree_mesh(vt, 0.42)
-            .map(|m| meshes.add(m))
-            .unwrap_or_else(|| near_h.clone());
+        let far_h = far_m.map(|m| meshes.add(m)).unwrap_or_else(|| near_h.clone());
         let is_forest = crate::forest::depth(it.at) > 0.35;
         let mat = if is_forest { mats.forest_solid.clone() } else { mats.solid.clone() };
         commands.spawn((
@@ -1069,7 +1099,7 @@ fn setup_distant_trees(
         ));
         spawned += 1;
     }
-    info!("voxel: spawned {spawned} GPU-instanced distant tree proxies (40 shared archetypes)");
+    info!("voxel: spawned {spawned} GPU-instanced distant tree proxies ({} shared archetypes)", archetypes.len());
 }
 
 fn sync_distant_trees(

@@ -165,11 +165,16 @@ impl MeshBuf {
     }
 
     fn into_mesh(self) -> Mesh {
+        let indices = if self.pos.len() <= u16::MAX as usize {
+            Indices::U16(self.idx.into_iter().map(|i| i as u16).collect())
+        } else {
+            Indices::U32(self.idx)
+        };
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
-            .with_inserted_indices(Indices::U32(self.idx))
+            .with_inserted_indices(indices)
     }
 }
 
@@ -517,107 +522,138 @@ fn mesh_chunk_lod0(
     let has_shadow_geo = any_structural || any_leaf || (max_top_y - min_top_y >= 5);
     let casts_shadow = allow_shadow && (always_shadow || has_shadow_geo);
 
-    // 1b. If this chunk has tree canopy leaves, emit a lightweight 4×4×4 (0.5 m) inner
-    //     shadow-casting canopy core wherever a sub-block is dense with leaves, and
-    //     cull buried inner leaf faces against it!
-    let mut core_occ = [[[false; 8]; 8]; 8];
+    // 1b. If this chunk has tree canopy leaves, emit a strictly-interior 2×2×2 (0.25 m)
+    //     shadow-casting canopy core ONLY where all 8 micro-voxels are leaves and all 6
+    //     surrounding 2×2 faces are covered by leaves/solid blocks. That keeps 100% of
+    //     visible foliage at crisp 12.5 cm micro-voxel detail while casting rich dappled shadows!
+    let mut core16 = [[[false; 16]; 16]; 16];
     if any_leaf {
-        let mut core_col = [[[Vec3::ZERO; 8]; 8]; 8];
-        let mut leaf_cnts = [[[0u8; 8]; 8]; 8];
-        let mut has_solids = [[[false; 8]; 8]; 8];
-        for by in 0..8usize {
-            for bz in 0..8usize {
-                for bx in 0..8usize {
-                    let mut count = 0u32;
-                    let mut has_solid = false;
-                    let mut col_sum = Vec3::ZERO;
-                    for dy in 0..4usize {
-                        let ly = by * 4 + dy;
-                        for dz in 0..4usize {
-                            let lz = bz * 4 + dz;
-                            if ((occ[ly][lz] >> (bx * 4)) & 0xF) != 0 {
-                                has_solid = true;
-                            }
-                            let sub = (leaf_occ[ly][lz] >> (bx * 4)) & 0xF;
-                            if sub != 0 {
-                                let n = sub.count_ones();
-                                count += n;
-                                let lx = bx * 4 + sub.trailing_zeros() as usize;
-                                col_sum += ch.get(lx, ly, lz).linear_rgb() * n as f32;
+        let mut core_col = [[[Vec3::ZERO; 16]; 16]; 16];
+        for by in 0..16usize {
+            let ly0 = by * 2;
+            for bz in 0..16usize {
+                let lz0 = bz * 2;
+                for bx in 0..16usize {
+                    let lx0 = bx * 2;
+                    let mask2 = 0x3u32 << lx0;
+                    // All 8 micro-voxels inside this 2×2×2 cell must be Mat::Leaf (no solid/air)
+                    let full_leaf = (leaf_occ[ly0][lz0] & mask2) == mask2
+                        && (leaf_occ[ly0][lz0 + 1] & mask2) == mask2
+                        && (leaf_occ[ly0 + 1][lz0] & mask2) == mask2
+                        && (leaf_occ[ly0 + 1][lz0 + 1] & mask2) == mask2;
+                    if !full_leaf {
+                        continue;
+                    }
+                    // Verify all 6 immediate 2×2 neighbor faces are covered by Leaf or opaque solid
+                    // so this 0.25 m shadow core is strictly buried and never pokes through the shell.
+                    let covered_at = |x: i32, y: i32, z: i32, sampler: &mut ChunkSampler| -> bool {
+                        if (0..CS_I).contains(&x) && (0..CS_I).contains(&y) && (0..CS_I).contains(&z) {
+                            let bit = 1u32 << (x as u32);
+                            ((occ[y as usize][z as usize] | leaf_occ[y as usize][z as usize]) & bit) != 0
+                        } else {
+                            let m = sampler.sample(x, y, z).mat();
+                            m == Mat::Leaf || occludes_face(m)
+                        }
+                    };
+                    let ix = lx0 as i32;
+                    let iy = ly0 as i32;
+                    let iz = lz0 as i32;
+                    let mut buried = true;
+                    'check_buried: for a in 0..2 {
+                        for b in 0..2 {
+                            if !covered_at(ix - 1, iy + a, iz + b, &mut sampler)
+                                || !covered_at(ix + 2, iy + a, iz + b, &mut sampler)
+                                || !covered_at(ix + a, iy - 1, iz + b, &mut sampler)
+                                || !covered_at(ix + a, iy + 2, iz + b, &mut sampler)
+                                || !covered_at(ix + a, iy + b, iz - 1, &mut sampler)
+                                || !covered_at(ix + a, iy + b, iz + 2, &mut sampler)
+                            {
+                                buried = false;
+                                break 'check_buried;
                             }
                         }
                     }
-                    leaf_cnts[by][bz][bx] = count as u8;
-                    has_solids[by][bz][bx] = has_solid;
-                    if count > 0 {
-                        core_col[by][bz][bx] = (col_sum / count as f32) * 0.68;
-                    }
-                    // Dense canopy pockets without embedded bark/solid blocks become 0.5 m shadow casters
-                    if count >= 14 && !has_solid {
-                        core_occ[by][bz][bx] = true;
+                    if buried {
+                        core16[by][bz][bx] = true;
+                        core_col[by][bz][bx] = ch.get(lx0, ly0, lz0).linear_rgb() * 0.72;
                     }
                 }
             }
         }
-        // Also collapse strictly interior canopy sub-blocks (surrounded on all 6 sides by leaves)
-        // when count >= 9, culling buried interior lacy leaf faces without altering outer silhouettes!
-        for by in 1..7usize {
-            for bz in 1..7usize {
-                for bx in 1..7usize {
-                    if core_occ[by][bz][bx] || has_solids[by][bz][bx] || leaf_cnts[by][bz][bx] < 9 {
-                        continue;
-                    }
-                    if leaf_cnts[by - 1][bz][bx] >= 4
-                        && leaf_cnts[by + 1][bz][bx] >= 4
-                        && leaf_cnts[by][bz - 1][bx] >= 4
-                        && leaf_cnts[by][bz + 1][bx] >= 4
-                        && leaf_cnts[by][bz][bx - 1] >= 4
-                        && leaf_cnts[by][bz][bx + 1] >= 4
-                    {
-                        core_occ[by][bz][bx] = true;
-                    }
-                }
-            }
-        }
-        let step = 4.0 * VOX;
-        let eps = 0.004;
-        for by in 0..8i32 {
-            for bz in 0..8i32 {
-                for bx in 0..8i32 {
-                    if !core_occ[by as usize][bz as usize][bx as usize] {
-                        continue;
-                    }
-                    let c = core_col[by as usize][bz as usize][bx as usize];
-                    let min = Vec3::new(bx as f32 * step + eps, by as f32 * step + eps, bz as f32 * step + eps);
-                    let max = Vec3::new((bx + 1) as f32 * step - eps, (by + 1) as f32 * step - eps, (bz + 1) as f32 * step - eps);
-                    for face in &FACES {
-                        let nb = IVec3::new(bx, by, bz) + face.normal;
-                        if (0..8).contains(&nb.x)
-                            && (0..8).contains(&nb.y)
-                            && (0..8).contains(&nb.z)
-                            && core_occ[nb.y as usize][nb.z as usize][nb.x as usize]
-                        {
+        // Greedy-merge exposed faces of the interior shadow core into `solid`
+        let mut cmask = [None::<[u8; 3]>; 16 * 16];
+        for fi in 0..6usize {
+            let face = &FACES[fi];
+            for d in 0..16i32 {
+                let mut any_in = false;
+                for v in 0..16i32 {
+                    for u in 0..16i32 {
+                        let local = slice_to_local_16(fi, d, u, v);
+                        if !core16[local.y as usize][local.z as usize][local.x as usize] {
+                            cmask[(v * 16 + u) as usize] = None;
                             continue;
                         }
-                        let fc = (c * face.shade).extend(1.0).to_array();
-                        solid.push_quad(face, min, max, [fc; 4], false);
+                        let nb = local + face.normal;
+                        if (0..16).contains(&nb.x)
+                            && (0..16).contains(&nb.y)
+                            && (0..16).contains(&nb.z)
+                            && core16[nb.y as usize][nb.z as usize][nb.x as usize]
+                        {
+                            cmask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        let c = core_col[local.y as usize][local.z as usize][local.x as usize];
+                        let to_u8 = |x: f32| ((x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8) & 0xE0;
+                        cmask[(v * 16 + u) as usize] = Some([to_u8(c.x), to_u8(c.y), to_u8(c.z)]);
+                        any_in = true;
+                    }
+                }
+                if !any_in {
+                    continue;
+                }
+                for v0 in 0..16i32 {
+                    let mut u0 = 0;
+                    while u0 < 16 {
+                        let Some(rgb) = cmask[(v0 * 16 + u0) as usize] else {
+                            u0 += 1;
+                            continue;
+                        };
+                        let mut w = 1;
+                        while u0 + w < 16 && cmask[(v0 * 16 + u0 + w) as usize] == Some(rgb) {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow_c: while v0 + h < 16 {
+                            for du in 0..w {
+                                if cmask[((v0 + h) * 16 + u0 + du) as usize] != Some(rgb) {
+                                    break 'grow_c;
+                                }
+                            }
+                            h += 1;
+                        }
+                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        for dv in 0..h {
+                            for du in 0..w {
+                                cmask[((v0 + dv) * 16 + u0 + du) as usize] = None;
+                            }
+                        }
+                        u0 += w;
                     }
                 }
             }
         }
         // Cull interior leaves buried strictly inside the opaque inner core
-        for by in 0..8usize {
-            for bz in 0..8usize {
-                for bx in 0..8usize {
-                    if !core_occ[by][bz][bx] {
+        for by in 0..16usize {
+            for bz in 0..16usize {
+                for bx in 0..16usize {
+                    if !core16[by][bz][bx] {
                         continue;
                     }
-                    let mask4 = 0xFu32 << (bx * 4);
-                    for dy in 0..4usize {
-                        for dz in 0..4usize {
-                            leaf_occ[by * 4 + dy][bz * 4 + dz] &= !mask4;
-                        }
-                    }
+                    let mask2 = 0x3u32 << (bx * 2);
+                    leaf_occ[by * 2][bz * 2] &= !mask2;
+                    leaf_occ[by * 2][bz * 2 + 1] &= !mask2;
+                    leaf_occ[by * 2 + 1][bz * 2] &= !mask2;
+                    leaf_occ[by * 2 + 1][bz * 2 + 1] &= !mask2;
                 }
             }
         }
@@ -641,7 +677,7 @@ fn mesh_chunk_lod0(
                         let nb_hidden = if (0..CS_I).contains(&nb.x) && (0..CS_I).contains(&nb.y) && (0..CS_I).contains(&nb.z) {
                             let bit = 1u32 << (nb.x as u32);
                             ((occ[nb.y as usize][nb.z as usize] | leaf_occ[nb.y as usize][nb.z as usize]) & bit) != 0
-                                || core_occ[(nb.y / 4) as usize][(nb.z / 4) as usize][(nb.x / 4) as usize]
+                                || core16[(nb.y / 2) as usize][(nb.z / 2) as usize][(nb.x / 2) as usize]
                         } else {
                             let nm = sampler.sample(nb.x, nb.y, nb.z).mat();
                             nm == Mat::Leaf || occludes_face(nm)
@@ -651,7 +687,7 @@ fn mesh_chunk_lod0(
                             continue;
                         }
                         let [r, g, b] = ch.get(local.x as usize, local.y as usize, local.z as usize).rgb_u8();
-                        // Coarse 8-step painterly foliage color bands so leaf clusters greedy-merge heavily!
+                        // 8-step painterly foliage color bands so adjacent leaf voxels greedy-merge much more cleanly
                         lmask[(v * 32 + u) as usize] = Some([r & 0xE0, g & 0xE0, b & 0xE0]);
                         any_in_slice = true;
                     }
@@ -1081,9 +1117,9 @@ fn mesh_chunk_lod1(
                 if s_cnt >= 2 || (s_cnt >= 1 && (s_struct || coord.y > 0)) {
                     sbits |= 1u16 << gx;
                     solid_rgb[gy][gz][gx] = [
-                        ((s_r / s_cnt) as u8) & 0xE0,
-                        ((s_g / s_cnt) as u8) & 0xE0,
-                        ((s_b / s_cnt) as u8) & 0xE0,
+                        ((s_r / s_cnt) as u8) & 0xF0,
+                        ((s_g / s_cnt) as u8) & 0xF0,
+                        ((s_b / s_cnt) as u8) & 0xF0,
                     ];
                     any_solid = true;
                 } else if l_cnt >= 2 || (l_cnt == 1 && (((gx ^ gy ^ gz ^ (coord.x as usize)) & 1) == 0)) {
@@ -1100,9 +1136,9 @@ fn mesh_chunk_lod1(
                         whibits |= 1u16 << gx;
                     }
                     water_rgb[gy][gz][gx] = [
-                        ((w_r / w_cnt) as u8) & 0xE0,
-                        ((w_g / w_cnt) as u8) & 0xE0,
-                        ((w_b / w_cnt) as u8) & 0xE0,
+                        ((w_r / w_cnt) as u8) & 0xF0,
+                        ((w_g / w_cnt) as u8) & 0xF0,
+                        ((w_b / w_cnt) as u8) & 0xF0,
                     ];
                     any_water = true;
                 }
@@ -1155,81 +1191,101 @@ fn mesh_chunk_lod1(
         true
     };
 
-    // 1. Optional 0.5 m inner canopy shadow core when this LOD-1 tree chunk casts shadows
-    let mut core_occ = [[[false; 8]; 8]; 8];
+    // 1. Strictly-interior 0.25 m shadow core when this LOD-1 tree chunk casts shadows:
+    //    never pokes out as 0.5 m cubes, while still casting rich canopy shadows!
+    let mut core16 = [[0u16; 16]; 16];
     if any_leaf && casts_shadow {
-        let mut core_col = [[[Vec3::ZERO; 8]; 8]; 8];
-        for by in 0..8usize {
-            for bz in 0..8usize {
-                for bx in 0..8usize {
-                    let mut count = 0u32;
-                    let mut has_s = false;
-                    let mut col_sum = Vec3::ZERO;
-                    for dy in 0..2usize {
-                        let gy = by * 2 + dy;
-                        for dz in 0..2usize {
-                            let gz = bz * 2 + dz;
-                            if ((occ[gy][gz] >> (bx * 2)) & 0x3) != 0 {
-                                has_s = true;
-                            }
-                            let sub = (leaf_occ[gy][gz] >> (bx * 2)) & 0x3;
-                            if sub != 0 {
-                                for dx in 0..2usize {
-                                    if (sub & (1 << dx)) != 0 {
-                                        count += 1;
-                                        let rgb = leaf_rgb[gy][gz][bx * 2 + dx];
-                                        col_sum += FaceKey { rgb, ao: [3; 4] }.linear_rgb();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if count >= 3 && !has_s {
-                        core_occ[by][bz][bx] = true;
-                        core_col[by][bz][bx] = (col_sum / count as f32) * 0.68;
-                    }
-                }
-            }
-        }
-        let step = 4.0 * VOX;
-        let eps = 0.004;
-        for by in 0..8i32 {
-            for bz in 0..8i32 {
-                for bx in 0..8i32 {
-                    if !core_occ[by as usize][bz as usize][bx as usize] {
+        for gy in 0..16i32 {
+            for gz in 0..16i32 {
+                let mut cbits = 0u16;
+                for gx in 0..16i32 {
+                    if (leaf_occ[gy as usize][gz as usize] & (1u16 << (gx as u32))) == 0 {
                         continue;
                     }
-                    let c = core_col[by as usize][bz as usize][bx as usize];
-                    let min = Vec3::new(bx as f32 * step + eps, by as f32 * step + eps, bz as f32 * step + eps);
-                    let max = Vec3::new((bx + 1) as f32 * step - eps, (by + 1) as f32 * step - eps, (bz + 1) as f32 * step - eps);
+                    let local = IVec3::new(gx, gy, gz);
+                    let mut buried = true;
                     for face in &FACES {
-                        let nb = IVec3::new(bx, by, bz) + face.normal;
-                        if (0..8).contains(&nb.x)
-                            && (0..8).contains(&nb.y)
-                            && (0..8).contains(&nb.z)
-                            && core_occ[nb.y as usize][nb.z as usize][nb.x as usize]
-                        {
+                        let nb = local + face.normal;
+                        let covered = if (0..16).contains(&nb.x) && (0..16).contains(&nb.y) && (0..16).contains(&nb.z) {
+                            ((occ[nb.y as usize][nb.z as usize] | leaf_occ[nb.y as usize][nb.z as usize]) & (1u16 << (nb.x as u32))) != 0
+                        } else {
+                            border_occluded(&mut sampler, local, face.normal, true)
+                        };
+                        if !covered {
+                            buried = false;
+                            break;
+                        }
+                    }
+                    if buried {
+                        cbits |= 1u16 << (gx as u32);
+                    }
+                }
+                core16[gy as usize][gz as usize] = cbits;
+            }
+        }
+        let mut cmask = [None::<[u8; 3]>; 16 * 16];
+        for fi in 0..6usize {
+            let face = &FACES[fi];
+            for d in 0..16i32 {
+                let mut any_in = false;
+                for v in 0..16i32 {
+                    for u in 0..16i32 {
+                        let local = slice_to_local_16(fi, d, u, v);
+                        if (core16[local.y as usize][local.z as usize] & (1u16 << (local.x as u32))) == 0 {
+                            cmask[(v * 16 + u) as usize] = None;
                             continue;
                         }
-                        let fc = (c * face.shade).extend(1.0).to_array();
-                        solid.push_quad(face, min, max, [fc; 4], false);
+                        let nb = local + face.normal;
+                        if (0..16).contains(&nb.x)
+                            && (0..16).contains(&nb.y)
+                            && (0..16).contains(&nb.z)
+                            && (core16[nb.y as usize][nb.z as usize] & (1u16 << (nb.x as u32))) != 0
+                        {
+                            cmask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        let [r, g, b] = leaf_rgb[local.y as usize][local.z as usize][local.x as usize];
+                        cmask[(v * 16 + u) as usize] = Some([(r >> 1) & 0xE0, (g >> 1) & 0xE0, (b >> 1) & 0xE0]);
+                        any_in = true;
+                    }
+                }
+                if !any_in {
+                    continue;
+                }
+                for v0 in 0..16i32 {
+                    let mut u0 = 0;
+                    while u0 < 16 {
+                        let Some(rgb) = cmask[(v0 * 16 + u0) as usize] else {
+                            u0 += 1;
+                            continue;
+                        };
+                        let mut w = 1;
+                        while u0 + w < 16 && cmask[(v0 * 16 + u0 + w) as usize] == Some(rgb) {
+                            w += 1;
+                        }
+                        let mut h = 1;
+                        'grow_c1: while v0 + h < 16 {
+                            for du in 0..w {
+                                if cmask[((v0 + h) * 16 + u0 + du) as usize] != Some(rgb) {
+                                    break 'grow_c1;
+                                }
+                            }
+                            h += 1;
+                        }
+                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        for dv in 0..h {
+                            for du in 0..w {
+                                cmask[((v0 + dv) * 16 + u0 + du) as usize] = None;
+                            }
+                        }
+                        u0 += w;
                     }
                 }
             }
         }
-        for by in 0..8usize {
-            for bz in 0..8usize {
-                for bx in 0..8usize {
-                    if !core_occ[by][bz][bx] {
-                        continue;
-                    }
-                    let mask2 = 0x3u16 << (bx * 2);
-                    for dy in 0..2usize {
-                        for dz in 0..2usize {
-                            leaf_occ[by * 2 + dy][bz * 2 + dz] &= !mask2;
-                        }
-                    }
-                }
+        for gy in 0..16usize {
+            for gz in 0..16usize {
+                leaf_occ[gy][gz] &= !core16[gy][gz];
             }
         }
     }
@@ -1251,8 +1307,7 @@ fn mesh_chunk_lod1(
                         let nb = local + face.normal;
                         let nb_hidden = if (0..16).contains(&nb.x) && (0..16).contains(&nb.y) && (0..16).contains(&nb.z) {
                             let bit = 1u16 << (nb.x as u32);
-                            ((occ[nb.y as usize][nb.z as usize] | leaf_occ[nb.y as usize][nb.z as usize]) & bit) != 0
-                                || core_occ[(nb.y / 2) as usize][(nb.z / 2) as usize][(nb.x / 2) as usize]
+                            ((occ[nb.y as usize][nb.z as usize] | leaf_occ[nb.y as usize][nb.z as usize] | core16[nb.y as usize][nb.z as usize]) & bit) != 0
                         } else {
                             border_occluded(&mut sampler, local, face.normal, true)
                         };

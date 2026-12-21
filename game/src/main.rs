@@ -305,7 +305,7 @@ fn main() {
         look.ev100 = ev;
     }
     app.insert_resource(GlobalAmbientLight { color: look.sky_light, brightness: look.sky_brightness, ..default() })
-        .insert_resource(DirectionalLightShadowMap { size: 2048 })
+        .insert_resource(DirectionalLightShadowMap { size: 1024 })
         .insert_resource(ClearColor(look.fog))
         .insert_resource(tod)
         .insert_resource(atmo)
@@ -392,7 +392,7 @@ fn setup_scene(
             ..default()
         },
         Transform::default().looking_to(-look.light_dir, Vec3::Y),
-        CascadeShadowConfigBuilder { num_cascades: 2, first_cascade_far_bound: 18.0, maximum_distance: 56.0, ..default() }.build(),
+        CascadeShadowConfigBuilder { num_cascades: 2, first_cascade_far_bound: 14.0, maximum_distance: 38.0, ..default() }.build(),
     ));
 
     // at the yard gate, looking in toward the table, yard, and farmhouse
@@ -442,7 +442,7 @@ fn setup_scene(
         Camera3d::default(),
         Hdr,
         Projection::from(PerspectiveProjection { fov: 70f32.to_radians(), ..default() }),
-        Msaa::Sample4,
+        Msaa::Off,
         Exposure { ev100: look.ev100 },
         Tonemapping::TonyMcMapface,
         // added light, from only the brightest parts: clouds and the sun (high threshold avoids micro-voxel edge shimmer)

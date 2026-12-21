@@ -73,9 +73,9 @@ pub fn floor_colour(p: Vec2) -> Vec3 {
 pub fn trees(placed: &mut Vec<(Vec2, f32)>, tracks: &[Vec<Vec2>], next_id: &mut u32) -> Vec<map::Item> {
     let rnd = |seed: u32| -> f32 { (pcg(seed) >> 8) as f32 / 16_777_216.0 };
     let mut out = vec![];
-    let cell = 7.0_f32;
-    for gz in -24i32..=24 {
-        for gx in 11i32..=44 {
+    let cell = 12.0_f32;
+    for gz in -15i32..=15 {
+        for gx in 7i32..=26 {
             let s = pcg((gx as u32).wrapping_mul(2_654_435_761) ^ (gz as u32).wrapping_mul(40_503) ^ 0xf0e5);
             let p = Vec2::new((gx as f32 + 0.1 + 0.8 * rnd(s)) * cell, 8.0 + (gz as f32 + 0.1 + 0.8 * rnd(s + 1)) * cell);
             if p.length() > 305.0 {
@@ -86,29 +86,29 @@ pub fn trees(placed: &mut Vec<(Vec2, f32)>, tracks: &[Vec<Vec2>], next_id: &mut 
                 continue;
             }
             // the track runs on through the woods, a little lane under the canopy
-            if tracks.iter().any(|l| l.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 5.0)) {
+            if tracks.iter().any(|l| l.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 6.2)) {
                 continue;
             }
-            if p.distance(SWORD_AT) < 4.5 || p.distance(SWORD_STONE) < 3.0 {
+            if p.distance(SWORD_AT) < 5.0 || p.distance(SWORD_STONE) < 3.5 {
                 continue;
             }
-            let spacing = 5.4 + 2.0 * (1.0 - d);
+            let spacing = 10.6 + 3.4 * (1.0 - d);
             if placed.iter().any(|&(q, r)| p.distance_squared(q) < (spacing + r * 0.35).powi(2)) {
                 continue;
             }
             let roll = rnd(s + 3);
-            let tk = if d < 0.4 && roll < 0.3 {
+            let tk = if d < 0.35 && roll < 0.25 {
                 TreeKind::SilverBirch
-            } else if roll < 0.32 {
+            } else if roll < 0.40 {
                 TreeKind::PastureOak
-            } else if roll < 0.60 {
-                TreeKind::Beech
-            } else if roll < 0.86 {
+            } else if roll < 0.74 {
                 TreeKind::ScotsPine
+            } else if roll < 0.92 {
+                TreeKind::Beech
             } else {
                 TreeKind::ValleyElm
             };
-            let size = 0.92 + 0.45 * rnd(s + 4) * (0.5 + 0.5 * d);
+            let size = 0.92 + 0.36 * rnd(s + 4) * (0.5 + 0.5 * d);
             out.push(map::Item {
                 id: *next_id,
                 kind: map::Kind::Tree(tk),
@@ -118,7 +118,7 @@ pub fn trees(placed: &mut Vec<(Vec2, f32)>, tracks: &[Vec<Vec2>], next_id: &mut 
                 turn: rnd(s + 5) * TAU,
                 seed: s + 13,
             });
-            placed.push((p, 6.0));
+            placed.push((p, 10.0));
             *next_id += 1;
         }
     }

@@ -671,7 +671,7 @@ fn lantern_glow_mesh() -> Mesh {
 // ---------------------------------------------------------------------------
 
 #[derive(Component)]
-struct Hermit {
+pub struct Hermit {
     yaw: f32,
 }
 
@@ -895,7 +895,7 @@ const TEXT_DIM: Color = Color::srgba(0.70, 0.66, 0.60, 0.45);
 const COIN: Color = Color::srgb(1.0, 0.80, 0.22);
 
 #[derive(Component)]
-struct ShopBackdrop;
+pub struct ShopBackdrop;
 
 #[derive(Component)]
 struct ShopPanel;
