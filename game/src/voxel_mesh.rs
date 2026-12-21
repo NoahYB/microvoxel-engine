@@ -13,7 +13,7 @@ use bevy::{
 };
 
 use crate::terrain;
-use crate::voxel::{CHUNK_VOL, CS_I, Mat, VOX, Voxel, VoxelWorld, local_idx};
+use crate::voxel::{CHUNK_VOL, CS_I, Mat, VOX, VOX_PER_M, Voxel, VoxelWorld, local_idx};
 
 /// 4-level ambient occlusion brightness LUT indexed by unoccluded neighbor count `0..=3`.
 /// Softened for cozy storybook creases without harsh black corners.
@@ -164,6 +164,15 @@ impl MeshBuf {
         }
     }
 
+    fn push_free_quad(&mut self, pos: [Vec3; 4], nrm: [Vec3; 4], col: [[f32; 4]; 4], flip_diag: bool) {
+        let base = self.pos.len() as u32;
+        self.pos.extend(pos.map(|p| p.to_array()));
+        self.nrm.extend(nrm.map(|n| n.to_array()));
+        self.col.extend(col);
+        let tris = if flip_diag { [1, 2, 3, 1, 3, 0] } else { [0, 1, 2, 0, 2, 3] };
+        self.idx.extend(tris.map(|i| base + i));
+    }
+
     fn into_mesh(self) -> Mesh {
         let indices = if self.pos.len() <= u16::MAX as usize {
             Indices::U16(self.idx.into_iter().map(|i| i as u16).collect())
@@ -236,6 +245,11 @@ struct ChunkSampler<'a> {
 impl<'a> ChunkSampler<'a> {
     fn new(nb: &'a ChunkNeighborhood) -> Self {
         Self { nb, heights: [f32::NAN; 34 * 34] }
+    }
+
+    fn is_loaded(&self, lx: i32, ly: i32, lz: i32) -> bool {
+        let d = IVec3::new(lx, ly, lz).div_euclid(IVec3::splat(CS_I));
+        d.abs().max_element() <= 1 && self.nb.neighbors[(((d.y + 1) * 3 + (d.z + 1)) * 3 + (d.x + 1)) as usize].is_some()
     }
 
     #[inline]
@@ -730,6 +744,7 @@ fn mesh_chunk_lod0(
     }
 
     // 1. Greedy-merged opaque solid faces across all 6 directions with exact 4-corner AO
+    let skin = GroundSkin::new(&mut sampler);
     let mut mask = [None::<FaceKey>; 32 * 32];
     for fi in 0..6usize {
         let face = &FACES[fi];
@@ -755,12 +770,28 @@ fn mesh_chunk_lod0(
                     }
                     let vox = ch.get(local.x as usize, local.y as usize, local.z as usize);
                     let ao = compute_ao_levels(local, face, |p| {
-                        if (0..CS_I).contains(&p.x) && (0..CS_I).contains(&p.y) && (0..CS_I).contains(&p.z) {
+                        if skin.is_land(p) {
+                            false
+                        } else if (0..CS_I).contains(&p.x) && (0..CS_I).contains(&p.y) && (0..CS_I).contains(&p.z) {
                             (occ[p.y as usize][p.z as usize] & (1u32 << (p.x as u32))) != 0
                         } else {
                             occludes_face(sampler.sample(p.x, p.y, p.z).mat())
                         }
                     });
+                    if skin.emit_face(&mut solid, fi, local, vox, ao) {
+                        // short sward on every bit of open turf, so the lawn is made of grass too
+                        if fi == 2 && grass_lod >= 2 && vox.mat() == Mat::GrassTurf && sampler.sample(local.x, local.y + 1, local.z).mat() == Mat::Air {
+                            let g = coord * CS_I + local;
+                            let seed = terrain::pcg(terrain::pcg(g.x as u32 ^ 0x51ed) ^ (g.z as u32).wrapping_mul(0x85eb_ca6b));
+                            let root = Vec3::new(local.x as f32 + 0.5, local.y as f32 + 1.0, local.z as f32 + 0.5) * VOX
+                                + Vec3::Y * skin.lift(local.x, local.y + 1, local.z);
+                            let c = skin.corner_colour(local.x, local.z, 2, vox.linear_rgb());
+                            let (blades, width) = if grass_lod == 3 { (3, 0.15 * VOX) } else { (1, 0.40 * VOX) };
+                            push_tuft(&mut grass, root, 0.62 * VOX, c * 1.25, c * 1.12, seed, blades, width, false);
+                        }
+                        mask[(v * 32 + u) as usize] = None;
+                        continue;
+                    }
                     mask[(v * 32 + u) as usize] = Some(FaceKey::new(vox, ao));
                     any_in_slice = true;
                 }
@@ -866,6 +897,66 @@ fn mesh_chunk_lod0(
                         let jx = ((h0 >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
                         let jz = ((h1 >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
                         let h_var = (h2 >> 8) as f32 / 16_777_216.0;
+                        let below = sampler.sample(lx, ly - 1, lz).mat();
+                        let above = sampler.sample(lx, ly + 1, lz);
+                        // meadow grass left hanging where the ground beneath it was dug away
+                        let dug = GroundSkin::at(lx, lz);
+                        if skin.any && !skin.soft[dug] && (1..=4).contains(&(ly - skin.top[dug])) {
+                            let mut foot = ly - 1;
+                            while foot > skin.top[dug] && matches!(sampler.sample(lx, foot, lz).mat(), Mat::GrassBlade | Mat::Wildflower) {
+                                foot -= 1;
+                            }
+                            if sampler.sample(lx, foot, lz).mat() == Mat::Air {
+                                continue;
+                            }
+                        }
+                        let lift = skin.lift(lx, ly, lz);
+                        let ground = Vec3::new((lx as f32 + 0.5) * VOX + jx, ly as f32 * VOX + lift, (lz as f32 + 0.5) * VOX + jz);
+                        if mat == Mat::GrassBlade && below == Mat::GrassBlade {
+                            // part of a taller tuft: drawn whole from its root, if that stands on the ground
+                            let mut foot = ly - 2;
+                            while foot > ly - 5 && sampler.sample(lx, foot, lz).mat() == Mat::GrassBlade {
+                                foot -= 1;
+                            }
+                            if occludes_face(sampler.sample(lx, foot, lz).mat()) {
+                                continue;
+                            }
+                        } else if mat == Mat::GrassBlade && occludes_face(below) {
+                            let (mut n, mut tip) = (1, vox);
+                            while n < 4 {
+                                let v = sampler.sample(lx, ly + n, lz);
+                                if v.mat() != Mat::GrassBlade {
+                                    break;
+                                }
+                                (n, tip) = (n + 1, v);
+                            }
+                            let blooms = sampler.sample(lx, ly + n, lz).mat() == Mat::Wildflower;
+                            let tall = (n as f32 + 0.15 + 0.4 * h_var) * VOX;
+                            let (blades, width) = if grass_lod == 3 { (6, 0.17 * VOX) } else { (5, 0.34 * VOX) };
+                            if blooms {
+                                // a slim stem up to the flower, with a few leaves at its foot
+                                let top = ground + Vec3::Y * ((n as f32 + 0.32) * VOX);
+                                push_stem(&mut grass, ground, top, 0.10 * VOX * width_boost, base_col);
+                                push_tuft(&mut grass, ground, 0.8 * VOX, base_col, base_col, h0, blades / 2, width, grass_lod == 3);
+                            } else {
+                                push_tuft(&mut grass, ground, tall, base_col, tip.linear_rgb(), h0, blades, width, grass_lod == 3);
+                            }
+                            continue;
+                        } else if mat == Mat::Wildflower && above.mat() != Mat::Wildflower && (below == Mat::GrassBlade || skin.is_land(local - IVec3::Y)) {
+                            // the head sits where its own stem ends: use the root's jitter, not this voxel's
+                            let mut root = global;
+                            while root.y > global.y - 4 && sampler.sample(lx, ly - 1 - (global.y - root.y), lz).mat() == Mat::GrassBlade {
+                                root.y -= 1;
+                            }
+                            let j0 = terrain::pcg(
+                                terrain::pcg(root.x as u32) ^ (root.y as u32).wrapping_mul(0x9e37_79b9) ^ (root.z as u32).wrapping_mul(0x85eb_ca6b),
+                            );
+                            let j1 = terrain::pcg(j0 ^ 0x9e37_79b9);
+                            let j = |h: u32| ((h >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
+                            let at = Vec3::new((lx as f32 + 0.5) * VOX + j(j0), (ly as f32 + 0.32) * VOX + lift, (lz as f32 + 0.5) * VOX + j(j1));
+                            push_blossom(&mut grass, at, (0.50 + 0.18 * h_var) * VOX * width_boost.min(1.3), base_col, h1);
+                            continue;
+                        }
                         let has_above = matches!(
                             sampler.sample(lx, ly + 1, lz).mat(),
                             Mat::GrassBlade | Mat::Wildflower
@@ -880,7 +971,7 @@ fn mesh_chunk_lod0(
                         let hw = width * 0.5;
                         let cx = (lx as f32 + 0.5) * VOX + jx;
                         let cz = (lz as f32 + 0.5) * VOX + jz;
-                        let y0 = ly as f32 * VOX;
+                        let y0 = ly as f32 * VOX + lift;
                         let min = Vec3::new(cx - hw, y0, cz - hw);
                         let max = Vec3::new(cx + hw, y0 + height, cz + hw);
 
@@ -954,6 +1045,26 @@ fn mesh_chunk_lod0(
                 }
             }
 
+            // Run the water a little way under the smooth bank, so the waterline is
+            // where the two surfaces meet instead of a row of voxel corners.
+            if skin.any && coord.y * CS_I + ly == (terrain::WATER_Y * VOX_PER_M - 0.5).floor() as i32 {
+                for lz in 0..CS_I {
+                    for lx in 0..CS_I {
+                        if !skin.is_land(IVec3::new(lx, ly, lz)) {
+                            continue;
+                        }
+                        let near = (-2..=2).flat_map(|dz| (-2..=2).map(move |dx| (dx, dz))).find_map(|(dx, dz)| {
+                            let w = sampler.sample(lx + dx, ly, lz + dz);
+                            (w.mat() == Mat::Water).then(|| w.rgb_u8())
+                        });
+                        if let Some([r, g, b]) = near {
+                            water_top_mask[(lz * 32 + lx) as usize] = Some([r & 0xE0, g & 0xE0, b & 0xE0]);
+                            any_water_top = true;
+                        }
+                    }
+                }
+            }
+
             // Greedy-merge exposed +Y water surface quads on this horizontal layer (100x+ reduction on rivers!)
             if any_water_top {
                 let y1 = (ly as f32 + 0.84) * VOX;
@@ -1010,6 +1121,286 @@ fn mesh_chunk_lod0(
         water: (!water.is_empty()).then(|| water.into_mesh()),
         has_shadow_geo,
         casts_shadow,
+    }
+}
+
+/// The smooth skin over untouched natural ground.
+///
+/// Where the top of a column is still the land as generated, its surface follows
+/// the true terrain height instead of stepping by whole voxels, and colours blend
+/// from column to column, so neither stairs nor tiles show. Columns that were dug,
+/// built on or stamped over are not `soft` and keep their crisp voxel shape.
+/// Every rule depends only on world position, so neighbouring chunks agree.
+struct GroundSkin {
+    /// per column, `-2..=33` on both axes
+    height: [f32; Self::N * Self::N],
+    /// chunk-local y of the column's natural top voxel
+    top: [i32; Self::N * Self::N],
+    soft: [bool; Self::N * Self::N],
+    /// the top voxel's linear colour, `None` where its chunk isn't loaded
+    colour: [Option<Vec3>; Self::N * Self::N],
+    /// world y of the chunk's floor
+    y0: f32,
+    any: bool,
+}
+
+impl GroundSkin {
+    const N: usize = 36;
+
+    fn new(sampler: &mut ChunkSampler) -> Box<Self> {
+        let mut g = Box::new(Self {
+            height: [0.0; Self::N * Self::N],
+            top: [i32::MIN; Self::N * Self::N],
+            soft: [false; Self::N * Self::N],
+            colour: [None; Self::N * Self::N],
+            y0: (sampler.nb.coord.y * CS_I) as f32 * VOX,
+            any: false,
+        });
+        let origin = sampler.nb.coord * CS_I;
+        // far above or below the land there is no surface to smooth
+        let mid = terrain::height(Vec2::new(origin.x as f32 + 16.0, origin.z as f32 + 16.0) * VOX);
+        if (mid - (g.y0 + 2.0)).abs() > 12.0 {
+            return g;
+        }
+        for z in -2..34 {
+            for x in -2..34 {
+                let i = Self::at(x, z);
+                let p = Vec2::new((origin.x + x) as f32 + 0.5, (origin.z + z) as f32 + 0.5) * VOX;
+                let h = terrain::height(p);
+                let top = (h * VOX_PER_M).floor() as i32 - origin.y;
+                g.height[i] = h;
+                g.top[i] = top;
+                if !(-CS_I..2 * CS_I - 1).contains(&top) {
+                    continue;
+                }
+                let vox = sampler.sample(x, top, z);
+                g.soft[i] = matches!(
+                    vox.mat(),
+                    Mat::GrassTurf | Mat::Soil | Mat::WetSoil | Mat::TilledSoil | Mat::ForestHumus | Mat::Sand | Mat::Clay | Mat::Stone
+                ) && !occludes_face(sampler.sample(x, top + 1, z).mat());
+                if g.soft[i] {
+                    g.any |= (0..CS_I).contains(&top) || (0..CS_I).contains(&(top + 1));
+                    if sampler.is_loaded(x, top, z) {
+                        g.colour[i] = Some(vox.linear_rgb());
+                    }
+                }
+            }
+        }
+        g
+    }
+
+    #[inline]
+    fn at(x: i32, z: i32) -> usize {
+        ((z + 2) * Self::N as i32 + x + 2) as usize
+    }
+
+    /// Is this voxel part of the untouched land (so it is no step, and shades nothing)?
+    #[inline]
+    fn is_land(&self, p: IVec3) -> bool {
+        self.any && (-2..34).contains(&p.x) && (-2..34).contains(&p.z) && {
+            let i = Self::at(p.x, p.z);
+            self.soft[i] && p.y <= self.top[i]
+        }
+    }
+
+    /// Are all four columns of this LOD-1 cell (`-1..=16`) untouched land?
+    #[inline]
+    fn cell_is_land(&self, gx: i32, gz: i32) -> bool {
+        self.any && [(0, 0), (1, 0), (0, 1), (1, 1)].iter().all(|&(dx, dz)| self.soft[Self::at(gx * 2 + dx, gz * 2 + dz)])
+    }
+
+    /// Chunk-local height of the smooth surface at the corner `(x, z)`, `-1..=33`.
+    #[inline]
+    fn corner_y(&self, x: i32, z: i32) -> f32 {
+        let h = self.height[Self::at(x - 1, z - 1)] + self.height[Self::at(x, z - 1)] + self.height[Self::at(x - 1, z)] + self.height[Self::at(x, z)];
+        h * 0.25 + 0.5 * VOX - self.y0
+    }
+
+    /// Where a voxel corner at level `y` moves to, if it lies on the smooth surface.
+    #[inline]
+    fn snap(&self, x: i32, y: i32, z: i32) -> Option<f32> {
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        for (dx, dz) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+            let i = Self::at(x + dx, z + dz);
+            if !self.soft[i] {
+                return None;
+            }
+            lo = lo.min(self.top[i] + 1);
+            hi = hi.max(self.top[i] + 1);
+        }
+        (lo..=hi).contains(&y).then(|| self.corner_y(x, z))
+    }
+
+    #[inline]
+    fn normal(&self, x: i32, z: i32) -> Vec3 {
+        let a = |x: i32, z: i32| self.height[Self::at(x, z)];
+        let dx = (a(x, z) + a(x, z - 1) - a(x - 1, z) - a(x - 1, z - 1)) * 0.5;
+        let dz = (a(x, z) + a(x - 1, z) - a(x, z - 1) - a(x - 1, z - 1)) * 0.5;
+        Vec3::new(-dx, VOX, -dz).normalize()
+    }
+
+    /// Colour at a corner: the mean of the `2r x 2r` columns around it.
+    fn corner_colour(&self, x: i32, z: i32, r: i32, fallback: Vec3) -> Vec3 {
+        let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+        for cz in (z - r).max(-2)..(z + r).min(34) {
+            for cx in (x - r).max(-2)..(x + r).min(34) {
+                if let Some(c) = self.colour[Self::at(cx, cz)] {
+                    sum += c;
+                    n += 1.0;
+                }
+            }
+        }
+        if n > 0.0 { sum / n } else { fallback }
+    }
+
+    /// How far the smooth surface sits above (or below) a column's voxel top.
+    #[inline]
+    fn lift(&self, x: i32, y: i32, z: i32) -> f32 {
+        let i = Self::at(x, z);
+        if !self.any || !self.soft[i] || !(1..=5).contains(&(y - self.top[i])) {
+            return 0.0;
+        }
+        let level = (self.top[i] + 1) as f32 * VOX;
+        let mut sum = 0.0;
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            sum += self.snap(x + dx, self.top[i] + 1, z + dz).unwrap_or(level);
+        }
+        sum * 0.25 - level
+    }
+
+    /// If the exposed face of `local` touches the smooth surface, emit it here and
+    /// return true. Faces between two steps of the land collapse to nothing.
+    fn emit_face(&self, buf: &mut MeshBuf, fi: usize, local: IVec3, vox: Voxel, ao: [u8; 4]) -> bool {
+        if !self.any {
+            return false;
+        }
+        let face = &FACES[fi];
+        let is_top = face.normal == IVec3::Y && self.soft[Self::at(local.x, local.z)] && self.top[Self::at(local.x, local.z)] == local.y;
+        let mut pos = [Vec3::ZERO; 4];
+        let mut nrm = [face.normal.as_vec3(); 4];
+        let mut col = [[0.0; 4]; 4];
+        let mut touched = is_top;
+        for (i, &(su, sv)) in CORNERS.iter().enumerate() {
+            let dir = face.normal + face.u * su + face.v * sv;
+            let c = local + dir.max(IVec3::ZERO);
+            pos[i] = c.as_vec3() * VOX;
+            if let Some(y) = self.snap(c.x, c.y, c.z) {
+                pos[i].y = y;
+                touched = true;
+                if is_top {
+                    nrm[i] = self.normal(c.x, c.z);
+                }
+            }
+            let base = if is_top { self.corner_colour(c.x, c.z, 1, vox.linear_rgb()) } else { vox.linear_rgb() };
+            col[i] = (base * face.shade * AO_LUT[ao[i] as usize]).extend(1.0).to_array();
+        }
+        if !touched {
+            return false;
+        }
+        if (pos[1] - pos[0]).cross(pos[2] - pos[0]).length() + (pos[2] - pos[0]).cross(pos[3] - pos[0]).length() > 1e-6 {
+            // split along the flatter diagonal, so blended colours don't show a zigzag
+            let l = |c: [f32; 4]| c[0] + c[1] + c[2];
+            let flip = (l(col[0]) - l(col[2])).abs() > (l(col[1]) - l(col[3])).abs();
+            buf.push_free_quad(pos, nrm, col, flip);
+        }
+        true
+    }
+}
+
+/// A tuft of thin, leaning, tapering blades rooted around `root`. Blades carry an
+/// upright normal so they take the light of the ground they grow from, and are
+/// drawn from both sides. `curved` blades bend halfway up; the others are single
+/// triangles for the middle distance.
+#[allow(clippy::too_many_arguments)]
+fn push_tuft(buf: &mut MeshBuf, root: Vec3, height: f32, base: Vec3, tip: Vec3, seed: u32, blades: u32, width: f32, curved: bool) {
+    let mut h = seed;
+    let mut rnd = || {
+        h = terrain::pcg(h ^ 0x9e37_79b9);
+        (h >> 8) as f32 / 16_777_216.0
+    };
+    for _ in 0..blades {
+        let at = root + Vec3::new(rnd() - 0.5, 0.0, rnd() - 0.5) * (1.25 * VOX);
+        let tall = height * (0.62 + 0.58 * rnd());
+        let turn = Vec2::from_angle(rnd() * std::f32::consts::TAU);
+        let lean = Vec3::new(turn.x, 0.0, turn.y) * (tall * (0.12 + 0.40 * rnd()));
+        let face = Vec2::from_angle(rnd() * std::f32::consts::TAU);
+        let side = Vec3::new(face.x, 0.0, face.y) * (width * 0.5 * (0.8 + 0.4 * rnd()));
+        let tint = 0.88 + 0.24 * rnd();
+        let n = (Vec3::Y + lean * (0.5 / tall)).normalize().to_array();
+        let foot = (base * (0.70 * tint)).extend(1.0).to_array();
+        let mid = (base.lerp(tip, 0.5) * tint).extend(1.0).to_array();
+        let end = (tip * (1.14 * tint)).extend(1.0).to_array();
+        let sunk = at - Vec3::Y * (0.12 * VOX);
+        let i = buf.pos.len() as u32;
+        let mut v = |p: Vec3, c: [f32; 4]| {
+            buf.pos.push(p.to_array());
+            buf.nrm.push(n);
+            buf.col.push(c);
+        };
+        v(sunk - side, foot);
+        v(sunk + side, foot);
+        if curved {
+            let bend = at + Vec3::Y * (tall * 0.55) + lean * 0.32;
+            v(bend - side * 0.72, mid);
+            v(bend + side * 0.72, mid);
+            v(at + Vec3::Y * tall + lean, end);
+            for t in [[0, 1, 3], [0, 3, 2], [2, 3, 4]] {
+                buf.idx.extend_from_slice(&[i + t[0], i + t[1], i + t[2], i + t[0], i + t[2], i + t[1]]);
+            }
+        } else {
+            v(at + Vec3::Y * tall + lean, end);
+            buf.idx.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 1]);
+        }
+    }
+}
+
+/// A thin three-sided stem.
+fn push_stem(buf: &mut MeshBuf, foot: Vec3, top: Vec3, width: f32, colour: Vec3) {
+    let i = buf.pos.len() as u32;
+    for (y, shade) in [(foot.y, 0.7), (top.y, 1.0)] {
+        for k in 0..3 {
+            let a = Vec2::from_angle(k as f32 * 2.094) * (width * 0.6);
+            buf.pos.push([foot.x + a.x, y, foot.z + a.y]);
+            buf.nrm.push([0.0, 1.0, 0.0]);
+            buf.col.push((colour * shade).extend(1.0).to_array());
+        }
+    }
+    for k in 0..3 {
+        let (a, b) = (i + k, i + (k + 1) % 3);
+        buf.idx.extend_from_slice(&[a, a + 3, b + 3, a, b + 3, b]);
+    }
+}
+
+/// An open flower head: five petals cupped round a golden (or dark) eye.
+fn push_blossom(buf: &mut MeshBuf, at: Vec3, radius: f32, petal: Vec3, seed: u32) {
+    let r0 = (seed >> 8) as f32 / 16_777_216.0;
+    let tilt = Vec2::from_angle(r0 * 40.0) * 0.35;
+    let up = Vec3::new(tilt.x, 1.0, tilt.y).normalize();
+    let x = up.any_orthonormal_vector();
+    let z = up.cross(x);
+    let n = up.to_array();
+    // pale and red flowers get a gold eye, yellow ones a brown one
+    let eye = if petal.x > 0.7 && petal.y > 0.3 && petal.z < 0.2 { Vec3::new(0.22, 0.09, 0.02) } else { Vec3::new(0.95, 0.62, 0.06) };
+    let mut v = |p: Vec3, c: Vec3| {
+        buf.pos.push(p.to_array());
+        buf.nrm.push(n);
+        buf.col.push(c.extend(1.0).to_array());
+        buf.pos.len() as u32 - 1
+    };
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(13);
+    let ring = |a: f32| x * a.cos() + z * a.sin();
+    for k in 0..5 {
+        let a = (k as f32 / 5.0 + r0) * std::f32::consts::TAU;
+        let c = v(at, petal * 0.72);
+        let l = v(at + ring(a - 0.52) * (radius * 0.72) + up * (radius * 0.22), petal * 0.94);
+        let r = v(at + ring(a + 0.52) * (radius * 0.72) + up * (radius * 0.22), petal * 0.94);
+        let t = v(at + ring(a) * radius + up * (radius * 0.30), petal * 1.08);
+        tris.extend([[c, l, t], [c, t, r]]);
+    }
+    let e: Vec<u32> = (0..3).map(|k| v(at + ring(k as f32 * 2.094) * (radius * 0.34) + up * (radius * 0.16), eye)).collect();
+    tris.push([e[0], e[1], e[2]]);
+    for [a, b, c] in tris {
+        buf.idx.extend_from_slice(&[a, b, c, a, c, b]);
     }
 }
 
@@ -1117,9 +1508,9 @@ fn mesh_chunk_lod1(
                 if s_cnt >= 2 || (s_cnt >= 1 && (s_struct || coord.y > 0)) {
                     sbits |= 1u16 << gx;
                     solid_rgb[gy][gz][gx] = [
-                        ((s_r / s_cnt) as u8) & 0xF0,
-                        ((s_g / s_cnt) as u8) & 0xF0,
-                        ((s_b / s_cnt) as u8) & 0xF0,
+                        ((s_r / s_cnt) as u8) & 0xE0,
+                        ((s_g / s_cnt) as u8) & 0xE0,
+                        ((s_b / s_cnt) as u8) & 0xE0,
                     ];
                     any_solid = true;
                 } else if l_cnt >= 2 || (l_cnt == 1 && (((gx ^ gy ^ gz ^ (coord.x as usize)) & 1) == 0)) {
@@ -1356,7 +1747,21 @@ fn mesh_chunk_lod1(
     }
 
     // 3. Greedy-merged LOD-1 solid faces (16×16×16) with 4-corner AO
+    let skin = GroundSkin::new(&mut sampler);
     if any_solid {
+        // the land itself: one smooth quad per 2x2 columns of untouched ground
+        for gz in 0..16i32 {
+            for gx in 0..16i32 {
+                if !skin.cell_is_land(gx, gz) || !(0..CS_I).contains(&skin.top[GroundSkin::at(gx * 2, gz * 2)]) {
+                    continue;
+                }
+                let corners = CORNERS.map(|(su, sv)| (FACES[2].u * su + FACES[2].v * sv).max(IVec3::ZERO) + IVec3::new(gx, 0, gz));
+                let pos = corners.map(|c| Vec3::new(c.x as f32 * 2.0 * VOX, skin.corner_y(c.x * 2, c.z * 2), c.z as f32 * 2.0 * VOX));
+                let nrm = corners.map(|c| skin.normal(c.x * 2, c.z * 2));
+                let col = corners.map(|c| skin.corner_colour(c.x * 2, c.z * 2, 2, Vec3::new(0.06, 0.2, 0.03)).extend(1.0).to_array());
+                solid.push_free_quad(pos, nrm, col, false);
+            }
+        }
         let mut mask = [None::<FaceKey>; 16 * 16];
         for fi in 0..6usize {
             let face = &FACES[fi];
@@ -1370,7 +1775,19 @@ fn mesh_chunk_lod1(
                             continue;
                         }
                         let nb = local + face.normal;
-                        let nb_occ = if (0..16).contains(&nb.x) && (0..16).contains(&nb.y) && (0..16).contains(&nb.z) {
+                        let here = skin.cell_is_land(local.x, local.z);
+                        let there = skin.cell_is_land(nb.x, nb.z);
+                        // the cells holding the land's surface, and nothing that stands above it
+                        let near_top = |c: IVec3| (-3..=1).contains(&(c.y * 2 - skin.top[GroundSkin::at(c.x * 2, c.z * 2)]));
+                        // covered by the smooth land above, whose own steps need no sides
+                        if here && near_top(local) && (face.normal == IVec3::Y || (face.normal.y == 0 && there)) {
+                            mask[(v * 16 + u) as usize] = None;
+                            continue;
+                        }
+                        // the land may dip below the top of its cell: keep the sides of what stands in it
+                        let nb_occ = if !here && there && face.normal.y == 0 && near_top(nb) {
+                            false
+                        } else if (0..16).contains(&nb.x) && (0..16).contains(&nb.y) && (0..16).contains(&nb.z) {
                             (occ[nb.y as usize][nb.z as usize] & (1u16 << (nb.x as u32))) != 0
                         } else {
                             border_occluded(&mut sampler, local, face.normal, false)
@@ -1380,7 +1797,9 @@ fn mesh_chunk_lod1(
                             continue;
                         }
                         let ao = compute_ao_levels(local, face, |p| {
-                            if (0..16).contains(&p.x) && (0..16).contains(&p.y) && (0..16).contains(&p.z) {
+                            if skin.is_land(p * 2) {
+                                false
+                            } else if (0..16).contains(&p.x) && (0..16).contains(&p.y) && (0..16).contains(&p.z) {
                                 (occ[p.y as usize][p.z as usize] & (1u16 << (p.x as u32))) != 0
                             } else {
                                 occludes_face(sampler.sample(p.x * 2, p.y * 2, p.z * 2).mat())
@@ -1541,10 +1960,21 @@ fn mesh_chunk_lod1(
                         let hw = width * 0.5;
                         let cx = (lx as f32 + 0.5) * VOX;
                         let cz = (lz as f32 + 0.5) * VOX;
+                        if mat == Mat::GrassBlade {
+                            if skin.is_land(IVec3::new(lx, ly - 1, lz)) {
+                                let root = Vec3::new(cx, ly as f32 * VOX + skin.lift(lx, ly, lz), cz);
+                                push_tuft(&mut grass, root, 1.5 * VOX, base_col, base_col, col_h, 4, 0.5 * VOX, false);
+                                continue;
+                            } else if skin.is_land(IVec3::new(lx, ly - 2, lz)) || skin.is_land(IVec3::new(lx, ly - 3, lz)) {
+                                continue;
+                            }
+                        }
                         // Seat cleanly on top of the LOD-1 solid turf cell so flowers never sink or float
                         let gy_cell = (ly / 2) as usize;
                         let cell_solid = (occ[gy_cell][(lz / 2) as usize] & (1u16 << ((lx / 2) as u32))) != 0;
-                        let y0 = if cell_solid { ((gy_cell + 1) * 2) as f32 * VOX } else { ly as f32 * VOX };
+                        let y0 = if skin.is_land(IVec3::new(lx, ly - 1, lz)) {
+                            ly as f32 * VOX + skin.lift(lx, ly, lz)
+                        } else if cell_solid { ((gy_cell + 1) * 2) as f32 * VOX } else { ly as f32 * VOX };
                         let min = Vec3::new(cx - hw, y0, cz - hw);
                         let max = Vec3::new(cx + hw, y0 + height, cz + hw);
                         for face in &FACES {
@@ -1681,6 +2111,11 @@ mod tests {
     use crate::voxel::Chunk;
     use bevy::mesh::VertexAttributeValues;
 
+    /// A mesh's indices, whichever width it was packed to.
+    fn indices_of(mesh: &Mesh) -> Vec<u32> {
+        mesh.indices().expect("mesh must have indices").iter().map(|i| i as u32).collect()
+    }
+
     fn assert_outward_ccw(mesh: &Mesh) {
         let VertexAttributeValues::Float32x3(positions) = mesh
             .attribute(Mesh::ATTRIBUTE_POSITION)
@@ -1694,9 +2129,7 @@ mod tests {
         else {
             panic!("ATTRIBUTE_NORMAL must be Float32x3");
         };
-        let Some(Indices::U32(indices)) = mesh.indices() else {
-            panic!("mesh must have U32 indices");
-        };
+        let indices = indices_of(mesh);
         assert_eq!(positions.len(), normals.len());
         assert_eq!(indices.len() % 3, 0);
 
@@ -1728,9 +2161,7 @@ mod tests {
         let mesh = m.solid.expect("single stone voxel should produce solid mesh");
 
         assert_eq!(mesh.count_vertices(), 24);
-        let Some(Indices::U32(indices)) = mesh.indices() else {
-            panic!("expected U32 indices");
-        };
+        let indices = indices_of(&mesh);
         assert_eq!(indices.len(), 36);
         assert_outward_ccw(&mesh);
 
@@ -1757,9 +2188,7 @@ mod tests {
 
         // Greedy meshing collapses the 2x1x1 stone bar to 6 merged faces (24 verts, 36 indices)!
         assert_eq!(mesh.count_vertices(), 24);
-        let Some(Indices::U32(indices)) = mesh.indices() else {
-            panic!("expected U32 indices");
-        };
+        let indices = indices_of(&mesh);
         assert_eq!(indices.len(), 36);
         assert_outward_ccw(&mesh);
     }
@@ -1776,15 +2205,88 @@ mod tests {
         let solid = m.solid.expect("turf should emit solid mesh");
         let grass = m.grass.expect("blade should emit into separate grass mesh");
 
-        // Turf emits all 6 faces (24 verts), blade emits 5 faces (20 verts, -Y skipped).
+        // Turf emits all 6 faces (24 verts); the blade voxel becomes a tuft of 6 curved
+        // blades (5 verts each), drawn from both sides (3 triangles x 2).
         assert_eq!(solid.count_vertices(), 24);
-        assert_eq!(grass.count_vertices(), 20);
+        assert_eq!(grass.count_vertices(), 6 * 5);
+        assert_eq!(grass.indices().unwrap().len(), 6 * 3 * 2 * 3);
         assert_outward_ccw(&solid);
-        assert_outward_ccw(&grass);
 
         // With grass_lod = 0 (distant chunk LOD), grass mesh is skipped completely.
         let far_m = mesh_chunk(&world, IVec3::ZERO, 0);
         assert!(far_m.grass.is_none());
+    }
+
+    /// A flat-footed patch of generated land, `n` chunks square, with one column dug out.
+    fn land(dug: Option<IVec3>) -> VoxelWorld {
+        let mut world = VoxelWorld::default();
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                for cy in -1..=1 {
+                    world.chunks.insert(IVec3::new(cx, cy, cz), Chunk::new_empty());
+                }
+            }
+        }
+        for z in -CS_I..2 * CS_I {
+            for x in -CS_I..2 * CS_I {
+                let top = (terrain::height(Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * VOX) * VOX_PER_M).floor() as i32;
+                for y in top - 4..=top {
+                    world.set(IVec3::new(x, y, z), Voxel::new(Mat::GrassTurf, 90, 140, 60));
+                }
+            }
+        }
+        if let Some(d) = dug {
+            let top = (terrain::height(Vec2::new(d.x as f32 + 0.5, d.z as f32 + 0.5) * VOX) * VOX_PER_M).floor() as i32;
+            world.set(IVec3::new(d.x, top, d.z), Voxel::AIR);
+        }
+        world
+    }
+
+    /// Upward-facing vertices of a mesh, chunk-local.
+    fn tops(mesh: &Mesh) -> Vec<Vec3> {
+        let VertexAttributeValues::Float32x3(p) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() else { unreachable!() };
+        let VertexAttributeValues::Float32x3(n) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap() else { unreachable!() };
+        p.iter().zip(n).filter(|(_, n)| n[1] > 0.5).map(|(p, _)| Vec3::from_array(*p)).collect()
+    }
+
+    #[test]
+    fn untouched_land_is_smooth_at_both_lods() {
+        let world = land(None);
+        for lod in [0, 1] {
+            let mesh = mesh_chunk_lod(&world, IVec3::ZERO, 0, lod, true, true).solid.unwrap();
+            let tops = tops(&mesh);
+            assert!(tops.len() >= 16 * 16 * 4);
+            for p in tops {
+                let want = terrain::height(Vec2::new(p.x, p.z)) + 0.5 * VOX;
+                assert!((p.y - want).abs() < 0.02, "lod {lod}: surface at {p} should be at {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn distant_rails_over_smooth_land_keep_all_their_sides() {
+        let mut world = land(None);
+        let y = 20;
+        for x in 8..16 {
+            for z in 10..12 {
+                for y in y..y + 2 {
+                    world.set(IVec3::new(x, y, z), Voxel::new(Mat::Wood, 150, 120, 90));
+                }
+            }
+        }
+        let mesh = mesh_chunk_lod(&world, IVec3::ZERO, 0, 1, true, true).solid.unwrap();
+        let VertexAttributeValues::Float32x3(p) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() else { unreachable!() };
+        let rail = p.iter().filter(|p| p[1] >= y as f32 * VOX - 1e-4).count();
+        assert_eq!(rail, 24, "a rail in the air is a closed box");
+    }
+
+    #[test]
+    fn dug_ground_keeps_its_voxel_edges() {
+        let d = IVec3::new(12, 0, 12);
+        let mesh = mesh_chunk_lod(&land(Some(d)), IVec3::ZERO, 0, 0, true, true).solid.unwrap();
+        let floor = (terrain::height(Vec2::splat(12.5 * VOX)) * VOX_PER_M).floor() * VOX;
+        let hole = tops(&mesh).into_iter().filter(|p| (p.x - 12.5 * VOX).abs() < 0.6 * VOX && (p.z - 12.5 * VOX).abs() < 0.6 * VOX && (p.y - floor).abs() < 1e-4).count();
+        assert!(hole >= 4, "the hole should have a flat floor one voxel down");
     }
 
     #[test]
@@ -1855,9 +2357,7 @@ mod tests {
         let mesh = b.build();
         // 5 cubes (30 raw faces) minus 10 shared faces (8 horizontal in 2x2 + 2 vertical at (0,0,0)/(0,1,0)) = 20 faces.
         assert_eq!(mesh.count_vertices(), 80);
-        let Some(Indices::U32(indices)) = mesh.indices() else {
-            panic!("expected U32 indices");
-        };
+        let indices = indices_of(&mesh);
         assert_eq!(indices.len(), 120);
         assert_outward_ccw(&mesh);
 

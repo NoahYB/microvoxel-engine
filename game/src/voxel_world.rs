@@ -1761,36 +1761,20 @@ fn stamp_world_details(buf: &mut StampBuf) {
 
 impl WorldStamps {
     pub fn build(demo: bool) -> WorldStamps {
-        let t0 = std::time::Instant::now();
         let mut buf = StampBuf::new();
         let f = farm::farm();
-        let t_farm = t0.elapsed().as_secs_f32();
 
         stamp_farmhouse(&mut buf);
         stamp_painted_fences(&mut buf, &f.geo[PAINTED]);
-        let t_house = t0.elapsed().as_secs_f32();
         stamp_trees_and_rocks(&mut buf, f);
-        let t_trees = t0.elapsed().as_secs_f32();
         stamp_table(&mut buf);
         stamp_deposit_box(&mut buf);
         stamp_world_details(&mut buf);
         if demo {
             stamp_demo_plot_and_channel(&mut buf);
         }
-        let t_details = t0.elapsed().as_secs_f32();
 
-        let out = buf.finish(demo);
-        let t_fin = t0.elapsed().as_secs_f32();
-        info!(
-            "WorldStamps::build timings: farm={:.2}s house+fences={:.2}s trees+rocks={:.2}s details={:.2}s finish={:.2}s total={:.2}s",
-            t_farm,
-            t_house - t_farm,
-            t_trees - t_house,
-            t_details - t_trees,
-            t_fin - t_details,
-            t_fin
-        );
-        out
+        buf.finish(demo)
     }
 
     /// Inclusive `(min_cy, max_cy)` chunk Y range for the `4 m × 4 m` column `(cx, cz)`.

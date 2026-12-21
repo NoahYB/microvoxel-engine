@@ -89,8 +89,8 @@ const FULL_DETAIL_RADIUS_CHUNKS: i32 = 5;
 const CANOPY_FULL_DETAIL_RADIUS_CHUNKS: i32 = 3;
 /// Radius in chunks where even flat ground casts shadows (matches near shadow cascade `14 m`).
 const NEAR_SHADOW_RADIUS_CHUNKS: i32 = 3;
-/// Radius in chunks for shadow-casting live chunks (`7 * 4 m = 28 m`).
-const SHADOW_RADIUS_CHUNKS: i32 = 7;
+/// Radius in chunks for shadow-casting live chunks (`6 * 4 m = 24 m`).
+const SHADOW_RADIUS_CHUNKS: i32 = 6;
 /// Radius for stepped macro-voxel distant horizon chunks (`64 m` each).
 #[allow(dead_code)]
 const FAR_RADIUS_M: f32 = 420.0;
@@ -101,7 +101,7 @@ const MAX_GEN_APPLY_PER_FRAME: usize = 24;
 /// Max concurrent background chunk meshing tasks on `AsyncComputeTaskPool`.
 const MAX_INFLIGHT_MESH: usize = 16;
 /// Max completed chunk meshes uploaded to the GPU per frame during interactive walking.
-const MAX_MESH_UPLOAD_PER_FRAME: usize = 8;
+const MAX_MESH_UPLOAD_PER_FRAME: usize = 4;
 /// Max player-modified / cellular-sim chunks remeshed immediately per frame (for instant dig feedback).
 const SYNC_MODIFIED_MESH_BUDGET: usize = 4;
 /// Max concurrent background `FarHorizon` chunk rebuild tasks on `AsyncComputeTaskPool`.
@@ -109,7 +109,7 @@ const MAX_INFLIGHT_FAR: usize = 2;
 /// Max completed `FarHorizon` meshes uploaded to the GPU per frame during interactive walking.
 const MAX_FAR_UPLOAD_PER_FRAME: usize = 1;
 /// Max out-of-range chunk entities despawned per frame to avoid GPU slab-free bursts.
-const MAX_DESPAWN_PER_FRAME: usize = 12;
+const MAX_DESPAWN_PER_FRAME: usize = 8;
 /// Cellular simulation tick interval (seconds -> 18 Hz).
 const SIM_DT: f32 = 1.0 / 18.0;
 

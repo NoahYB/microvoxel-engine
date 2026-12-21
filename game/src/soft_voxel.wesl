@@ -7,7 +7,11 @@ import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    mesh_view_bindings as view_bindings,
     mesh_view_bindings::view,
+    shadow_sampling::sample_shadow_map_hardware,
+    shadows::{get_cascade_index, world_to_directional_light_local},
+    utils::interleaved_gradient_noise,
 };
 
 struct SoftVoxel {
@@ -20,6 +24,76 @@ struct SoftVoxel {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> soft: SoftVoxel;
+
+// How dark a full shadow gets: a little of the sun always scatters in, so a
+// shadow stays in the colour of the thing it falls on.
+const SHADOW_FILL: f32 = 0.14;
+// Shadow edge half-widths in metres: right at the foot of a thing, and at most.
+const EDGE_NEAR: f32 = 0.07;
+const EDGE_FAR: f32 = 0.85;
+// How fast an edge widens with the distance to whatever casts it.
+const EDGE_SPREAD: f32 = 0.13;
+// The search for casters reaches this far around a point.
+const SEARCH: f32 = 0.5;
+
+// Sun or moon light reaching a point, 0..1, with edges that soften the further
+// the shadow has fallen. Samples lie in the plane of the surface, so wide edges
+// don't make it shade itself.
+fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
+    if view_bindings::lights.n_directional_lights == 0u {
+        return 1.0;
+    }
+    let light = &view_bindings::lights.directional_lights[0];
+    let view_z = (view.view_from_world * vec4<f32>(p, 1.0)).z;
+    let c = get_cascade_index(0u, view_z);
+    if c >= (*light).num_cascades {
+        return 1.0;
+    }
+    let l = (*light).direction_to_light.xyz;
+    let layer = i32((*light).depth_texture_base_index + c);
+    let texel = (*light).cascades[c].texel_size;
+    let at = p + n * ((*light).shadow_normal_bias * texel + 0.01) + l * ((*light).shadow_depth_bias + texel);
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.7);
+    let tx = normalize(cross(up, n));
+    let ty = cross(n, tx);
+    let size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    // stored depth per metre along the light
+    let m = (*light).cascades[c].clip_from_world;
+    let per_m = max(abs(dot(vec3<f32>(m[0].z, m[1].z, m[2].z), l)), 1e-6);
+    let spin = interleaved_gradient_noise(frag, 1u) * 6.2831853;
+
+    // how far away is whatever stands in the light?
+    var gap = 0.0;
+    var hits = 0.0;
+    for (var i = 0; i < 8; i += 1) {
+        let r = sqrt((f32(i) + 0.5) / 8.0) * SEARCH;
+        let a = f32(i) * 2.3999632 + spin;
+        let q = world_to_directional_light_local(0u, c, vec4<f32>(at + (tx * cos(a) + ty * sin(a)) * r, 1.0));
+        if q.w > 0.0 {
+            let d = textureLoad(view_bindings::directional_shadow_textures, vec2<i32>(q.xy * size), layer, 0);
+            if d > q.z {
+                gap += (d - q.z) / per_m;
+                hits += 1.0;
+            }
+        }
+    }
+    if hits < 0.5 {
+        return 1.0;
+    }
+    let edge = clamp(EDGE_NEAR + gap / hits * EDGE_SPREAD, max(EDGE_NEAR, texel * 1.5), EDGE_FAR);
+
+    var sum = 0.0;
+    for (var i = 0; i < 16; i += 1) {
+        let r = sqrt((f32(i) + 0.5) / 16.0) * edge;
+        let a = f32(i) * 2.3999632 + spin;
+        let q = world_to_directional_light_local(0u, c, vec4<f32>(at + (tx * cos(a) + ty * sin(a)) * r, 1.0));
+        sum += select(1.0, sample_shadow_map_hardware(q.xy, q.z, layer), q.w > 0.0);
+    }
+    // shadows fade out before the last cascade ends
+    let last = (*light).cascades[(*light).num_cascades - 1u].far_bound;
+    let lit = mix(sum / 16.0, 1.0, smoothstep(last * 0.75, last * 0.98, -view_z));
+    return mix(SHADOW_FILL, 1.0, smoothstep(0.0, 1.0, lit));
+}
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
@@ -49,6 +123,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
         pbr.N = normalize(raw_n + vec3<f32>(0.0, side_w, 0.0) + organic);
 
+        // Use our own soft shadow in place of Bevy's: a huge normal offset puts its
+        // lookup outside the shadow map (fully lit), then the factor scales the sun.
+        let sun_seen = soft_sun(p, raw_n, in.position.xy);
+        pbr.directional_shadow_factor = sun_seen;
+        pbr.world_normal = normalize(soft.light_cozy.xyz) * 1.0e6;
         var lit = apply_pbr_lighting(pbr);
 
         // 3. Wrapped diffuse sun bounce: lifts harsh 90-degree & grazing side faces
