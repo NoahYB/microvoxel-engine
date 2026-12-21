@@ -101,26 +101,26 @@ fn vertex(in: Vertex) -> VertexOutput {
 // shadow stays in the colour of the thing it falls on.
 const SHADOW_FILL: f32 = 0.14;
 // Shadow edge half-widths in metres: right at the foot of a thing, and at most.
-const EDGE_NEAR: f32 = 0.07;
-const EDGE_FAR: f32 = 0.85;
+const EDGE_NEAR: f32 = 0.10;
+const EDGE_FAR: f32 = 1.10;
 // How fast an edge widens with the distance to whatever casts it.
-const EDGE_SPREAD: f32 = 0.13;
-// The search for casters reaches this far around a point.
-const SEARCH: f32 = 0.5;
+const EDGE_SPREAD: f32 = 0.18;
+// Samples per edge: a first few tell whether a point is in an edge at all, and only
+// there are the rest taken. There is no temporal smoothing to hide a low count.
+const SEARCH: i32 = 10;
+const FIRST: i32 = 8;
+const TAPS: i32 = 32;
 
-// Sun or moon light reaching a point, 0..1, with edges that soften the further
-// the shadow has fallen. Samples lie in the plane of the surface, so wide edges
-// don't make it shade itself.
-fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
-    if view_bindings::lights.n_directional_lights == 0u {
-        return 1.0;
-    }
+// Point `i` of `n` spread evenly over a unit disc.
+fn disc(i: i32, n: i32, spin: f32) -> vec2<f32> {
+    let a = f32(i) * 2.3999632 + spin;
+    return vec2<f32>(cos(a), sin(a)) * sqrt((f32(i) + 0.5) / f32(n));
+}
+
+// Light reaching `p` as shadow cascade `c` sees it, 0..1. Samples lie in the plane of
+// the surface, rising slightly outward, so wide edges don't make it shade itself.
+fn cascade_sun(c: u32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
     let light = &view_bindings::lights.directional_lights[0];
-    let view_z = (view.view_from_world * vec4<f32>(p, 1.0)).z;
-    let c = get_cascade_index(0u, view_z);
-    if c >= (*light).num_cascades {
-        return 1.0;
-    }
     let l = (*light).direction_to_light.xyz;
     let layer = i32((*light).depth_texture_base_index + c);
     let texel = (*light).cascades[c].texel_size;
@@ -132,38 +132,72 @@ fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
     // stored depth per metre along the light
     let m = (*light).cascades[c].clip_from_world;
     let per_m = max(abs(dot(vec3<f32>(m[0].z, m[1].z, m[2].z), l)), 1e-6);
-    let spin = interleaved_gradient_noise(frag, 1u) * 6.2831853;
 
-    // how far away is whatever stands in the light?
+    // How far away is whatever stands in the light? Looks as far out as the widest
+    // edge reaches, so no edge is cut short.
     var gap = 0.0;
     var hits = 0.0;
-    for (var i = 0; i < 8; i += 1) {
-        let r = sqrt((f32(i) + 0.5) / 8.0) * SEARCH;
-        let a = f32(i) * 2.3999632 + spin;
-        let q = world_to_directional_light_local(0u, c, vec4<f32>(at + (tx * cos(a) + ty * sin(a)) * r, 1.0));
+    for (var i = 0; i < SEARCH; i += 1) {
+        let o = disc(i, SEARCH, spin) * EDGE_FAR;
+        let q = world_to_directional_light_local(0u, c, vec4<f32>(at + tx * o.x + ty * o.y + n * (length(o) * 0.06), 1.0));
         if q.w > 0.0 {
             let d = textureLoad(view_bindings::directional_shadow_textures, vec2<i32>(q.xy * size), layer, 0);
             if d > q.z {
-                gap += (d - q.z) / per_m;
-                hits += 1.0;
+                // a caster only counts if its own edge would reach this far, and the
+                // little steps between blocks of ground don't count at all
+                let far = (d - q.z) / per_m;
+                let w = smoothstep(0.03, 0.10, far) * smoothstep(0.6, 1.2, (EDGE_NEAR + far * EDGE_SPREAD + texel) / max(length(o), 0.01));
+                gap += far * w;
+                hits += w;
             }
         }
     }
-    if hits < 0.5 {
+    if hits < 0.01 {
         return 1.0;
     }
-    let edge = clamp(EDGE_NEAR + gap / hits * EDGE_SPREAD, max(EDGE_NEAR, texel * 1.5), EDGE_FAR);
+    let edge = clamp(EDGE_NEAR + gap / max(hits, 0.01) * EDGE_SPREAD, max(EDGE_NEAR, texel * 1.5), EDGE_FAR);
 
     var sum = 0.0;
-    for (var i = 0; i < 16; i += 1) {
-        let r = sqrt((f32(i) + 0.5) / 16.0) * edge;
-        let a = f32(i) * 2.3999632 + spin;
-        let q = world_to_directional_light_local(0u, c, vec4<f32>(at + (tx * cos(a) + ty * sin(a)) * r, 1.0));
+    var count = 0;
+    for (var i = 0; i < TAPS; i += 1) {
+        // the first few are spread over the whole disc, the rest fill it in
+        let k = select(i - FIRST, i, i < FIRST);
+        let o = disc(k, select(TAPS - FIRST, FIRST, i < FIRST), spin + select(1.3, 0.0, i < FIRST)) * edge;
+        let q = world_to_directional_light_local(0u, c, vec4<f32>(at + tx * o.x + ty * o.y + n * (length(o) * 0.06), 1.0));
         sum += select(1.0, sample_shadow_map_hardware(q.xy, q.z, layer), q.w > 0.0);
+        count += 1;
+        if count == FIRST && (sum < 0.01 || sum > f32(FIRST) - 0.01) {
+            break;
+        }
+    }
+    return sum / f32(count);
+}
+
+// Sun or moon light reaching a point, with edges that soften the further the shadow
+// has fallen.
+fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
+    if view_bindings::lights.n_directional_lights == 0u {
+        return 1.0;
+    }
+    let light = &view_bindings::lights.directional_lights[0];
+    let view_z = (view.view_from_world * vec4<f32>(p, 1.0)).z;
+    let c = get_cascade_index(0u, view_z);
+    if c >= (*light).num_cascades {
+        return 1.0;
+    }
+    let spin = interleaved_gradient_noise(frag, 1u) * 6.2831853;
+    var lit = cascade_sun(c, p, n, spin);
+    // ease into the next, coarser cascade instead of switching at a line
+    if c + 1u < (*light).num_cascades {
+        let bound = (*light).cascades[c].far_bound;
+        let k = smoothstep(bound * 0.85, bound, -view_z);
+        if k > 0.0 {
+            lit = mix(lit, cascade_sun(c + 1u, p, n, spin), k);
+        }
     }
     // shadows fade out before the last cascade ends
     let last = (*light).cascades[(*light).num_cascades - 1u].far_bound;
-    let lit = mix(sum / 16.0, 1.0, smoothstep(last * 0.75, last * 0.98, -view_z));
+    lit = mix(lit, 1.0, smoothstep(last * 0.75, last * 0.98, -view_z));
     return mix(SHADOW_FILL, 1.0, smoothstep(0.0, 1.0, lit));
 }
 

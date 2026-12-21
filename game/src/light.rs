@@ -290,6 +290,8 @@ struct SkyKeyframe {
     ev100: f32,
 }
 
+// Daylight is golden all day, not only at its ends. Only the light on things is warm:
+// the sky and the haze keep their blues and greens, or the distance turns to smog.
 const CRISP_KEYS: &[SkyKeyframe] = &[
     SkyKeyframe {
         hour: 0.0,
@@ -326,9 +328,9 @@ const CRISP_KEYS: &[SkyKeyframe] = &[
     },
     SkyKeyframe {
         hour: 8.5,
-        sun_rgb: [1.0, 0.90, 0.78],
-        sun_lux: 29_500.0,
-        sky_rgb: [0.80, 0.86, 0.95],
+        sun_rgb: [1.0, 0.84, 0.62],
+        sun_lux: 31_600.0,
+        sky_rgb: [0.87, 0.86, 0.85],
         sky_brightness: 3_400.0,
         fog_rgb: [0.77, 0.84, 0.90],
         fog_density: 0.00175,
@@ -337,9 +339,9 @@ const CRISP_KEYS: &[SkyKeyframe] = &[
     },
     SkyKeyframe {
         hour: 12.0,
-        sun_rgb: [1.0, 0.96, 0.88],
-        sun_lux: 37_500.0,
-        sky_rgb: [0.82, 0.88, 0.96],
+        sun_rgb: [1.0, 0.88, 0.68],
+        sun_lux: 39_800.0,
+        sky_rgb: [0.87, 0.86, 0.85],
         sky_brightness: 4_000.0,
         fog_rgb: [0.78, 0.86, 0.91],
         fog_density: 0.0016,
@@ -348,9 +350,9 @@ const CRISP_KEYS: &[SkyKeyframe] = &[
     },
     SkyKeyframe {
         hour: 15.0,
-        sun_rgb: [1.0, 0.92, 0.80],
-        sun_lux: 32_000.0,
-        sky_rgb: [0.80, 0.86, 0.94],
+        sun_rgb: [1.0, 0.83, 0.58],
+        sun_lux: 34_200.0,
+        sky_rgb: [0.87, 0.86, 0.85],
         sky_brightness: 3_400.0,
         fog_rgb: [0.76, 0.84, 0.88],
         fog_density: 0.0019,
@@ -428,9 +430,9 @@ const DREAM_KEYS: &[SkyKeyframe] = &[
     },
     SkyKeyframe {
         hour: 8.5,
-        sun_rgb: [1.0, 0.89, 0.74],
-        sun_lux: 31_000.0,
-        sky_rgb: [0.82, 0.86, 0.93],
+        sun_rgb: [1.0, 0.84, 0.62],
+        sun_lux: 33_200.0,
+        sky_rgb: [0.87, 0.86, 0.85],
         sky_brightness: 3_850.0,
         fog_rgb: [0.77, 0.86, 0.90],
         fog_density: 0.00155,
@@ -439,9 +441,9 @@ const DREAM_KEYS: &[SkyKeyframe] = &[
     },
     SkyKeyframe {
         hour: 12.0,
-        sun_rgb: [1.0, 0.94, 0.82],
-        sun_lux: 38_500.0,
-        sky_rgb: [0.82, 0.86, 0.93],
+        sun_rgb: [1.0, 0.88, 0.68],
+        sun_lux: 40_800.0,
+        sky_rgb: [0.87, 0.86, 0.85],
         sky_brightness: 4_400.0,
         fog_rgb: [0.76, 0.87, 0.91],
         fog_density: 0.00145,
@@ -450,9 +452,9 @@ const DREAM_KEYS: &[SkyKeyframe] = &[
     },
     SkyKeyframe {
         hour: 15.0,
-        sun_rgb: [1.0, 0.90, 0.72],
-        sun_lux: 34_000.0,
-        sky_rgb: [0.82, 0.86, 0.93],
+        sun_rgb: [1.0, 0.83, 0.58],
+        sun_lux: 36_400.0,
+        sky_rgb: [0.87, 0.86, 0.85],
         sky_brightness: 4_100.0,
         fog_rgb: [0.77, 0.86, 0.88],
         fog_density: 0.00155,

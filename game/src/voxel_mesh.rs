@@ -760,7 +760,7 @@ fn mesh_chunk_lod0(
     }
 
     // 1. Greedy-merged opaque solid faces across all 6 directions with exact 4-corner AO
-    let skin = GroundSkin::new(&mut sampler);
+    let skin = GroundSkin::new(&mut sampler, false);
     let mut mask = [None::<FaceKey>; 32 * 32];
     for fi in 0..6usize {
         let face = &FACES[fi];
@@ -794,14 +794,14 @@ fn mesh_chunk_lod0(
                             occludes_face(sampler.sample(p.x, p.y, p.z).mat())
                         }
                     });
-                    if skin.emit_face(&mut solid, fi, local, vox, ao) {
+                    if skin.emit_face(&mut solid, fi, local, ao) {
                         // short sward on every bit of open turf, so the lawn is made of grass too
                         if fi == 2 && grass_lod >= 2 && vox.mat() == Mat::GrassTurf && sampler.sample(local.x, local.y + 1, local.z).mat() == Mat::Air {
                             let g = coord * CS_I + local;
                             let seed = terrain::pcg(terrain::pcg(g.x as u32 ^ 0x51ed) ^ (g.z as u32).wrapping_mul(0x85eb_ca6b));
                             let root = Vec3::new(local.x as f32 + 0.5, local.y as f32 + 1.0, local.z as f32 + 0.5) * VOX
                                 + Vec3::Y * skin.lift(local.x, local.y + 1, local.z);
-                            let c = skin.corner_colour(local.x, local.z, 2, vox.linear_rgb());
+                            let c = skin.block_colour(local.x, local.z);
                             let (blades, width) = if grass_lod == 3 { (3, 0.15 * VOX) } else { (1, 0.40 * VOX) };
                             push_tuft(&mut grass, root, 0.62 * VOX, c * 1.25, c * 1.12, seed, blades, width, false);
                         }
@@ -1065,8 +1065,8 @@ fn mesh_chunk_lod0(
                 }
             }
 
-            // Run the water a little way under the smooth bank, so the waterline is
-            // where the two surfaces meet instead of a row of voxel corners.
+            // Run the water a little way under the bank, since a block
+            // of the bank may sit a little below the water's level.
             if skin.any && coord.y * CS_I + ly == (terrain::WATER_Y * VOX_PER_M - 0.5).floor() as i32 {
                 for lz in 0..CS_I {
                     for lx in 0..CS_I {
@@ -1144,12 +1144,14 @@ fn mesh_chunk_lod0(
     }
 }
 
-/// The smooth skin over untouched natural ground.
+/// The surface of untouched natural ground: square blocks, loosely laid.
 ///
-/// Where the top of a column is still the land as generated, its surface follows
-/// the true terrain height instead of stepping by whole voxels, and colours blend
-/// from column to column, so neither stairs nor tiles show. Columns that were dug,
-/// built on or stamped over are not `soft` and keep their crisp voxel shape.
+/// Where the top of a column is still the land as generated, it is drawn as a flat
+/// square-edged block, but not on the rigid voxel lattice: neighbouring columns join
+/// into blocks of mixed sizes, each sitting at the true height of the land there, give
+/// or take a quarter voxel. Slopes then fall in many small uneven steps instead of
+/// long whole-voxel terraces. Columns that were dug, built on or stamped over are not
+/// `soft` and keep their exact voxel shape, and so do the columns right beside them.
 /// Every rule depends only on world position, so neighbouring chunks agree.
 struct GroundSkin {
     /// per column, `-2..=33` on both axes
@@ -1159,6 +1161,12 @@ struct GroundSkin {
     soft: [bool; Self::N * Self::N],
     /// the top voxel's linear colour, `None` where its chunk isn't loaded
     colour: [Option<Vec3>; Self::N * Self::N],
+    mat: [Mat; Self::N * Self::N],
+    /// chunk-local height of the column's block, `-1..=32`
+    flat: [f32; Self::N * Self::N],
+    origin: IVec3,
+    /// LOD 1: every block is one 2x2 cell
+    coarse: bool,
     /// world y of the chunk's floor
     y0: f32,
     any: bool,
@@ -1167,17 +1175,21 @@ struct GroundSkin {
 impl GroundSkin {
     const N: usize = 36;
 
-    fn new(sampler: &mut ChunkSampler) -> Box<Self> {
+    fn new(sampler: &mut ChunkSampler, coarse: bool) -> Box<Self> {
         let mut g = Box::new(Self {
             height: [0.0; Self::N * Self::N],
             top: [i32::MIN; Self::N * Self::N],
             soft: [false; Self::N * Self::N],
             colour: [None; Self::N * Self::N],
+            mat: [Mat::Air; Self::N * Self::N],
+            flat: [0.0; Self::N * Self::N],
+            origin: sampler.nb.coord * CS_I,
+            coarse,
             y0: (sampler.nb.coord.y * CS_I) as f32 * VOX,
             any: false,
         });
         let origin = sampler.nb.coord * CS_I;
-        // far above or below the land there is no surface to smooth
+        // far above or below the land there is no surface to lay
         let mid = terrain::height(Vec2::new(origin.x as f32 + 16.0, origin.z as f32 + 16.0) * VOX);
         if (mid - (g.y0 + 2.0)).abs() > 12.0 {
             return g;
@@ -1190,10 +1202,12 @@ impl GroundSkin {
                 let top = (h * VOX_PER_M).floor() as i32 - origin.y;
                 g.height[i] = h;
                 g.top[i] = top;
+                g.flat[i] = (top + 1) as f32 * VOX;
                 if !(-CS_I..2 * CS_I - 1).contains(&top) {
                     continue;
                 }
                 let vox = sampler.sample(x, top, z);
+                g.mat[i] = vox.mat();
                 g.soft[i] = matches!(
                     vox.mat(),
                     Mat::GrassTurf | Mat::Soil | Mat::WetSoil | Mat::TilledSoil | Mat::ForestHumus | Mat::Sand | Mat::Clay | Mat::Stone
@@ -1202,6 +1216,17 @@ impl GroundSkin {
                     g.any |= (0..CS_I).contains(&top) || (0..CS_I).contains(&(top + 1));
                     if sampler.is_loaded(x, top, z) {
                         g.colour[i] = Some(vox.linear_rgb());
+                    }
+                }
+            }
+        }
+        if g.any {
+            for z in -1..33 {
+                for x in -1..33 {
+                    let i = Self::at(x, z);
+                    let beside_edge = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| !g.soft[Self::at(x + dx, z + dz)]);
+                    if g.soft[i] && (coarse || !beside_edge) {
+                        g.flat[i] = g.block_y(x, z);
                     }
                 }
             }
@@ -1229,26 +1254,77 @@ impl GroundSkin {
         self.any && [(0, 0), (1, 0), (0, 1), (1, 1)].iter().all(|&(dx, dz)| self.soft[Self::at(gx * 2 + dx, gz * 2 + dz)])
     }
 
-    /// Chunk-local height of the smooth surface at the corner `(x, z)`, `-1..=33`.
-    #[inline]
-    fn corner_y(&self, x: i32, z: i32) -> f32 {
-        let h = self.height[Self::at(x - 1, z - 1)] + self.height[Self::at(x, z - 1)] + self.height[Self::at(x - 1, z)] + self.height[Self::at(x, z)];
-        h * 0.25 + 0.5 * VOX - self.y0
+    /// The block a column belongs to: its lowest corner and its size, in columns.
+    fn block(&self, x: i32, z: i32) -> (i32, i32, i32, i32) {
+        if self.coarse {
+            return (x.div_euclid(2) * 2, z.div_euclid(2) * 2, 2, 2);
+        }
+        // rows of 2x2 tiles, some shifted by a column, each tile left whole or split
+        // into two or four; the rows run the other way in every other patch or so, so
+        // that no joint carries on for long
+        const PATCH: i32 = 8;
+        let (gx, gz) = (x + self.origin.x, z + self.origin.z);
+        let (px, pz) = (gx.div_euclid(PATCH), gz.div_euclid(PATCH));
+        let turned = Self::roll(px, pz, 0x74d3) & 1 == 1;
+        let (a, b) = if turned { (gz, gx) } else { (gx, gz) };
+        let row = b.div_euclid(2);
+        let shift = (Self::roll(row, px ^ pz, 0x6b1d) & 1) as i32;
+        let tile = (a + shift).div_euclid(2);
+        let (a0, b0) = (tile * 2 - shift, row * 2);
+        let (a0, b0, w, d) = match Self::roll(tile, row, 0x2f3a) % 10 {
+            0..=2 => (a0, b0, 2, 2),
+            3 | 4 => (a, b0, 1, 2),
+            5 | 6 => (a0, b, 2, 1),
+            _ => (a, b, 1, 1),
+        };
+        let (x0, z0, w, d) = if turned { (b0, a0, d, w) } else { (a0, b0, w, d) };
+        // a block ends where its patch does
+        let (x1, z1) = ((x0 + w).min((px + 1) * PATCH), (z0 + d).min((pz + 1) * PATCH));
+        let (x0, z0) = (x0.max(px * PATCH), z0.max(pz * PATCH));
+        (x0 - self.origin.x, z0 - self.origin.z, x1 - x0, z1 - z0)
     }
 
-    /// Where a voxel corner at level `y` moves to, if it lies on the smooth surface.
     #[inline]
-    fn snap(&self, x: i32, y: i32, z: i32) -> Option<f32> {
-        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-        for (dx, dz) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
-            let i = Self::at(x + dx, z + dz);
-            if !self.soft[i] {
-                return None;
+    fn roll(a: i32, b: i32, salt: u32) -> u32 {
+        terrain::pcg(terrain::pcg(a as u32 ^ salt) ^ (b as u32).wrapping_mul(0x85eb_ca6b)) >> 8
+    }
+
+    /// Chunk-local height of a column's block: the land's own, to a quarter voxel, and
+    /// here and there a quarter up or down.
+    fn block_y(&self, x: i32, z: i32) -> f32 {
+        const STEP: f32 = 0.25 * VOX;
+        let (x0, z0, w, d) = self.block(x, z);
+        let mut sum = 0.0;
+        for cz in z0..z0 + d {
+            for cx in x0..x0 + w {
+                sum += self.height[Self::at(cx, cz)];
             }
-            lo = lo.min(self.top[i] + 1);
-            hi = hi.max(self.top[i] + 1);
         }
-        (lo..=hi).contains(&y).then(|| self.corner_y(x, z))
+        let y = sum / (w * d) as f32 + 0.5 * VOX;
+        let nudge = match Self::roll(x0 + self.origin.x, z0 + self.origin.z, 0x91c7) % 8 {
+            0 | 1 => -1.0,
+            2 | 3 => 1.0,
+            _ => 0.0,
+        };
+        ((y / STEP).round() + nudge) * STEP - self.y0
+    }
+
+    /// One colour for the whole block, drawn a little toward that of the land around it.
+    fn block_colour(&self, x: i32, z: i32) -> Vec3 {
+        let own = Self::at(x, z);
+        let (x0, z0, w, d) = self.block(x, z);
+        let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+        for cz in z0..z0 + d {
+            for cx in x0..x0 + w {
+                let i = Self::at(cx, cz);
+                if let (Some(c), true) = (self.colour[i], self.mat[i] == self.mat[own]) {
+                    sum += c;
+                    n += 1.0;
+                }
+            }
+        }
+        let c = if n > 0.0 { sum / n } else { Vec3::new(0.06, 0.2, 0.03) };
+        c.lerp(self.corner_colour(x, z, 2, c), 0.35)
     }
 
     #[inline]
@@ -1273,57 +1349,76 @@ impl GroundSkin {
         if n > 0.0 { sum / n } else { fallback }
     }
 
-    /// How far the smooth surface sits above (or below) a column's voxel top.
+    /// How far a column's block sits above (or below) its voxel top.
     #[inline]
     fn lift(&self, x: i32, y: i32, z: i32) -> f32 {
         let i = Self::at(x, z);
         if !self.any || !self.soft[i] || !(1..=5).contains(&(y - self.top[i])) {
             return 0.0;
         }
-        let level = (self.top[i] + 1) as f32 * VOX;
-        let mut sum = 0.0;
-        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            sum += self.snap(x + dx, self.top[i] + 1, z + dz).unwrap_or(level);
-        }
-        sum * 0.25 - level
+        self.flat[i] - (self.top[i] + 1) as f32 * VOX
     }
 
-    /// If the exposed face of `local` touches the smooth surface, emit it here and
-    /// return true. Faces between two steps of the land collapse to nothing.
-    fn emit_face(&self, buf: &mut MeshBuf, fi: usize, local: IVec3, vox: Voxel, ao: [u8; 4]) -> bool {
-        if !self.any {
+    /// If this exposed face of `local` belongs to the land's own blocks, draw what is
+    /// needed of it here and return true.
+    fn emit_face(&self, buf: &mut MeshBuf, fi: usize, local: IVec3, ao: [u8; 4]) -> bool {
+        if !self.is_land(local) {
             return false;
         }
-        let face = &FACES[fi];
-        let is_top = face.normal == IVec3::Y && self.soft[Self::at(local.x, local.z)] && self.top[Self::at(local.x, local.z)] == local.y;
-        let mut pos = [Vec3::ZERO; 4];
-        let mut nrm = [face.normal.as_vec3(); 4];
-        let mut col = [[0.0; 4]; 4];
-        let mut touched = is_top;
-        for (i, &(su, sv)) in CORNERS.iter().enumerate() {
-            let dir = face.normal + face.u * su + face.v * sv;
-            let c = local + dir.max(IVec3::ZERO);
-            pos[i] = c.as_vec3() * VOX;
-            if let Some(y) = self.snap(c.x, c.y, c.z) {
-                pos[i].y = y;
-                touched = true;
-                if is_top {
-                    nrm[i] = self.normal(c.x, c.z);
-                }
+        let n = FACES[fi].normal;
+        if n == IVec3::Y && local.y == self.top[Self::at(local.x, local.z)] {
+            self.emit_block(buf, local.x, local.z, ao);
+            return true;
+        }
+        // a step down to more land: drawn with the block's top
+        let nb = Self::at(local.x + n.x, local.z + n.z);
+        n.y == 0 && self.soft[nb] && local.y > self.top[nb]
+    }
+
+    /// The flat top of one column (one 2x2 cell when `coarse`), and its sides down to
+    /// lower neighbours.
+    fn emit_block(&self, buf: &mut MeshBuf, x: i32, z: i32, ao: [u8; 4]) {
+        let size = if self.coarse { 2 } else { 1 };
+        let y = self.flat[Self::at(x, z)];
+        let base = self.block_colour(x, z);
+        let corners = CORNERS.map(|(su, sv)| {
+            let c = (FACES[2].u * su + FACES[2].v * sv).max(IVec3::ZERO) * size;
+            IVec3::new(x + c.x, 0, z + c.z)
+        });
+        let pos = corners.map(|c| Vec3::new(c.x as f32 * VOX, y, c.z as f32 * VOX));
+        let nrm = corners.map(|c| self.normal(c.x, c.z));
+        let col = ao.map(|a| (base * AO_LUT[a as usize]).extend(1.0).to_array());
+        buf.push_free_quad(pos, nrm, col, ao[0] + ao[2] < ao[1] + ao[3]);
+
+        for face in FACES.iter().filter(|f| f.normal.y == 0) {
+            let (nx, nz) = (x + face.normal.x * size, z + face.normal.z * size);
+            let nb_soft = if self.coarse { self.cell_is_land(nx.div_euclid(2), nz.div_euclid(2)) } else { self.soft[Self::at(nx, nz)] };
+            let mut foot = if nb_soft {
+                self.flat[Self::at(nx.clamp(-1, 32), nz.clamp(-1, 32))].min(y)
+            } else if self.coarse {
+                y - 2.0 * VOX
+            } else {
+                // beside dug or built ground: whole voxels, drawn by the mesher itself
+                continue;
+            };
+            if !(0..CS_I).contains(&nx) || !(0..CS_I).contains(&nz) {
+                // the next chunk may be drawn at the other detail level
+                foot -= 0.75 * VOX;
             }
-            let base = if is_top { self.corner_colour(c.x, c.z, 1, vox.linear_rgb()) } else { vox.linear_rgb() };
-            col[i] = (base * face.shade * AO_LUT[ao[i] as usize]).extend(1.0).to_array();
+            if y - foot < 1e-4 {
+                continue;
+            }
+            let min = Vec3::new(x as f32 * VOX, foot, z as f32 * VOX);
+            let max = Vec3::new((x + size) as f32 * VOX, y, (z + size) as f32 * VOX);
+            let shade = |k: f32| (base * (face.shade * k)).extend(1.0).to_array();
+            let from = buf.nrm.len();
+            buf.push_quad(face, min, max, [shade(0.84), shade(0.84), shade(1.0), shade(1.0)], false);
+            // a low step takes some of the light of the ground around it, so the joints
+            // stay quiet; a tall one is a proper wall
+            let low = 1.0 - ((y - foot) / VOX - 0.5).clamp(0.0, 1.0);
+            let n = (face.normal.as_vec3() + Vec3::Y * (0.7 * low)).normalize().to_array();
+            buf.nrm[from..].fill(n);
         }
-        if !touched {
-            return false;
-        }
-        if (pos[1] - pos[0]).cross(pos[2] - pos[0]).length() + (pos[2] - pos[0]).cross(pos[3] - pos[0]).length() > 1e-6 {
-            // split along the flatter diagonal, so blended colours don't show a zigzag
-            let l = |c: [f32; 4]| c[0] + c[1] + c[2];
-            let flip = (l(col[0]) - l(col[2])).abs() > (l(col[1]) - l(col[3])).abs();
-            buf.push_free_quad(pos, nrm, col, flip);
-        }
-        true
     }
 }
 
@@ -1364,8 +1459,10 @@ fn push_tuft(buf: &mut MeshBuf, root: Vec3, height: f32, base: Vec3, tip: Vec3, 
             let bend = at + Vec3::Y * (tall * 0.55) + lean * 0.32;
             v(bend - side * 0.72, mid);
             v(bend + side * 0.72, mid);
-            v(at + Vec3::Y * tall + lean, end);
-            for t in [[0, 1, 3], [0, 3, 2], [2, 3, 4]] {
+            // square-ended, like everything else here
+            v(at + Vec3::Y * tall + lean - side * 0.55, end);
+            v(at + Vec3::Y * tall + lean + side * 0.55, end);
+            for t in [[0, 1, 3], [0, 3, 2], [2, 3, 5], [2, 5, 4]] {
                 buf.idx.extend_from_slice(&[i + t[0], i + t[1], i + t[2], i + t[0], i + t[2], i + t[1]]);
             }
         } else {
@@ -1772,19 +1869,15 @@ fn mesh_chunk_lod1(
     }
 
     // 3. Greedy-merged LOD-1 solid faces (16×16×16) with 4-corner AO
-    let skin = GroundSkin::new(&mut sampler);
+    let skin = GroundSkin::new(&mut sampler, true);
     if any_solid {
-        // the land itself: one smooth quad per 2x2 columns of untouched ground
+        // the land itself: one flat block per 2x2 columns of untouched ground
         for gz in 0..16i32 {
             for gx in 0..16i32 {
                 if !skin.cell_is_land(gx, gz) || !(0..CS_I).contains(&skin.top[GroundSkin::at(gx * 2, gz * 2)]) {
                     continue;
                 }
-                let corners = CORNERS.map(|(su, sv)| (FACES[2].u * su + FACES[2].v * sv).max(IVec3::ZERO) + IVec3::new(gx, 0, gz));
-                let pos = corners.map(|c| Vec3::new(c.x as f32 * 2.0 * VOX, skin.corner_y(c.x * 2, c.z * 2), c.z as f32 * 2.0 * VOX));
-                let nrm = corners.map(|c| skin.normal(c.x * 2, c.z * 2));
-                let col = corners.map(|c| skin.corner_colour(c.x * 2, c.z * 2, 2, Vec3::new(0.06, 0.2, 0.03)).extend(1.0).to_array());
-                solid.push_free_quad(pos, nrm, col, false);
+                skin.emit_block(&mut solid, gx * 2, gz * 2, [3; 4]);
             }
         }
         let mut mask = [None::<FaceKey>; 16 * 16];
@@ -1804,7 +1897,7 @@ fn mesh_chunk_lod1(
                         let there = skin.cell_is_land(nb.x, nb.z);
                         // the cells holding the land's surface, and nothing that stands above it
                         let near_top = |c: IVec3| (-3..=1).contains(&(c.y * 2 - skin.top[GroundSkin::at(c.x * 2, c.z * 2)]));
-                        // covered by the smooth land above, whose own steps need no sides
+                        // covered by the land's own blocks, which bring their own sides
                         if here && near_top(local) && (face.normal == IVec3::Y || (face.normal.y == 0 && there)) {
                             mask[(v * 16 + u) as usize] = None;
                             continue;
@@ -2231,10 +2324,10 @@ mod tests {
         let grass = m.grass.expect("blade should emit into separate grass mesh");
 
         // Turf emits all 6 faces (24 verts); the blade voxel becomes a tuft of 6 curved
-        // blades (5 verts each), drawn from both sides (3 triangles x 2).
+        // blades (6 verts each), drawn from both sides (4 triangles x 2).
         assert_eq!(solid.count_vertices(), 24);
-        assert_eq!(grass.count_vertices(), 6 * 5);
-        assert_eq!(grass.indices().unwrap().len(), 6 * 3 * 2 * 3);
+        assert_eq!(grass.count_vertices(), 6 * 6);
+        assert_eq!(grass.indices().unwrap().len(), 6 * 4 * 2 * 3);
         assert_outward_ccw(&solid);
 
         // With grass_lod = 0 (distant chunk LOD), grass mesh is skipped completely.
@@ -2271,25 +2364,59 @@ mod tests {
     fn tops(mesh: &Mesh) -> Vec<Vec3> {
         let VertexAttributeValues::Float32x3(p) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() else { unreachable!() };
         let VertexAttributeValues::Float32x3(n) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap() else { unreachable!() };
-        p.iter().zip(n).filter(|(_, n)| n[1] > 0.5).map(|(p, _)| Vec3::from_array(*p)).collect()
+        p.iter().zip(n).filter(|(_, n)| n[1] > 0.8).map(|(p, _)| Vec3::from_array(*p)).collect()
     }
 
     #[test]
-    fn untouched_land_is_smooth_at_both_lods() {
+    fn untouched_land_is_square_blocks_close_to_the_true_height() {
         let world = land(None);
         for lod in [0, 1] {
             let mesh = mesh_chunk_lod(&world, IVec3::ZERO, 0, lod, true, true).solid.unwrap();
             let tops = tops(&mesh);
             assert!(tops.len() >= 16 * 16 * 4);
-            for p in tops {
-                let want = terrain::height(Vec2::new(p.x, p.z)) + 0.5 * VOX;
-                assert!((p.y - want).abs() < 0.02, "lod {lod}: surface at {p} should be at {want}");
+            for quad in tops.chunks(4) {
+                assert!(quad.iter().all(|p| p.y == quad[0].y), "lod {lod}: block tops are flat");
+                let mid = quad.iter().sum::<Vec3>() / 4.0;
+                let want = terrain::height(Vec2::new(mid.x, mid.z)) + 0.5 * VOX;
+                assert!((mid.y - want).abs() < 0.6 * VOX, "lod {lod}: block at {mid} should be near {want}");
+            }
+            let mut levels: Vec<i32> = tops.iter().map(|p| (p.y / VOX * 4.0).round() as i32).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            assert!(levels.len() >= 3, "lod {lod}: blocks sit at uneven heights");
+        }
+    }
+
+    #[test]
+    fn steps_between_ground_blocks_have_no_gaps() {
+        let world = land(None);
+        let nb = ChunkNeighborhood::capture(&world, IVec3::ZERO).unwrap();
+        for coarse in [false, true] {
+            let skin = GroundSkin::new(&mut ChunkSampler::new(&nb), coarse);
+            let size = if coarse { 2 } else { 1 };
+            for z in (0..CS_I).step_by(size as usize) {
+                for x in (0..CS_I).step_by(size as usize) {
+                    let mut buf = MeshBuf::new();
+                    skin.emit_block(&mut buf, x, z, [3; 4]);
+                    let y = skin.flat[GroundSkin::at(x, z)];
+                    for face in FACES.iter().filter(|f| f.normal.y == 0) {
+                        let (nx, nz) = (x + face.normal.x * size, z + face.normal.z * size);
+                        if !(0..CS_I).contains(&nx) || !(0..CS_I).contains(&nz) {
+                            continue;
+                        }
+                        let there = skin.flat[GroundSkin::at(nx, nz)];
+                        let n = face.normal.as_vec3().to_array();
+                        let foot = buf.pos.iter().zip(&buf.nrm).filter(|(_, m)| Vec3::from_array(**m).dot(Vec3::from_array(n)) > 0.5).map(|(p, _)| p[1]).fold(f32::MAX, f32::min);
+                        assert_eq!(foot < f32::MAX, there < y - 1e-4);
+                        assert!(foot == f32::MAX || (foot - there).abs() < 1e-4);
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn distant_rails_over_smooth_land_keep_all_their_sides() {
+    fn distant_rails_over_open_land_keep_all_their_sides() {
         let mut world = land(None);
         let y = 20;
         for x in 8..16 {
