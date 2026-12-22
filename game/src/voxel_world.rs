@@ -458,6 +458,29 @@ fn fieldstone_voxel(v: IVec3, w: Vec3, north_face: bool) -> Voxel {
     Voxel::from_srgb_f32(Mat::Stone, c.x, c.y, c.z)
 }
 
+/// Limewashed plaster over the stone: warm whites in broad, hand-trowelled patches, with
+/// the fieldstone left showing along an uneven foot of the wall.
+#[inline]
+fn plaster_voxel(v: IVec3, w: Vec3, north_face: bool) -> Voxel {
+    let along = w.x + w.z;
+    let above = w.y - terrain::height(w.xz());
+    let foot = 0.24 + 0.22 * vnoise(Vec2::new(along * 0.9, 3.0), 151);
+    if above < foot {
+        return fieldstone_voxel(v, w, north_face);
+    }
+    // Each tone sits mid-band in the mesher's 16-step rounding and all channels step
+    // together, so far-off averaged blocks stay white. The sunlight brings the warmth.
+    let trowel = vnoise(Vec2::new(along * 0.55, w.y * 0.9), 152) + 0.10 * (hash3(v, 153) - 0.5);
+    let c = if above < foot + 0.14 {
+        [216, 208, 192] // damp, just above the stone
+    } else if trowel > 0.66 {
+        [232, 232, 232]
+    } else {
+        [248, 248, 248]
+    };
+    Voxel::new(Mat::Stone, c[0], c[1], c[2])
+}
+
 #[inline]
 fn dark_stone_cap_voxel(v: IVec3) -> Voxel {
     let f = hash3(v, 109);
@@ -638,14 +661,14 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         fieldstone_voxel(v, w, false)
     });
 
-    // 3. Coursed fieldstone exterior walls + East/West gable triangles
+    // 3. Plastered exterior walls + East/West gable triangles
     // South wall
     buf.fill_vox_box(IVec3::new(wx_w0, found_vy, wz_s0), IVec3::new(wx_e1, eave_vy, wz_s1), |v, w| {
-        fieldstone_voxel(v, w, false)
+        plaster_voxel(v, w, false)
     });
     // North wall (more moss on damp north face)
     buf.fill_vox_box(IVec3::new(wx_w0, found_vy, wz_n0), IVec3::new(wx_e1, eave_vy, wz_n1), |v, w| {
-        fieldstone_voxel(v, w, true)
+        plaster_voxel(v, w, true)
     });
     // West gable wall (rises up to ridge)
     for vz in wz_n0..=wz_s1 {
@@ -654,7 +677,7 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         for vy in found_vy..=top_vy {
             for vx in wx_w0..=wx_w1 {
                 let v = IVec3::new(vx, vy, vz);
-                buf.set(v, fieldstone_voxel(v, vox_center(v), false));
+                buf.set(v, plaster_voxel(v, vox_center(v), false));
             }
         }
     }
@@ -665,12 +688,12 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         for vy in found_vy..=top_vy {
             for vx in wx_e0..=wx_e1 {
                 let v = IVec3::new(vx, vy, vz);
-                buf.set(v, fieldstone_voxel(v, vox_center(v), false));
+                buf.set(v, plaster_voxel(v, vox_center(v), false));
             }
         }
     }
 
-    // 4. Exterior West Fieldstone Chimney (rises to y ~ 6.45 local = 6.70 world)
+    // 4. Exterior West Chimney, plastered (rises to y ~ 6.45 local = 6.70 world)
     let chim_top_vy = world_to_vox(o + Vec3::new(0.0, 6.45, 0.0)).y;
     for vy in found_vy..=chim_top_vy {
         let wy = (vy as f32 + 0.5) * VOX;
@@ -691,7 +714,7 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
                 } else if vy >= chim_top_vy - 1 {
                     buf.set(v, dark_stone_cap_voxel(v));
                 } else {
-                    buf.set(v, fieldstone_voxel(v, vox_center(v), false));
+                    buf.set(v, plaster_voxel(v, vox_center(v), false));
                 }
             }
         }
@@ -756,7 +779,7 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         IVec3::new(fp_x1 + 1, mantel_vy + 1, fp_z_s + 1),
         |v, _| dark_timber_voxel(v),
     );
-    // Tapering interior stone hood up to roof
+    // Tapering interior plastered hood up to roof
     let hood_top_vy = world_to_vox(o + Vec3::new(0.0, 4.95, 0.0)).y;
     for vy in (mantel_vy + 2)..=hood_top_vy {
         let t = ((vy - mantel_vy) as f32 / (hood_top_vy - mantel_vy).max(1) as f32).clamp(0.0, 1.0);
@@ -768,7 +791,7 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         for vz in vz0..=vz1 {
             for vx in fp_x0..=vx1 {
                 let v = IVec3::new(vx, vy, vz);
-                buf.set(v, fieldstone_voxel(v, vox_center(v), false));
+                buf.set(v, plaster_voxel(v, vox_center(v), false));
             }
         }
     }
@@ -792,7 +815,7 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
     buf.fill_vox_box(
         IVec3::new(s_door_x0 - 1, door_top_vy, wz_s0),
         IVec3::new(s_door_x1 + 1, door_top_vy + 1, wz_s1),
-        |v, w| fieldstone_voxel(v, w, false),
+        |v, w| plaster_voxel(v, w, false),
     );
     // Swung-open South door leaf (inward on West jamb, lx ~ -0.18, lz in 2.60..3.80)
     buf.fill_box(o + Vec3::new(-0.22, Y_FLOOR + 0.05, 2.62), o + Vec3::new(-0.06, 2.48, IZ - 0.02), |v, _| {
@@ -816,7 +839,7 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
     buf.fill_vox_box(
         IVec3::new(wx_e0, door_top_vy, e_door_z0 - 1),
         IVec3::new(wx_e1, door_top_vy + 1, e_door_z1 + 1),
-        |v, w| fieldstone_voxel(v, w, false),
+        |v, w| plaster_voxel(v, w, false),
     );
     // Swung-open East door leaf (outward on North jamb, lx in 7.02..8.12, lz in 0.10..0.30)
     buf.fill_box(o + Vec3::new(HX + 0.04, Y_FLOOR, 0.10), o + Vec3::new(8.12, 2.45, 0.28), |v, _| {

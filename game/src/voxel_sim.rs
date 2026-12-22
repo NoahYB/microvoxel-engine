@@ -923,7 +923,7 @@ fn compute_soft_voxel_uniforms(look: &Look, cozy: bool) -> (Vec4, Vec4, Vec4) {
     // so scale wrap & hemisphere fills by the same exposure factor.
     let ev_scale = 1.0 / (1.2 * 2.0_f32.powf(look.ev100));
     let day = 1.0 - look.night * 0.65;
-    let wrap_scale = (look.sun_lux / std::f32::consts::PI) * ev_scale * 0.34 * day;
+    let wrap_scale = (look.sun_lux / std::f32::consts::PI) * ev_scale * 0.42 * day;
     let warm_fill = Vec4::new(
         sun_lin.red * wrap_scale * 1.05,
         sun_lin.green * wrap_scale * 0.99,
@@ -931,7 +931,7 @@ fn compute_soft_voxel_uniforms(look: &Look, cozy: bool) -> (Vec4, Vec4, Vec4) {
         look.night,
     );
     // Gentle warm-lavender / sky hemisphere fill so shaded voxel sides feel airy and cozy.
-    let cool_scale = look.sky_brightness * ev_scale * 0.14;
+    let cool_scale = look.sky_brightness * ev_scale * 0.30;
     let cool_fill = Vec4::new(
         sky_lin.red * cool_scale * 1.06,
         sky_lin.green * cool_scale * 1.00,

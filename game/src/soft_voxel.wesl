@@ -99,17 +99,17 @@ fn vertex(in: Vertex) -> VertexOutput {
 
 // How dark a full shadow gets: a little of the sun always scatters in, so a
 // shadow stays in the colour of the thing it falls on.
-const SHADOW_FILL: f32 = 0.14;
+const SHADOW_FILL: f32 = 0.22;
 // Shadow edge half-widths in metres: right at the foot of a thing, and at most.
-const EDGE_NEAR: f32 = 0.10;
-const EDGE_FAR: f32 = 1.10;
+const EDGE_NEAR: f32 = 0.22;
+const EDGE_FAR: f32 = 2.20;
 // How fast an edge widens with the distance to whatever casts it.
-const EDGE_SPREAD: f32 = 0.18;
+const EDGE_SPREAD: f32 = 0.36;
 // Samples per edge: a first few tell whether a point is in an edge at all, and only
 // there are the rest taken. There is no temporal smoothing to hide a low count.
-const SEARCH: i32 = 10;
+const SEARCH: i32 = 16;
 const FIRST: i32 = 8;
-const TAPS: i32 = 32;
+const TAPS: i32 = 48;
 
 // Point `i` of `n` spread evenly over a unit disc.
 fn disc(i: i32, n: i32, spin: f32) -> vec2<f32> {
@@ -250,7 +250,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // 4. Soft storybook hemisphere fill: warm meadow bounce from below, airy tint on shaded sides.
         let albedo = pbr.material.base_color.rgb;
         let shadow_side = smoothstep(0.35, -0.55, ndotl);
-        let bounce = albedo * (soft.warm_fill.rgb * wrap_extra * cloud + soft.cool_fill.rgb * (0.35 + 0.65 * shadow_side)) * cozy;
+        let bounce = albedo * (soft.warm_fill.rgb * wrap_extra * cloud + soft.cool_fill.rgb * (0.35 + 1.45 * shadow_side)) * cozy;
         lit = vec4<f32>((lit.rgb + bounce) * wind_sheen(albedo, raw_n.y, p.xz, globals.time), lit.a);
 
         var out: FragmentOutput;

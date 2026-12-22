@@ -92,7 +92,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
         let albedo = pbr.material.base_color.rgb;
         let shadow_side = smoothstep(0.35, -0.55, ndotl);
-        let bounce = albedo * (far_cutout.warm_fill.rgb * wrap_extra * sun_seen + far_cutout.cool_fill.rgb * (0.35 + 0.65 * shadow_side)) * cozy;
+        let bounce = albedo * (far_cutout.warm_fill.rgb * wrap_extra * sun_seen + far_cutout.cool_fill.rgb * (0.35 + 1.45 * shadow_side)) * cozy;
         lit = vec4<f32>((lit.rgb + bounce) * wind_sheen(albedo, raw_n.y, in.world_position.xz, globals.time), lit.a);
 
         var out: FragmentOutput;
