@@ -28,6 +28,7 @@ use bevy::{
 use crate::farm::{self, TreeLooks};
 use crate::map::{self, Entry, Item, Kind, Placed};
 use crate::terrain::{self, WorldAssets};
+use crate::ui::{self, CREAM, GOLD, MEDIUM, MUTED, SMALL, Tone, UiButton, text, under};
 use crate::Player;
 
 /// Whether the editor is open.
@@ -114,49 +115,29 @@ struct CatalogueButton(usize);
 #[derive(Component)]
 struct StatusText;
 
-fn text(s: &str, size: f32, colour: Color) -> impl Bundle {
-    (Text::new(s), TextFont { font_size: FontSize::Px(size), ..default() }, TextColor(colour), TextShadow::default())
-}
-
-const PANEL: Color = Color::srgba(0.06, 0.05, 0.04, 0.72);
-const BUTTON: Color = Color::srgba(0.22, 0.20, 0.17, 0.6);
-const BUTTON_HOVER: Color = Color::srgba(0.36, 0.32, 0.26, 0.8);
-const BUTTON_ARMED: Color = Color::srgba(0.55, 0.42, 0.16, 0.95);
-
 fn setup_ui(mut commands: Commands, editing: Res<Editing>) {
     let shown = if editing.0 { Visibility::Inherited } else { Visibility::Hidden };
     commands
         .spawn((
             EditorUi,
-            Node {
-                position_type: PositionType::Absolute,
-                top: px(44),
-                left: px(12),
-                width: px(260),
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(10)),
-                row_gap: px(5),
-                ..default()
-            },
-            BackgroundColor(PANEL),
+            ui::panel(Node { position_type: PositionType::Absolute, top: px(64), left: px(12), width: px(330), ..ui::column(6.0) }),
             shown,
         ))
         .with_children(|p| {
-            p.spawn(text("Map editor", 20.0, Color::srgb(1.0, 0.96, 0.85)));
-            p.spawn(text("Catalogue", 14.0, Color::srgba(1.0, 0.96, 0.85, 0.7)));
-            p.spawn((CatalogueList, Node { flex_direction: FlexDirection::Column, row_gap: px(3), ..default() }));
-            p.spawn((StatusText, text("", 14.0, Color::srgb(1.0, 0.93, 0.72))));
+            p.spawn(text("Map editor", MEDIUM, GOLD));
+            p.spawn((CatalogueList, ui::column(2.0)));
+            p.spawn((StatusText, text("", SMALL, GOLD)));
             p.spawn(text(
-                "right-drag look   WASD fly\n\
-                 click ground: place\n\
-                 click thing: select, drag: move\n\
-                 wheel size   , . turn\n\
-                 R new seed   Del remove\n\
+                "Right-drag look · WASD fly\n\
+                 Click ground: place\n\
+                 Click thing: select, drag: move\n\
+                 Wheel size · , . turn\n\
+                 R new seed · Del remove\n\
                  K keep as favourite\n\
                  Ctrl/Cmd+Z undo\n\
-                 Esc put down   E back to game",
-                12.5,
-                Color::srgba(1.0, 0.98, 0.92, 0.75),
+                 Esc put down · E back to game",
+                SMALL,
+                MUTED,
             ));
         });
 }
@@ -176,34 +157,19 @@ fn fill_catalogue(mut commands: Commands, mut doc: ResMut<Doc>, list: Single<Ent
                 (Kind::Tree(tk), Some(s)) => format!("{} {:.2}  #{s}", tk.word(), e.size),
                 (Kind::Tree(tk), None) => format!("{} {:.2}", tk.word(), e.size),
             };
-            p.spawn((
-                CatalogueButton(i),
-                Node { padding: UiRect::axes(px(8), px(4)), justify_content: JustifyContent::SpaceBetween, ..default() },
-                BackgroundColor(BUTTON),
-            ))
-            .with_children(|b| {
-                b.spawn(text(&e.name, 15.0, Color::srgb(1.0, 0.98, 0.93)));
-                b.spawn(text(&tag, 12.0, Color::srgba(1.0, 0.98, 0.93, 0.6)));
+            p.spawn((CatalogueButton(i), ui::button(Tone::Wood, 0.0))).with_children(|b| {
+                b.spawn(ui::spread(8.0)).with_children(|r| {
+                    r.spawn(text(&e.name, SMALL, CREAM));
+                    r.spawn(text(&tag, SMALL, CREAM));
+                });
             });
         }
     });
 }
 
-/// Is the pointer over this bit of the panel? (physical pixels)
-fn under(node: &ComputedNode, at: &UiGlobalTransform, cursor: Option<Vec2>, shown: bool) -> bool {
-    shown && cursor.is_some_and(|c| node.contains_point(*at, c))
-}
-
-fn catalogue_clicks(
-    mut doc: ResMut<Doc>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut buttons: Query<(&CatalogueButton, &ComputedNode, &UiGlobalTransform, &mut BackgroundColor)>,
-) {
-    let cursor = window.physical_cursor_position();
-    for (b, node, at, mut bg) in &mut buttons {
-        let over = under(node, at, cursor, true);
-        if over && mouse.just_pressed(MouseButton::Left) && doc.drag.is_none() {
+fn catalogue_clicks(mut doc: ResMut<Doc>, mut buttons: Query<(&CatalogueButton, &mut UiButton)>) {
+    for (b, button) in &buttons {
+        if button.clicked && doc.drag.is_none() {
             // pick it, or put it down if it was picked already
             if doc.armed == Some(b.0) {
                 doc.armed = None;
@@ -212,15 +178,11 @@ fn catalogue_clicks(
                 doc.selected = None;
             }
         }
-        let want = if doc.armed == Some(b.0) {
-            BUTTON_ARMED
-        } else if over {
-            BUTTON_HOVER
-        } else {
-            BUTTON
-        };
-        if bg.0 != want {
-            bg.0 = want;
+    }
+    for (b, mut button) in &mut buttons {
+        let on = doc.armed == Some(b.0);
+        if button.on != on {
+            button.on = on;
         }
     }
 }
@@ -341,7 +303,7 @@ fn point(
     camera: Query<(&Camera, &GlobalTransform), With<crate::meadow::MeadowCamera>>,
     panel: Single<(&ComputedNode, &UiGlobalTransform), With<EditorUi>>,
 ) {
-    let on_panel = under(panel.0, panel.1, window.physical_cursor_position(), true);
+    let on_panel = under(panel.0, panel.1, window.physical_cursor_position());
     *pointer = Pointer { on_panel, ..default() };
     let (Some(cursor), Ok((cam, gt))) = (window.cursor_position(), camera.single()) else { return };
     let Ok(ray) = cam.viewport_to_world(gt, cursor) else { return };
@@ -697,5 +659,20 @@ impl Plugin for EditorPlugin {
         } else {
             app.add_systems(Update, (test_edits, show_status));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// These only run with a window; Bevy panics here if what they borrow clashes.
+    #[test]
+    fn windowed_systems_can_run() {
+        let mut world = World::new();
+        IntoSystem::into_system(catalogue_clicks).initialize(&mut world);
+        IntoSystem::into_system(point).initialize(&mut world);
+        IntoSystem::into_system(toggle).initialize(&mut world);
+        IntoSystem::into_system(show_status).initialize(&mut world);
     }
 }

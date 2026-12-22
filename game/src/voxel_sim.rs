@@ -936,7 +936,7 @@ fn compute_soft_voxel_uniforms(look: &Look, cozy: bool) -> (Vec4, Vec4, Vec4) {
         sky_lin.red * cool_scale * 1.06,
         sky_lin.green * cool_scale * 1.00,
         sky_lin.blue * cool_scale * 1.08,
-        0.0,
+        crate::voxel_mesh::small_cubes() as u8 as f32,
     );
     (light_cozy, warm_fill, cool_fill)
 }
@@ -1230,9 +1230,16 @@ fn grows(cy: i32, turf: bool) -> bool {
     turf || (-1..=1).contains(&cy)
 }
 
+fn canopy_more() -> i32 {
+    static MORE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MORE.get_or_init(|| std::env::var("VILLAGE_CANOPY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
 #[inline]
 fn full_detail_radius(canopy: bool) -> i32 {
-    if canopy { CANOPY_FULL_DETAIL_RADIUS_CHUNKS } else { FULL_DETAIL_RADIUS_CHUNKS }
+    static MORE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let more = *MORE.get_or_init(|| std::env::var("VILLAGE_MORE").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
+    if canopy { CANOPY_FULL_DETAIL_RADIUS_CHUNKS + canopy_more() } else { FULL_DETAIL_RADIUS_CHUNKS + more }
 }
 
 #[inline]

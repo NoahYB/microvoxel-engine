@@ -1,0 +1,3 @@
+# Taken out of the game: one id per line (see asset_viewer). Read as the game starts.
+flower_coral
+flower_marigold

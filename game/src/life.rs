@@ -8,6 +8,7 @@ use std::f32::consts::{PI, TAU};
 
 use bevy::{light::NotShadowCaster, prelude::*};
 
+use crate::catalog::removed;
 use crate::{
     Player, farm, house,
     light::Look,
@@ -39,7 +40,7 @@ fn facing(dir: Vec2) -> Quat {
 // Models, facing -Z, feet at y = 0
 // ---------------------------------------------------------------------------
 
-fn rabbit_mesh() -> Mesh {
+pub(crate) fn rabbit_mesh() -> Mesh {
     let mut b = MiniVoxelBuilder::new(0.05);
     let fur = lin(0.56, 0.43, 0.31);
     let back = lin(0.47, 0.35, 0.25);
@@ -60,7 +61,7 @@ fn rabbit_mesh() -> Mesh {
 }
 
 /// A mallard hen, or (`chick`) a duckling.
-fn duck_mesh(chick: bool) -> Mesh {
+pub(crate) fn duck_mesh(chick: bool) -> Mesh {
     let mut b = MiniVoxelBuilder::new(if chick { 0.032 } else { 0.06 });
     let (body, wing, head) = if chick {
         (lin(0.95, 0.80, 0.34), lin(0.70, 0.54, 0.24), lin(0.96, 0.83, 0.40))
@@ -76,7 +77,7 @@ fn duck_mesh(chick: bool) -> Mesh {
     b.build()
 }
 
-fn robin_mesh() -> Mesh {
+pub(crate) fn robin_mesh() -> Mesh {
     let mut b = MiniVoxelBuilder::new(0.032);
     let back = lin(0.38, 0.31, 0.25);
     let breast = lin(0.86, 0.36, 0.16);
@@ -94,7 +95,7 @@ fn robin_mesh() -> Mesh {
 }
 
 /// A flat wing whose root is at x = 0.
-fn wing_mesh(side: i32) -> Mesh {
+pub(crate) fn wing_mesh(side: i32) -> Mesh {
     let mut b = MiniVoxelBuilder::new(0.032);
     let c = lin(0.33, 0.27, 0.22);
     let (x0, x1) = if side < 0 { (-5, -1) } else { (0, 4) };
@@ -141,12 +142,14 @@ struct FenceBird {
 #[derive(Component)]
 struct BirdWing(f32);
 
-const SMOKE: u32 = 11;
+pub(crate) const SMOKE: u32 = 11;
 const SMOKE_LIFE: f32 = 13.0;
-const LEAVES: u32 = 12;
+pub(crate) const LEAVES: u32 = 12;
 /// Where the rabbits live: three on the short grass of the yard, where you can see
 /// them, and three out in the meadow.
-const RABBITS: [(f32, f32); 6] = [(-9.5, 4.6), (-11.2, 6.0), (-13.5, 3.5), (9.0, 8.5), (3.0, 18.0), (15.0, -4.0)];
+/// Green, and turned.
+pub(crate) const LEAF_COLOURS: [(f32, f32, f32); 2] = [(0.46, 0.60, 0.16), (0.76, 0.62, 0.20)];
+pub(crate) const RABBITS: [(f32, f32); 6] = [(-9.5, 4.6), (-11.2, 6.0), (-13.5, 3.5), (9.0, 8.5), (3.0, 18.0), (15.0, -4.0)];
 const OAK: Vec2 = Vec2::new(-5.0, 27.0);
 
 /// Inside the yard fence (1), outside it (-1), or too near the fence to stand (0)?
@@ -162,9 +165,10 @@ fn open_ground(p: Vec2) -> bool {
 }
 
 /// Spots along the top of the painted fence, spread well apart.
-fn perches() -> Vec<Vec3> {
+pub(crate) fn perches() -> Vec<Vec3> {
     let mut out: Vec<Vec3> = vec![];
-    for &p in &farm::farm().geo[farm::PAINTED].pos {
+    let painted = &farm::farm().geo[farm::PAINTED];
+    for p in painted.idx.iter().map(|&i| painted.pos[i as usize]) {
         let up = p.y - terrain::height(p.xz());
         if up > 1.3 && p.xz().length() < 24.0 && out.iter().all(|q| q.distance(p) > 5.5) {
             // on top of the voxel the post was stamped into
@@ -187,7 +191,7 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
         reflectance: 0.0,
         ..default()
     });
-    for i in 0..SMOKE {
+    for i in 0..if removed("chimney_smoke") { 0 } else { SMOKE } {
         commands.spawn((
             Smoke(i as f32 / SMOKE as f32),
             Mesh3d(puff.clone()),
@@ -198,10 +202,10 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     }
 
     let leaf = meshes.add(Cuboid::new(0.11, 0.018, 0.075));
-    let leaf_mats = [(0.46, 0.60, 0.16), (0.76, 0.62, 0.20)].map(|(r, g, b)| {
+    let leaf_mats = LEAF_COLOURS.map(|(r, g, b)| {
         materials.add(StandardMaterial { base_color: Color::srgb(r, g, b), perceptual_roughness: 0.9, ..default() })
     });
-    for i in 0..LEAVES {
+    for i in 0..if removed("falling_leaves") { 0 } else { LEAVES } {
         commands.spawn((
             FallingLeaf(i),
             Mesh3d(leaf.clone()),
@@ -214,6 +218,9 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     let hen = meshes.add(duck_mesh(false));
     let chick = meshes.add(duck_mesh(true));
     for i in 0..5 {
+        if removed(if i == 0 { "duck" } else { "duckling" }) {
+            continue;
+        }
         commands.spawn((
             Duck(if i == 0 { 0.0 } else { 1.1 + i as f32 * 0.75 }),
             Mesh3d(if i == 0 { hen.clone() } else { chick.clone() }),
@@ -223,7 +230,7 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     }
 
     let rabbit = meshes.add(rabbit_mesh());
-    for (i, home) in RABBITS.into_iter().enumerate() {
+    for (i, home) in RABBITS.into_iter().enumerate().filter(|_| !removed("rabbit")) {
         let home = Vec2::from(home);
         commands.spawn((
             Rabbit { id: i as u32, home, from: home, to: home, t: 1.0, rest: 1.0 + 4.0 * rnd(i as u32, 1), trips: 0, bolting: false },
@@ -235,7 +242,7 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
 
     let robin = meshes.add(robin_mesh());
     let wings = [meshes.add(wing_mesh(-1)), meshes.add(wing_mesh(1))];
-    for (i, perch) in perches().into_iter().enumerate() {
+    for (i, perch) in perches().into_iter().enumerate().filter(|_| !removed("robin")) {
         commands
             .spawn((
                 FenceBird { id: i as u32, perch, flight: None, away: Vec2::X },

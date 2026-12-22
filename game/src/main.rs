@@ -8,13 +8,24 @@
 //!   Tab / I ...... open / close the 36-slot satchel
 //!   click ........ dig, sow, harvest or pick up where you look
 //!   Q ............ put down what you hold (Ctrl+Q all of it)
-//!   Esc .......... open / close the menu (fog, render distance, time, style, dream, view, fly)
+//!   Esc .......... open / close the menu (save, load, new farm, settings, quit)
 //!
 //! `VILLAGE_SHOTS=<dir>` renders a set of views without opening a window,
 //! saves them to <dir> and quits. `VILLAGE_STYLE=clean|pixels|dots` picks the
 //! starting style; `VILLAGE_EV` overrides the exposure; `VILLAGE_TIME=<0..24|dawn|noon|sunset|night>`
 //! sets the starting time of day.
+//!
+//! The farm is saved to ~/Library/Application Support/Farm (see `save.rs`).
+//! With any `VILLAGE_*` variable set nothing there is read or written, so test
+//! runs can't touch the real farm; `VILLAGE_SAVE_DIR=<dir>` saves there instead.
+//!
+//! `VILLAGE_UI=menu|settings|satchel` (or `VILLAGE_SHOP=1`) has that
+//! screen open in the renders. How they all look is in `ui.rs`.
+//!
+//! `removed.txt` lists what's been taken out of the game, and
+//! `VILLAGE_ASSETS=<dir>` writes out everything that's in it: see `catalog.rs`.
 
+mod catalog;
 mod character;
 mod crops;
 mod deposit;
@@ -42,10 +53,12 @@ mod paint;
 mod piano;
 #[allow(dead_code)]
 mod props;
+mod save;
 #[allow(dead_code)]
 mod terrain;
 #[allow(dead_code)]
 mod trees;
+mod ui;
 mod voxel;
 mod voxel_mesh;
 mod voxel_sim;
@@ -296,6 +309,9 @@ fn task_pools() -> TaskPoolPlugin {
 }
 
 fn main() {
+    if let Some(dir) = catalog::export_dir() {
+        return catalog::export(&dir);
+    }
     let headless = shots_dir().is_some();
     let mut app = App::new();
     let dream_init = dream::Dream::from_env();
@@ -340,6 +356,7 @@ fn main() {
                 }),
         );
     }
+    app.add_plugins(ui::UiPlugin);
     app.add_plugins((light::LightPlugin, paint::PaintPlugin, dream::DreamPlugin, voxel_sim::VoxelPlugin { demo: headless }, (wildlife::WildlifePlugin, life::LifePlugin), forest::ForestPlugin))
         .init_resource::<editor::Editing>()
         .add_plugins((
@@ -350,6 +367,7 @@ fn main() {
             character::CharacterPlugin,
             inventory_ui::InventoryUiPlugin { interactive: !headless },
             menu::MenuPlugin { interactive: !headless },
+            save::SavePlugin { headless },
             piano::PianoPlugin { interactive: !headless },
             hermit::HermitPlugin { interactive: !headless },
         ))
@@ -483,10 +501,7 @@ fn setup_scene(
     if shots_dir().is_none() {
         commands.spawn((
             HudText,
-            Text::new(""),
-            TextFont { font_size: FontSize::Px(16.0), ..default() },
-            TextColor(Color::srgba(1.0, 0.98, 0.94, 0.9)),
-            TextShadow::default(),
+            ui::text("", ui::SMALL, ui::CREAM),
             Node { position_type: PositionType::Absolute, top: px(12), left: px(14), ..default() },
         ));
     }
@@ -616,6 +631,7 @@ fn update_hud(
     inv_open: Res<inventory_ui::InventoryOpen>,
     menu_open: Res<menu::MenuOpen>,
     shop: Res<hermit::ShopState>,
+    saver: Res<save::Saver>,
     diagnostics: Res<Time>,
     mut hud: Single<&mut Text, With<HudText>>,
     mut fps: Local<f32>,
@@ -628,7 +644,7 @@ fn update_hud(
     }
     let fog_pct = (atmo.fog_amount * 100.0).round() as i32;
     let mut s = format!(
-        "{}   fog {}% ({:.0}m)   {:.0} fps\nEsc menu   Tab satchel",
+        "{} · fog {}% ({:.0}m) · {:.0} fps\nEsc menu · Tab satchel",
         tod.hud_string(),
         fog_pct,
         atmo.render_distance,
@@ -636,6 +652,10 @@ fn update_hud(
     );
     if cursor.grab_mode == CursorGrabMode::None && !inv_open.open && !menu_open.open && !shop.open {
         s += "\nclick to look around (or click piano keys to play)";
+    }
+    if let Some(notice) = saver.notice().filter(|_| !menu_open.open) {
+        s += "\n";
+        s += notice;
     }
     hud.0 = s;
 }
@@ -699,6 +719,12 @@ fn views(_look: &Look) -> Vec<View> {
         // the player character standing in the yard
         View { name: "character".into(), eye: on_ground(4.2, 2.2, 1.45), at: on_ground(1.6, 0.4, 0.95) },
         // at the gate, the demo plot and farmhouse in the yard
+        View { name: "crown".into(), eye: on_ground(-34.0, -6.0, EYE), at: on_ground(-50.0, -14.0, 6.0) },
+        View { name: "walk_a".into(), eye: on_ground(9.0, -13.0, EYE), at: on_ground(1.0, 2.0, 1.0) },
+        View { name: "walk_b".into(), eye: on_ground(16.0, -26.0, EYE), at: on_ground(1.0, 2.0, 1.0) },
+        View { name: "fence".into(), eye: on_ground(3.4, 1.4, 1.2), at: on_ground(1.9, -0.4, 0.5) },
+        View { name: "pine".into(), eye: on_ground(-50.5, -12.0, EYE), at: on_ground(-58.0, -16.0, 4.0) },
+        View { name: "oakleaf".into(), eye: on_ground(-1.0, 21.0, EYE), at: on_ground(-5.0, 27.0, 4.5) },
         View { name: "gate".into(), eye: on_ground(4.0, 0.8, EYE), at: on_ground(-8.0, -9.5, 1.4) },
         // the deposit box by the porch steps, where crops are sold
         View { name: "deposit".into(), eye: on_ground(-3.6, -6.6, EYE), at: on_ground(-5.25, -8.7, 0.4) },

@@ -10,10 +10,12 @@ use std::sync::OnceLock;
 
 use bevy::prelude::*;
 
+use crate::catalog::removed;
 use crate::crops::Crop;
 use crate::farm::srgb;
 use crate::items::{Inventory, Item, ItemLooks, TOTAL_SLOTS};
 use crate::terrain;
+use crate::ui::{self, GOLD, MEDIUM, text};
 use crate::voxel::{VOX, VOX_PER_M};
 use crate::voxel_mesh::MiniVoxelBuilder;
 
@@ -74,6 +76,9 @@ fn bounds() -> (Vec3, Vec3) {
 
 /// Where a ray meets the box, if it does within `reach`.
 pub fn box_hit(o: Vec3, d: Vec3, reach: f32) -> Option<f32> {
+    if removed("deposit_box") {
+        return None;
+    }
     let (lo, hi) = bounds();
     let inv = d.recip();
     let t0 = (lo - o) * inv;
@@ -98,7 +103,7 @@ pub fn mouth() -> Vec3 {
 /// Is a spot on the ground under or right by the box (no wildflowers there)?
 pub fn under_box(p: Vec2) -> bool {
     let v = (p * VOX_PER_M).floor().as_ivec2();
-    v.x >= BOX_VX.0 - 1 && v.x <= BOX_VX.1 + 1 && v.y >= BOX_VZ.0 - 1 && v.y <= BOX_VZ.1 + 1
+    !removed("deposit_box") && v.x >= BOX_VX.0 - 1 && v.x <= BOX_VX.1 + 1 && v.y >= BOX_VZ.0 - 1 && v.y <= BOX_VZ.1 + 1
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +233,7 @@ fn wood(c: Vec3, k: f32) -> Vec3 {
 
 /// The lid: one plank-thick board with a cream rim and a brass pull, its hinge
 /// at the origin along +x, reaching out over +z.
-fn lid_mesh() -> Mesh {
+pub(crate) fn lid_mesh() -> Mesh {
     let mut b = MiniVoxelBuilder::new(VOX);
     let w = BOX_VX.1 - BOX_VX.0;
     let d = BOX_VZ.1 - BOX_VZ.0;
@@ -248,7 +253,7 @@ fn lid_mesh() -> Mesh {
 }
 
 /// A gold coin, 16 pixels across, for the purse on screen.
-fn coin_image() -> Image {
+pub(crate) fn coin_image() -> Image {
     use bevy::{asset::RenderAssetUsages, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
     let mut data = vec![0u8; 16 * 16 * 4];
     for y in 0..16 {
@@ -279,35 +284,28 @@ fn coin_image() -> Image {
 
 fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
     let material = materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.85, reflectance: 0.2, ..default() });
-    commands.spawn((
-        Lid,
-        Mesh3d(meshes.add(lid_mesh())),
-        MeshMaterial3d(material),
-        Transform::from_translation(Vec3::new(BOX_VX.0 as f32 * VOX, body_top(), BOX_VZ.0 as f32 * VOX)),
-    ));
+    if !removed("deposit_box") {
+        commands.spawn((
+            Lid,
+            Mesh3d(meshes.add(lid_mesh())),
+            MeshMaterial3d(material),
+            Transform::from_translation(Vec3::new(BOX_VX.0 as f32 * VOX, body_top(), BOX_VZ.0 as f32 * VOX)),
+        ));
+    }
 
     // the purse, bottom right
     let coin = images.add(coin_image());
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
-            right: px(18),
-            bottom: px(16),
-            flex_direction: FlexDirection::Column,
+            right: px(12),
+            bottom: px(10),
             align_items: AlignItems::FlexEnd,
-            row_gap: px(2),
-            ..default()
+            ..ui::column(2.0)
         })
         .with_children(|p| {
-            p.spawn((CoinGain, Text::new(""), TextFont { font_size: FontSize::Px(17.0), ..default() }, TextColor(Color::srgba(1.0, 0.88, 0.45, 0.0)), TextShadow::default()));
-            p.spawn((
-                Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: px(6), padding: UiRect::axes(px(8), px(4)), ..default() },
-                BackgroundColor(Color::srgba(0.05, 0.04, 0.03, 0.38)),
-            ))
-            .with_children(|p| {
-                p.spawn((ImageNode::new(coin), Node { width: px(22), height: px(22), ..default() }));
-                p.spawn((CoinText, Text::new("0"), TextFont { font_size: FontSize::Px(20.0), ..default() }, TextColor(Color::srgb(0.99, 0.93, 0.74)), TextShadow::default()));
-            });
+            p.spawn((CoinGain, text("", MEDIUM, GOLD.with_alpha(0.0))));
+            ui::purse(p, coin, CoinText);
         });
 }
 
@@ -319,7 +317,7 @@ fn animate(
     mut lid: Query<&mut Transform, (With<Lid>, Without<Tossed>)>,
     mut tossed: Query<(Entity, &mut Tossed, &mut Transform, &mut Visibility)>,
     mut coin_text: Single<&mut Text, (With<CoinText>, Without<CoinGain>)>,
-    gain: Single<(&mut Text, &mut TextColor, &mut Node), With<CoinGain>>,
+    gain: Single<(&mut Text, &mut TextColor, &mut TextShadow, &mut Node), With<CoinGain>>,
 ) {
     let dt = time.delta_secs().min(0.05);
     state.open_for = (state.open_for - dt).max(0.0);
@@ -350,12 +348,13 @@ fn animate(
     if coin_text.0 != s {
         coin_text.0 = s;
     }
-    let (mut gt, mut gc, mut gn) = gain.into_inner();
+    let (mut gt, mut gc, mut shadow, mut gn) = gain.into_inner();
     if let Some((n, age)) = state.last.as_mut() {
         *age += dt;
         let a = (1.0 - (*age - 1.2) / 0.6).clamp(0.0, 1.0);
         gt.0 = format!("+{n}");
-        gc.0 = Color::srgba(1.0, 0.88, 0.45, a);
+        gc.0 = GOLD.with_alpha(a);
+        shadow.color = shadow.color.with_alpha(a);
         gn.margin.bottom = px((*age * 14.0).min(14.0));
         if a <= 0.0 {
             state.last = None;

@@ -23,6 +23,8 @@ use bevy::{
     shader::ShaderRef,
 };
 
+use crate::voxel::{VOX, VOX_PER_M};
+use crate::catalog::removed;
 use crate::terrain::{self, RIVER_HALF, WATER_Y, pcg};
 use crate::{Look, map, trees, world_shader};
 
@@ -248,6 +250,32 @@ impl Builder {
 
     // ---- fences -----------------------------------------------------------
 
+    /// The voxels from `lo` to `hi`, both included: the box runs between their middles.
+    pub fn block(&mut self, kind: usize, lo: IVec3, hi: IVec3, col: Vec3) {
+        let (a, b) = ((lo.as_vec3() + 0.5) * VOX, (hi.as_vec3() + 0.5) * VOX);
+        self.obox(kind, (a + b) * 0.5, [Vec3::X, Vec3::Y, Vec3::Z], (b - a) * 0.5, col);
+    }
+
+    /// A plain, well-kept fence along lines square to the world: straight posts, two level rails.
+    pub fn post_and_rail(&mut self, pts: &[Vec2]) {
+        for w in pts.windows(2) {
+            let n = ((w[1] - w[0]).length() / 2.4).ceil().max(1.0) as i32;
+            let posts: Vec<IVec3> = (0..=n).map(|i| fence_post(w[0].lerp(w[1], i as f32 / n as f32))).collect();
+            for p in &posts {
+                self.block(PAINTED, *p - IVec3::Y, *p + IVec3::new(1, 11, 1), FENCE_WHITE);
+            }
+            for s in posts.windows(2) {
+                let (a, b) = (s[0].min(s[1]), s[0].max(s[1]));
+                let along = if b.x - a.x > b.z - a.z { IVec3::X } else { IVec3::Z };
+                for h in [4, 8] {
+                    let lo = IVec3::new(a.x, a.y + h, a.z) + along * 2;
+                    let hi = IVec3::new(b.x, a.y + h + 1, b.z) - along;
+                    self.block(PAINTED, lo, hi, FENCE_WHITE);
+                }
+            }
+        }
+    }
+
     /// A white board fence along a line of points: posts every couple of
     /// metres, three rails nailed on, and years of neglect.
     pub fn fence(&mut self, pts: &[Vec2], ruin: f32) {
@@ -336,6 +364,47 @@ pub struct Farm {
     pub trees: Vec<Tree>,
 }
 
+const FENCE_WHITE: Vec3 = Vec3::new(0.80, 0.755, 0.665);
+
+/// The voxel a yard fence post stands on: the lower corner of its two by two, at the turf.
+fn fence_post(p: Vec2) -> IVec3 {
+    let v = (p * VOX_PER_M).round().as_ivec2() - 1;
+    IVec3::new(v.x, (terrain::height(p) * VOX_PER_M).floor() as i32, v.y)
+}
+
+/// Every fence, and which of its triangles belong to which.
+pub fn fences() -> (Geo, [(&'static str, std::ops::Range<usize>); 3]) {
+    // (dice that leave the two ruined fences fallen just as they've always been)
+    let mut b = Builder { geo: vec![Geo::default(); KINDS], seed: 0x20aa468a };
+    let mut ends = [0usize; 3];
+    // the yard fence, meeting the east and west corners of the farmhouse,
+    // and open to the river at the back
+    b.post_and_rail(&[Vec2::new(2.0, -0.7), Vec2::new(2.0, -12.0), Vec2::new(-1.5, -12.0)]);
+    b.post_and_rail(&[Vec2::new(-15.5, -12.0), Vec2::new(-17.0, -12.0), Vec2::new(-17.0, -4.0)]);
+    b.post_and_rail(&[Vec2::new(-17.0, 6.0), Vec2::new(-17.0, 12.0), Vec2::new(2.0, 12.0), Vec2::new(2.0, 2.0)]);
+    // the gate, standing open: two rails between two stiles, and a brace across
+    let hinge = fence_post(Vec2::new(2.0, 2.0));
+    let (x0, x1, z) = (hinge.x + 2, hinge.x + 19, hinge.z);
+    let leaf = |x: i32, y: i32, x2: i32, y2: i32| (IVec3::new(x, hinge.y + y, z), IVec3::new(x2, hinge.y + y2, z));
+    for (lo, hi) in [leaf(x0, 3, x0, 9), leaf(x1, 3, x1, 9), leaf(x0, 4, x1, 4), leaf(x0, 8, x1, 8)] {
+        b.block(PAINTED, lo, hi, FENCE_WHITE);
+    }
+    for k in 0..3 {
+        let x = x0 + 1 + k * 5;
+        let (lo, hi) = leaf(x, 5 + k, x + 5, 5 + k);
+        b.block(PAINTED, lo, hi, FENCE_WHITE);
+    }
+    ends[0] = b.geo[PAINTED].idx.len();
+    // the paddock across the track, mostly given up
+    b.fence(&[Vec2::new(5.0, 4.0), Vec2::new(30.0, 4.5), Vec2::new(62.0, 6.5), Vec2::new(64.0, 44.0), Vec2::new(8.0, 42.0), Vec2::new(5.0, 14.0)], 1.0);
+    ends[1] = b.geo[PAINTED].idx.len();
+    // and along the track's north side
+    b.fence(&[Vec2::new(28.0, -1.8), Vec2::new(60.0, -0.5), Vec2::new(95.0, 1.5)], 0.9);
+    let geo = b.geo.swap_remove(PAINTED);
+    ends[2] = geo.idx.len();
+    (geo, [("yard_fence", 0..ends[0]), ("paddock_fence", ends[0]..ends[1]), ("track_fence", ends[1]..ends[2])])
+}
+
 pub fn farm() -> &'static Farm {
     static FARM: OnceLock<Farm> = OnceLock::new();
     FARM.get_or_init(Farm::build)
@@ -344,33 +413,29 @@ pub fn farm() -> &'static Farm {
 impl Farm {
     fn build() -> Farm {
         let mut b = Builder::new(1);
-        // the yard fence, meeting the east and west corners of the farmhouse,
-        // and open to the river at the back
-        b.fence(&[Vec2::new(2.0, -0.7), Vec2::new(2.0, -12.0), Vec2::new(-1.5, -12.0)], 0.6);
-        b.fence(&[Vec2::new(-15.5, -12.0), Vec2::new(-17.0, -12.0), Vec2::new(-17.0, -4.0)], 0.6);
-        b.fence(&[Vec2::new(-17.0, 6.0), Vec2::new(-17.0, 12.0), Vec2::new(2.0, 12.0), Vec2::new(2.0, 2.0)], 0.6);
-        // a gate leaf off its top hinge
-        let g = terrain::height(Vec2::new(2.0, 2.0));
-        let hinge = Vec3::new(2.0, g, 2.0);
-        let open = Vec3::new(0.55, -0.1, 0.83).normalize();
-        for h in [0.35, 0.75, 1.1] {
-            let sag = h * 0.35;
-            let a = hinge + Vec3::Y * h;
-            let end = a + open * 2.4 - Vec3::Y * sag;
-            b.beam(PAINTED, a, end, 0.13, 0.03, Vec3::Y, srgb(0.82, 0.81, 0.76));
+        let (mut painted, runs) = fences();
+        // from the last, so the earlier ranges still hold
+        for (id, run) in runs.into_iter().rev() {
+            if removed(id) {
+                painted.idx.drain(run);
+            }
         }
-        b.beam(PAINTED, hinge + Vec3::Y * 0.35 + open * 2.3 - Vec3::Y * 0.12, hinge + Vec3::Y * 1.1, 0.12, 0.03, Vec3::Y, srgb(0.82, 0.81, 0.76));
-        // the paddock across the track, mostly given up
-        b.fence(&[Vec2::new(5.0, 4.0), Vec2::new(30.0, 4.5), Vec2::new(62.0, 6.5), Vec2::new(64.0, 44.0), Vec2::new(8.0, 42.0), Vec2::new(5.0, 14.0)], 1.0);
-        // and along the track's north side
-        b.fence(&[Vec2::new(28.0, -1.8), Vec2::new(60.0, -0.5), Vec2::new(95.0, 1.5)], 0.9);
+        b.geo[PAINTED] = painted;
 
         // the trees, as placed on the map (or the 10-species showcase gallery)
-        let items = if std::env::var("VILLAGE_SHOWCASE").is_ok() {
+        let gone = |k: map::Kind| match k {
+            map::Kind::Tree(tk) => removed(&format!("tree_{}", tk.word())),
+            map::Kind::Rock => removed("boulder"),
+        };
+        let mut items = if std::env::var("VILLAGE_SHOWCASE").is_ok() {
             showcase_items()
         } else {
             map::load()
         };
+        // what else grows is worked out round everything on the map, so that taking a
+        // thing out leaves all the rest where it was
+        let on_map = items.clone();
+        items.retain(|it| !gone(it.kind));
         let tree_items: Vec<&map::Item> = items.iter().filter(|it| it.kind.is_tree()).collect();
         let mut trees = Vec::with_capacity(tree_items.len());
         let mut tree_voxels = Vec::with_capacity(tree_items.len());
@@ -396,11 +461,12 @@ impl Farm {
         }
 
         let tracks = vec![terrain::TRACK.to_vec()];
-        let forest = if std::env::var("VILLAGE_SHOWCASE").is_ok() {
+        let mut forest = if std::env::var("VILLAGE_SHOWCASE").is_ok() {
             vec![]
         } else {
-            generate_procedural_forest(&items, &tracks)
+            generate_procedural_forest(&on_map, &tracks)
         };
+        forest.retain(|it| !gone(it.kind));
         for it in &forest {
             if let Some(tk) = it.kind.tree_kind() {
                 let spec = tk.spec();

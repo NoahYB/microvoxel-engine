@@ -21,7 +21,7 @@ struct SoftVoxel {
     light_cozy: vec4<f32>,
     // rgb: linear warm wrap-bounce luminance, w: night factor (0..1)
     warm_fill: vec4<f32>,
-    // rgb: linear soft sky/shadow hemisphere bounce luminance, w: unused
+    // rgb: linear soft sky/shadow hemisphere bounce luminance, w: 1 = small cubes on
     cool_fill: vec4<f32>,
 }
 
@@ -76,7 +76,8 @@ fn vertex(in: Vertex) -> VertexOutput {
     var p = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(v.position, 1.0));
     out.world_normal = mesh_functions::mesh_normal_local_to_world(v.normal, in.instance_index);
 @if(VERTEX_COLORS) {
-    let w = 1.0 - v.color.a;
+    // alpha is twice the relief pattern, plus how still the vertex stands
+    let w = 1.0 - (v.color.a - 2.0 * floor((v.color.a - 0.001) * 0.5));
     if w > 0.001 {
         let t = globals.time;
         let g = gust(p.xz, t - p.y * 0.12);
@@ -180,6 +181,69 @@ fn cascade_sun(c: u32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
     return sum / f32(count);
 }
 
+// ---- small cubes ----
+// Every surface is made of cubes a quarter voxel wide. Rather than build them, each
+// pixel looks a cube or two into the surface and finds the one it really sees.
+
+const CUBES: f32 = 32.0; // to the metre
+
+fn cube_hash(c: vec3<i32>) -> f32 {
+    var h = (bitcast<u32>(c.x) * 0x8da6b343u) ^ (bitcast<u32>(c.y) * 0xd8163841u) ^ (bitcast<u32>(c.z) * 0xcb1ab31fu);
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    return f32((h ^ (h >> 15u)) >> 8u) / 16777216.0;
+}
+
+// Is the cube at `c`, `deep` layers below the surface, missing?
+fn cube_gone(c: vec3<i32>, deep: i32, kind: i32) -> bool {
+    switch kind {
+        case 1: { return deep == 0 && cube_hash(c) < 0.24; }                                  // turf, soil
+        case 2: { return deep == 0 && cube_hash(vec3<i32>(c.x, c.y >> 3u, c.z)) < 0.38; }      // bark: long furrows
+        case 3: { return deep == 0 && cube_hash(c >> vec3<u32>(1u, 0u, 1u)) < 0.13; }          // planks: small nicks
+        case 4: { return deep == 0 && cube_hash(c >> vec3<u32>(1u)) < 0.20; }                  // stone: chips
+        default: { return (deep == 0 && cube_hash(c) < 0.46) || (deep == 1 && cube_hash(c) < 0.24); } // leaves
+    }
+}
+
+struct Cube {
+    n: vec3<f32>,
+    tone: f32,
+}
+
+fn find_cube(p: vec3<f32>, face: vec3<f32>, to: vec3<f32>, kind: i32) -> Cube {
+    let q = p * CUBES;
+    let axis = abs(face);
+    let plane = i32(round(dot(q, axis)));
+    let sense = i32(round(dot(face, vec3<f32>(1.0))));
+    let start = q - face * 0.02;
+    var c = vec3<i32>(floor(start));
+    let step = vec3<i32>(sign(to));
+    let inv = 1.0 / max(abs(to), vec3<f32>(1e-5));
+    var next = select(fract(start), 1.0 - fract(start), to > vec3<f32>(0.0)) * inv;
+    var n = face;
+    var deep = 0;
+    for (var i = 0; i < 7; i += 1) {
+        // layers down from the face
+        let along = i32(dot(vec3<f32>(c), axis));
+        deep = select(along - plane, plane - 1 - along, sense > 0);
+        if deep < 0 || !cube_gone(c, deep, kind) {
+            break;
+        }
+        if next.x < next.y && next.x < next.z {
+            c.x += step.x; next.x += inv.x; n = vec3<f32>(-f32(step.x), 0.0, 0.0);
+        } else if next.y < next.z {
+            c.y += step.y; next.y += inv.y; n = vec3<f32>(0.0, -f32(step.y), 0.0);
+        } else {
+            c.z += step.z; next.z += inv.z; n = vec3<f32>(0.0, 0.0, -f32(step.z));
+        }
+    }
+    var spreads = array<f32, 6>(0.0, 0.26, 0.20, 0.16, 0.16, 0.46);
+    let spread = spreads[clamp(kind, 0, 5)];
+    var tone = 1.0 + spread * (cube_hash(c + vec3<i32>(7, 3, 5)) - 0.5);
+    tone *= 1.0 - select(0.17, 0.27, kind == 5) * f32(clamp(deep, 0, 2));
+    return Cube(n, tone);
+}
+
 // Sun or moon light reaching a point, with edges that soften the further the shadow
 // has fallen.
 fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
@@ -216,9 +280,43 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.base_color.a = 1.0;
     let cloud = cloud_light(in.world_position.xz, globals.time, soft.warm_fill.w);
 
+    // the small cubes, as far off as they are still a pixel or so wide
+    var cube_n = vec3<f32>(0.0);
+    var cube_seen = 0.0;
+@if(VERTEX_COLORS) {
+    let kind = i32(floor((in.color.a - 0.001) * 0.5));
+    let dx = dpdx(in.world_position.xyz);
+    let dy = dpdy(in.world_position.xyz);
+    let width = sqrt(max(dot(dx, dx), dot(dy, dy))) * CUBES;
+    if kind > 0 && soft.cool_fill.w > 0.5 && width < 1.3 {
+        cube_seen = 1.0 - smoothstep(0.45, 1.3, width);
+        var p = in.world_position.xyz;
+        let w = 1.0 - (in.color.a - 2.0 * f32(kind));
+        if w > 0.001 {
+            // where the leaf hangs in still air, so the pattern moves with it
+            let t = globals.time;
+            let g = gust(p.xz, t - p.y * 0.12);
+            let tremble = sin(t * 2.3 + p.x * 1.1 + p.z * 0.8 + p.y * 0.6) * 0.045;
+            let lean = w * (0.34 * g + tremble);
+            p -= vec3<f32>(0.86 * lean, -w * w * 0.12 * g, 0.51 * lean);
+        }
+        let flat_n = cross(dy, dx);
+        let a = abs(flat_n);
+        var face = vec3<f32>(0.0, 0.0, 1.0);
+        if a.x > a.y && a.x > a.z { face = vec3<f32>(1.0, 0.0, 0.0); } else if a.y > a.z { face = vec3<f32>(0.0, 1.0, 0.0); }
+        let to = normalize(in.world_position.xyz - view.world_position);
+        face *= -sign(dot(face, to));
+        let cube = find_cube(p, face, to, kind);
+        cube_n = cube.n - face;
+        var means = array<f32, 6>(1.0, 0.96, 0.94, 0.98, 0.97, 0.85);
+        let mean = means[clamp(kind, 0, 5)];
+        pbr.material.base_color = vec4<f32>(pbr.material.base_color.rgb * mix(1.0, cube.tone / mean, cube_seen), 1.0);
+    }
+}
+
     if cozy > 0.001 {
         let p = in.world_position.xyz;
-        let raw_n = normalize(pbr.N);
+        let raw_n = normalize(pbr.N + cube_n * (0.8 * cube_seen));
         let dp = p - view.world_position;
         let dist2 = dot(dp, dp);
 

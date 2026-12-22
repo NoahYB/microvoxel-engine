@@ -197,7 +197,8 @@ impl MeshBuf {
     fn sway(&mut self, from: usize, y0: f32, y1: f32, base: f32, tip: f32) {
         for i in from..self.pos.len() {
             let u = ((self.pos[i][1] - y0) / (y1 - y0).max(1e-4)).clamp(0.0, 1.0);
-            self.col[i][3] = 1.0 - (base + (tip - base) * u);
+            let relief = ((self.col[i][3] - 1.0) * 0.5).round();
+            self.col[i][3] = 2.0 * relief + 1.0 - (base + (tip - base) * u);
         }
     }
 
@@ -350,6 +351,28 @@ fn sample(world: &VoxelWorld, coord: IVec3, lx: i32, ly: i32, lz: i32) -> Voxel 
 struct FaceKey {
     rgb: [u8; 3],
     ao: [u8; 4],
+    /// how its 3 cm cubes lie (see `relief`)
+    relief: u8,
+}
+
+/// What pattern of 3 cm cubes a surface is made of. Kept in vertex alpha as
+/// `2 * relief + stillness`, and read by `soft_voxel.wesl`, which works out the cubes.
+fn relief(mat: Mat) -> u8 {
+    match mat {
+        Mat::GrassTurf | Mat::Soil | Mat::WetSoil | Mat::TilledSoil | Mat::LooseDirt | Mat::Clay | Mat::Sand | Mat::ForestHumus => 1,
+        Mat::Bark | Mat::BirchBark => 2,
+        Mat::Wood | Mat::PaintedWood => 3,
+        Mat::Stone | Mat::MossStone | Mat::Brick | Mat::RustTin => 4,
+        Mat::Leaf => LEAF_RELIEF,
+        _ => 0,
+    }
+}
+const LEAF_RELIEF: u8 = 5;
+
+/// Are the small cubes on? `VILLAGE_BITS=0` draws the plain 12.5 cm blocks.
+pub fn small_cubes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VILLAGE_BITS").as_deref() != Ok("0"))
 }
 
 impl FaceKey {
@@ -357,7 +380,7 @@ impl FaceKey {
     fn new(vox: Voxel, ao: [u8; 4]) -> Self {
         let [r, g, b] = vox.rgb_u8();
         // Snap RGB to 16-step palette bands (keeps painterly variation while allowing big flat runs to merge)
-        FaceKey { rgb: [r & 0xF0, g & 0xF0, b & 0xF0], ao }
+        FaceKey { rgb: [r & 0xF0, g & 0xF0, b & 0xF0], ao, relief: relief(vox.mat()) }
     }
 
     #[inline]
@@ -423,6 +446,7 @@ fn push_merged_quad_scaled(
     let min = p_a.min(p_b).as_vec3() * vox;
     let max = (p_a.max(p_b) + IVec3::ONE).as_vec3() * vox;
     let base_col = key.linear_rgb() * face.shade;
+    let alpha = 1.0 + 2.0 * key.relief as f32;
     let ao = [
         AO_LUT[key.ao[0] as usize],
         AO_LUT[key.ao[1] as usize],
@@ -431,10 +455,10 @@ fn push_merged_quad_scaled(
     ];
     let flip = ao[0] + ao[2] < ao[1] + ao[3];
     let colors = [
-        (base_col * ao[0]).extend(1.0).to_array(),
-        (base_col * ao[1]).extend(1.0).to_array(),
-        (base_col * ao[2]).extend(1.0).to_array(),
-        (base_col * ao[3]).extend(1.0).to_array(),
+        (base_col * ao[0]).extend(alpha).to_array(),
+        (base_col * ao[1]).extend(alpha).to_array(),
+        (base_col * ao[2]).extend(alpha).to_array(),
+        (base_col * ao[3]).extend(alpha).to_array(),
     ];
     buf.push_quad(face, min, max, colors, flip);
 }
@@ -673,7 +697,7 @@ fn mesh_chunk_lod0(
                             }
                             h += 1;
                         }
-                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4], relief: 0 });
                         for dv in 0..h {
                             for du in 0..w {
                                 cmask[((v0 + dv) * 16 + u0 + du) as usize] = None;
@@ -731,6 +755,23 @@ fn mesh_chunk_lod0(
                         let [r, g, b] = ch.get(local.x as usize, local.y as usize, local.z as usize).rgb_u8();
                         // 8-step painterly foliage color bands so adjacent leaf voxels greedy-merge much more cleanly
                         lmask[(v * 32 + u) as usize] = Some([r & 0xE0, g & 0xE0, b & 0xE0]);
+                        let key = FaceKey { rgb: [r & 0xE0, g & 0xE0, b & 0xE0], ao: [3; 4], relief: LEAF_RELIEF };
+                        let from = grass.pos.len();
+                        // sprigs along the crown's edges, where they show against the sky
+                        let edge = [face.u, -face.u, face.v, -face.v].iter().any(|&d| {
+                            let n = local + d;
+                            if (0..CS_I).contains(&n.x) && (0..CS_I).contains(&n.y) && (0..CS_I).contains(&n.z) {
+                                ((occ[n.y as usize][n.z as usize] | leaf_occ[n.y as usize][n.z as usize]) & (1u32 << (n.x as u32))) == 0
+                                    && !core16[(n.y / 2) as usize][(n.z / 2) as usize][(n.x / 2) as usize]
+                            } else {
+                                let nm = sampler.sample(n.x, n.y, n.z).mat();
+                                nm != Mat::Leaf && !occludes_face(nm)
+                            }
+                        });
+                        if edge {
+                            push_nubs(&mut grass, fi, local, coord * CS_I + local, key, 2, 55, SPRIG_BITS);
+                        }
+                        grass.sway(from, 0.0, 1.0, LEAF_SWAY, LEAF_SWAY);
                         any_in_slice = true;
                     }
                 }
@@ -757,7 +798,7 @@ fn mesh_chunk_lod0(
                             }
                             h += 1;
                         }
-                        let key = FaceKey { rgb, ao: [3, 3, 3, 3] };
+                        let key = FaceKey { rgb, ao: [3, 3, 3, 3], relief: LEAF_RELIEF };
                         let from = grass.pos.len();
                         push_merged_quad(&mut grass, fi, d, u0, v0, w, h, key);
                         grass.sway(from, 0.0, 1.0, LEAF_SWAY, LEAF_SWAY);
@@ -819,13 +860,17 @@ fn mesh_chunk_lod0(
                             // here and there, so the ground's own blocks still show between
                             if seed % 100 < if grass_lod == 3 { 55 } else { 22 } {
                                 let tall = if seed % 7 < 2 { 2.0 } else { 1.0 } * BIT;
-                                push_tuft(&mut grass, corner, tall, c * 1.10, c * 1.12, seed, 1, grass_lod < 3);
+                                push_tuft(&mut grass, corner, tall, c * 1.10, c * 1.12, seed, 1, grass_lod < 3 && !small_cubes());
                             }
                         }
                         mask[(v * 32 + u) as usize] = None;
                         continue;
                     }
-                    mask[(v * 32 + u) as usize] = Some(FaceKey::new(vox, ao));
+                    let key = FaceKey::new(vox, ao);
+                    if grass_lod == 3 && (2..=4).contains(&key.relief) {
+                        push_nubs(&mut grass, fi, local, coord * CS_I + local, key, 1, 38, 1);
+                    }
+                    mask[(v * 32 + u) as usize] = Some(key);
                     any_in_slice = true;
                 }
             }
@@ -965,7 +1010,8 @@ fn mesh_chunk_lod0(
                             }
                             let blooms = sampler.sample(lx, ly + n, lz).mat() == Mat::Wildflower;
                             let tall = (n as f32 + 0.15 + 0.4 * h_var) * VOX;
-                            let coarse = grass_lod < 3;
+                            // stalks keep their width however far off they stand
+                            let coarse = grass_lod < 3 && !small_cubes();
                             if blooms {
                                 // a square stem up to the flower, with a leaf or two at its foot
                                 let stem = corner + stem_bit(h0);
@@ -1410,7 +1456,8 @@ impl GroundSkin {
         });
         let pos = corners.map(|c| Vec3::new(c.x as f32 * VOX, y, c.z as f32 * VOX));
         let nrm = corners.map(|c| self.normal(c.x, c.z));
-        let col = ao.map(|a| (base * AO_LUT[a as usize]).extend(1.0).to_array());
+        let alpha = 1.0 + 2.0 * relief(self.mat[Self::at(x, z)]) as f32;
+        let col = ao.map(|a| (base * AO_LUT[a as usize]).extend(alpha).to_array());
         buf.push_free_quad(pos, nrm, col, ao[0] + ao[2] < ao[1] + ao[3]);
 
         for face in FACES.iter().filter(|f| f.normal.y == 0) {
@@ -1444,14 +1491,14 @@ impl GroundSkin {
                     // darker toward the foot, where less sky reaches
                     let k = face.shade * (0.78 + 0.22 * ((low - foot) / (8.0 * VOX)).min(1.0));
                     let (min, max) = (Vec3::new(x as f32 * VOX, low, z as f32 * VOX), Vec3::new((x + size) as f32 * VOX, top, (z + size) as f32 * VOX));
-                    buf.push_quad(face, min, max, [(rock * k).extend(1.0).to_array(); 4], false);
+                    buf.push_quad(face, min, max, [(rock * k).extend(9.0).to_array(); 4], false);
                     top = low;
                 }
                 foot = lip;
             }
             let min = Vec3::new(x as f32 * VOX, foot, z as f32 * VOX);
             let max = Vec3::new((x + size) as f32 * VOX, y, (z + size) as f32 * VOX);
-            let shade = |k: f32| (base * (face.shade * k)).extend(1.0).to_array();
+            let shade = |k: f32| (base * (face.shade * k)).extend(alpha).to_array();
             let from = buf.nrm.len();
             buf.push_quad(face, min, max, [shade(0.84), shade(0.84), shade(1.0), shade(1.0)], false);
             // a low step takes some of the light of the ground around it, so the joints
@@ -1517,6 +1564,44 @@ fn push_tuft(buf: &mut MeshBuf, corner: Vec3, height: f32, base: Vec3, tip: Vec3
         }
     }
     buf.sway(from, corner.y, corner.y + STALK, 0.0, 1.0);
+}
+
+/// The longest a leaf sprig grows out of its voxel, in bits.
+const SPRIG_BITS: i32 = 3;
+
+/// Small cubes standing up to `tall` bits proud of a voxel's face, at most `most` of them,
+/// each there `chance` times in a hundred: they break up the straight outlines of near things.
+#[allow(clippy::too_many_arguments)]
+fn push_nubs(buf: &mut MeshBuf, fi: usize, local: IVec3, global: IVec3, key: FaceKey, most: u32, chance: u32, tall: i32) {
+    if !small_cubes() {
+        return;
+    }
+    let face = &FACES[fi];
+    let alpha = 1.0 + 2.0 * key.relief as f32;
+    let mut h = terrain::pcg(terrain::pcg(global.x as u32 ^ (fi as u32) << 24) ^ (global.y as u32).wrapping_mul(0x9e37_79b9) ^ (global.z as u32).wrapping_mul(0x85eb_ca6b));
+    let mut rnd = |n: u32| {
+        h = terrain::pcg(h ^ 0x9e37_79b9);
+        (h >> 8) % n
+    };
+    for _ in 0..most {
+        if rnd(100) >= chance {
+            continue;
+        }
+        // one to two bits either way, inside the voxel's own face; bark runs upward
+        let (w, t) = (1 + rnd(2) as i32, if key.relief == 2 && fi != 2 && fi != 3 { 2 + rnd(3) as i32 } else { 1 + rnd(2) as i32 });
+        let (u, v) = (rnd((5 - w) as u32) as i32, rnd((5 - t) as u32) as i32);
+        let corner = local * 4 + face.normal.max(IVec3::ZERO) * 4;
+        let (ua, va) = (face.u.abs(), face.v.abs());
+        let long = 1 + rnd(tall as u32) as i32;
+        let out = if face.normal.max_element() > 0 { IVec3::ZERO } else { face.normal * long };
+        let min = corner + ua * u + va * v + out;
+        let max = min + ua * w + va * t + face.normal.abs() * long;
+        let tone = key.linear_rgb() * (0.92 + 0.05 * rnd(5) as f32);
+        for f in FACES.iter().filter(|f| f.normal != -face.normal) {
+            let lit = if f.normal == face.normal { 1.05 } else { 0.90 };
+            buf.push_quad(f, min.as_vec3() * BIT, max.as_vec3() * BIT, [(tone * (f.shade * lit)).extend(alpha).to_array(); 4], false);
+        }
+    }
 }
 
 /// Two low leaves on opposite sides of a flower's stem.
@@ -1594,6 +1679,7 @@ fn mesh_chunk_lod1(
     let mut water_cells = [[0u16; 16]; 16];
     let mut water_hi = [[0u16; 16]; 16];
     let mut water_rgb = [[[[0u8; 3]; 16]; 16]; 16];
+    let mut solid_relief = [[[0u8; 16]; 16]; 16];
     let mut any_solid = false;
     let mut any_leaf = false;
     let mut any_water = false;
@@ -1639,6 +1725,7 @@ fn mesh_chunk_lod1(
                             if occludes_face(m) {
                                 let [r, g, b] = v.rgb_u8();
                                 s_cnt += 1;
+                                solid_relief[gy][gz][gx] = relief(m);
                                 s_r += r as u32;
                                 s_g += g as u32;
                                 s_b += b as u32;
@@ -1831,7 +1918,7 @@ fn mesh_chunk_lod1(
                             }
                             h += 1;
                         }
-                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        push_merged_quad_16(&mut solid, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4], relief: 0 });
                         for dv in 0..h {
                             for du in 0..w {
                                 cmask[((v0 + dv) * 16 + u0 + du) as usize] = None;
@@ -1902,7 +1989,7 @@ fn mesh_chunk_lod1(
                             h += 1;
                         }
                         let from = grass.pos.len();
-                        push_merged_quad_16(&mut grass, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4] });
+                        push_merged_quad_16(&mut grass, fi, d, u0, v0, w, h, FaceKey { rgb, ao: [3; 4], relief: LEAF_RELIEF });
                         grass.sway(from, 0.0, 1.0, LEAF_SWAY, LEAF_SWAY);
                         for dv in 0..h {
                             for du in 0..w {
@@ -1974,6 +2061,7 @@ fn mesh_chunk_lod1(
                         mask[(v * 16 + u) as usize] = Some(FaceKey {
                             rgb: solid_rgb[local.y as usize][local.z as usize][local.x as usize],
                             ao,
+                            relief: solid_relief[local.y as usize][local.z as usize][local.x as usize],
                         });
                         any_in_slice = true;
                     }
@@ -2323,7 +2411,6 @@ mod tests {
 
         let m = mesh_chunk(&world, IVec3::ZERO, 3);
         assert!(m.water.is_none());
-        assert!(m.grass.is_none());
         let mesh = m.solid.expect("single stone voxel should produce solid mesh");
 
         assert_eq!(mesh.count_vertices(), 24);
@@ -2338,7 +2425,38 @@ mod tests {
             panic!("ATTRIBUTE_COLOR must be Float32x4");
         };
         assert_eq!(colors.len(), 24);
-        assert!(colors.iter().all(|c| (c[3] - 1.0).abs() < 1e-6));
+        // alpha: twice the stone pattern, plus standing still
+        assert!(colors.iter().all(|c| (c[3] - 9.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn small_cubes_stand_a_little_proud_of_their_own_voxel() {
+        let mut nubs = 0;
+        for i in 0..24 {
+            for mat in [Mat::Stone, Mat::Bark, Mat::Leaf] {
+                let mut world = VoxelWorld::default();
+                world.chunks.insert(IVec3::ZERO, Chunk::new_empty());
+                let at = IVec3::new(3 + i, 8, 20 - i / 2);
+                world.set(at, Voxel::new(mat, 150, 150, 150));
+                let Some(mesh) = mesh_chunk(&world, IVec3::ZERO, 3).grass else { continue };
+                assert_outward_ccw(&mesh);
+                let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+                    panic!("ATTRIBUTE_POSITION must be Float32x3");
+                };
+                let lo = at.as_vec3() * VOX;
+                for p in pos.iter().map(|p| Vec3::from_array(*p)) {
+                    // how far outside the voxel, on each axis
+                    let out = (lo - p).max(p - lo - VOX).max(Vec3::ZERO);
+                    let most = if mat == Mat::Leaf { SPRIG_BITS } else { 1 } as f32 * BIT;
+                    assert!(out.max_element() <= most + 1e-5, "{p} is too far from its voxel");
+                    assert!(out.cmpgt(Vec3::splat(1e-5)).bitmask().count_ones() <= 1, "{p} hangs off a corner");
+                    let bits = p / BIT;
+                    assert!((bits - bits.round()).abs().max_element() < 1e-3, "{p} is off the small-cube grid");
+                    nubs += (out.max_element() > 1e-5) as u32;
+                }
+            }
+        }
+        assert!(nubs > 100);
     }
 
     #[test]

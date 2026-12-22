@@ -16,6 +16,7 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 
+use crate::catalog::removed;
 use crate::editor::Editing;
 use crate::house::PIANO_ORIGIN;
 use crate::meadow::MeadowCamera;
@@ -168,6 +169,9 @@ pub fn keyboard_layout() -> &'static [KeySpec] {
 
 /// Raycast against all 61 3D keys, returning `(midi, hit_distance)` of the closest key struck.
 pub fn raycast_key(o: Vec3, d: Vec3, reach: f32) -> Option<(u8, f32)> {
+    if removed("piano") {
+        return None;
+    }
     let mut best: Option<(u8, f32)> = None;
     for k in keyboard_layout() {
         for s in &k.slabs {
@@ -183,6 +187,9 @@ pub fn raycast_key(o: Vec3, d: Vec3, reach: f32) -> Option<(u8, f32)> {
 
 /// Broad check: does the ray aim anywhere onto the piano's keybed area?
 pub fn ray_on_piano(o: Vec3, d: Vec3, reach: f32) -> bool {
+    if removed("piano") {
+        return false;
+    }
     let box_kb = Slab {
         min: PIANO_ORIGIN + Vec3::new(-0.74, 0.58, -0.04),
         max: PIANO_ORIGIN + Vec3::new(0.74, 0.96, 0.28),
@@ -194,7 +201,7 @@ pub fn ray_on_piano(o: Vec3, d: Vec3, reach: f32) -> bool {
 // Acoustic upright piano synthesizer (`Decodable` streaming source)
 // ---------------------------------------------------------------------------
 
-const SAMPLE_RATE_HZ: u32 = 44_100;
+pub(crate) const SAMPLE_RATE_HZ: u32 = 44_100;
 const MAX_OSC: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -435,11 +442,30 @@ impl Default for PianoState {
     }
 }
 
+/// The keys as they stand on the keybed, in world space, for the catalogue.
+pub(crate) fn catalogue_keys() -> Vec<(Mesh, Transform, LinearRgba)> {
+    let slabs = keyboard_layout().iter().flat_map(|k| k.slabs.iter().map(move |s| (k.is_black, s)));
+    slabs
+        .map(|(black, s)| {
+            let c = if black { Color::srgb(0.08, 0.075, 0.08) } else { Color::srgb(0.94, 0.90, 0.80) };
+            (Cuboid::from_size(s.max - s.min).into(), Transform::from_translation((s.min + s.max) * 0.5), c.to_linear())
+        })
+        .collect()
+}
+
+/// One note as the piano plays it, for the catalogue.
+pub(crate) fn catalogue_note(midi: u8) -> Vec<f32> {
+    PianoVoice::new(midi, 1).collect()
+}
+
 fn spawn_piano(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    if removed("piano") {
+        return;
+    }
     let white_mesh = meshes.add(Cuboid::new(WHITE_W, WHITE_H, WHITE_LEN));
     let black_mesh = meshes.add(Cuboid::new(BLACK_W, BLACK_H, BLACK_LEN));
 

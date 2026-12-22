@@ -19,6 +19,7 @@ use bevy::{
     prelude::*,
 };
 
+use crate::catalog::removed;
 use crate::farm::{seg_dist, srgb};
 use crate::items::{Item, ItemLooks, Stack, WorldItem, spawn_world_item};
 use crate::map;
@@ -235,7 +236,14 @@ fn forest_air(
 
 /// The sword lying in the woods (until picked up).
 #[derive(Component)]
-struct LostSword;
+pub(crate) struct LostSword;
+
+/// What the glints on the sword are made of.
+#[derive(Resource)]
+pub(crate) struct GlintLooks {
+    star: Handle<Mesh>,
+    glow: Handle<StandardMaterial>,
+}
 
 /// A little star of light on the blade, flaring now and then.
 #[derive(Component)]
@@ -247,13 +255,14 @@ struct Glint {
 }
 
 fn lay_sword(mut commands: Commands, looks: Res<ItemLooks>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    if removed("old_sword") {
+        return;
+    }
     let yaw = 2.35;
     // on top of the ground's surface voxel
     let top = ((terrain::height(SWORD_AT) * crate::voxel::VOX_PER_M).floor() + 1.0) * crate::voxel::VOX;
     let at = Vec3::new(SWORD_AT.x, top, SWORD_AT.y);
     let sword = spawn_world_item(&mut commands, &looks, Stack::new(Item::Sword, 1), at, yaw);
-    commands.entity(sword).insert(LostSword);
-
     // a four-pointed star: two thin crossed diamonds, unlit and bright enough to bloom
     let star = meshes.add(star_mesh());
     let glow = materials.add(StandardMaterial {
@@ -263,12 +272,23 @@ fn lay_sword(mut commands: Commands, looks: Res<ItemLooks>, mut meshes: ResMut<A
         fog_enabled: false,
         ..default()
     });
+    let glints = GlintLooks { star, glow };
+    mark_lost(&mut commands, &glints, sword);
+    commands.insert_resource(glints);
+}
+
+/// Make a sword the one that lies unfound, glinting.
+pub(crate) fn mark_lost(commands: &mut Commands, looks: &GlintLooks, sword: Entity) {
+    commands.entity(sword).insert(LostSword);
+    if removed("sword_glint") {
+        return;
+    }
     for (i, (along, period)) in [(0.62, 3.7), (0.86, 5.3), (0.40, 6.1)].into_iter().enumerate() {
         let child = commands
             .spawn((
                 Glint { along, phase: i as f32 * 1.9, period },
-                Mesh3d(star.clone()),
-                MeshMaterial3d(glow.clone()),
+                Mesh3d(looks.star.clone()),
+                MeshMaterial3d(looks.glow.clone()),
                 NotShadowCaster,
                 Transform::from_scale(Vec3::ZERO),
                 Visibility::default(),
@@ -278,7 +298,7 @@ fn lay_sword(mut commands: Commands, looks: Res<ItemLooks>, mut meshes: ResMut<A
     }
 }
 
-fn star_mesh() -> Mesh {
+pub(crate) fn star_mesh() -> Mesh {
     use bevy::asset::RenderAssetUsages;
     use bevy::mesh::{Indices, PrimitiveTopology};
     // a long thin diamond across and a shorter one up, in the XY plane, facing +Z

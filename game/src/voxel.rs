@@ -647,6 +647,34 @@ impl VoxelWorld {
         }
     }
 
+    /// Replace every change made to the generated world with `overrides`. The chunks
+    /// that differ are dropped, to be made afresh by the streamer's next flush.
+    /// Returns the dropped chunks' mesh entities, for the caller to despawn.
+    pub fn restore_overrides(&mut self, overrides: HashMap<IVec3, HashMap<IVec3, Voxel>>) -> Vec<Entity> {
+        let touched: HashSet<IVec3> = self.overrides_by_chunk.keys().chain(overrides.keys()).copied().collect();
+        self.overrides_by_chunk = overrides;
+        let mut gone = vec![];
+        for &c in &touched {
+            if let Some(ch) = self.chunks.remove(&c) {
+                gone.extend([ch.solid_entity, ch.grass_entity, ch.water_entity].into_iter().flatten());
+            }
+            self.chunk_cache.take(c);
+            self.active_sim.remove(&c);
+        }
+        for &c in &touched {
+            for i in 0..27 {
+                let n = c + IVec3::new(i % 3 - 1, i / 9 - 1, (i / 3) % 3 - 1);
+                if self.chunks.contains_key(&n) {
+                    self.dirty_meshes.insert(n);
+                }
+            }
+            self.dirty_meshes.remove(&c);
+        }
+        // makes the streamer flush: everything in view is there on the next frame
+        self.stream_center = None;
+        gone
+    }
+
     fn set_inner(&mut self, v: IVec3, vox: Voxel, wake_sim: bool) {
         let (c, l) = split_vox(v);
         let Some(ch) = self.chunks.get_mut(&c) else {

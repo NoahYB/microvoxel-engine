@@ -18,6 +18,7 @@ use bevy::{
     render::render_resource::PrimitiveTopology,
 };
 
+use crate::catalog::removed;
 use crate::{
     light::Look,
     terrain,
@@ -129,11 +130,11 @@ struct DriftingFluff {
     cached_ground: f32,
 }
 
-const MOTE_COUNT: usize = 70;
+pub(crate) const MOTE_COUNT: usize = 70;
 const MOTE_BOX_XZ: f32 = 26.0;
 const MOTE_BOX_Y: f32 = 10.0;
 
-const FLUFF_COUNT: usize = 14;
+pub(crate) const FLUFF_COUNT: usize = 14;
 const FLUFF_BOX_XZ: f32 = 34.0;
 const FLUFF_BOX_Y: f32 = 11.0;
 
@@ -144,7 +145,7 @@ fn hash01(mut x: u32) -> f32 {
 }
 
 /// Tiny octahedron mesh for sparkling stardust specks (8 tris, reads from any angle).
-fn octahedron_mesh(radius: f32) -> Mesh {
+pub(crate) fn octahedron_mesh(radius: f32) -> Mesh {
     let r = radius;
     let pos = vec![
         [0.0, r, 0.0],
@@ -174,7 +175,7 @@ fn octahedron_mesh(radius: f32) -> Mesh {
 
 /// Soft crossed light-shaft ribbon mesh with vertex alpha fading smoothly to 0
 /// at the top, bottom, and side edges so beams have no hard polygon edges.
-fn sunbeam_mesh() -> Mesh {
+pub(crate) fn sunbeam_mesh() -> Mesh {
     // Two crossed soft-edged strips (3 vertical columns each: edge=0, center=1, edge=0)
     // and 4 vertical rows (bottom=0, lower-mid=0.9, upper-mid=0.6, top=0).
     let mut pos = Vec::new();
@@ -219,6 +220,14 @@ fn sunbeam_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(idx))
 }
 
+/// (name, linear r, g, b): brighter than white, so they bloom.
+pub(crate) const MOTES: [(&str, f32, f32, f32); 5] = [("Warm gold", 1.8, 1.55, 1.0), ("Bright gold star", 3.6, 3.0, 1.9), ("Starlight pearl", 1.7, 2.0, 0.9), ("Bright pearl", 3.0, 3.4, 1.3), ("Rose-lavender", 2.4, 1.9, 0.9)];
+pub(crate) const FLUFF: [(&str, f32, f32, f32); 3] = [("Dandelion seed", 1.35, 1.30, 1.15), ("Blush petal", 1.45, 1.12, 1.22), ("Buttercup speck", 1.50, 1.35, 0.85)];
+
+fn glow((_, r, g, b): (&str, f32, f32, f32)) -> Color {
+    Color::LinearRgba(LinearRgba::new(r, g, b, 1.0))
+}
+
 fn setup_dream_entities(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -232,35 +241,35 @@ fn setup_dream_entities(
     let mote_mats = [
         // Soft warm gold
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(1.8, 1.55, 1.0, 1.0)),
+            base_color: glow(MOTES[0]),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         }),
         // Bright twinkling gold star
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(3.6, 3.0, 1.9, 1.0)),
+            base_color: glow(MOTES[1]),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         }),
         // Starlight pearl
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(1.7, 2.0, 0.9, 1.0)),
+            base_color: glow(MOTES[2]),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         }),
         // Bright diamond pearl
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(3.0, 3.4, 1.3, 1.0)),
+            base_color: glow(MOTES[3]),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         }),
         // Soft rose-lavender stardust
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(2.4, 1.9, 0.9, 1.0)),
+            base_color: glow(MOTES[4]),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
@@ -271,7 +280,7 @@ fn setup_dream_entities(
     commands
         .spawn((MotesRoot, Transform::default(), motes_vis))
         .with_children(|parent| {
-            for i in 0..MOTE_COUNT {
+            for i in 0..if removed("stardust") { 0 } else { MOTE_COUNT } {
                 let s = (i as u32).wrapping_mul(17).wrapping_add(101);
                 let ox = (hash01(s) - 0.5) * MOTE_BOX_XZ;
                 let oy = hash01(s + 1) * MOTE_BOX_Y;
@@ -319,19 +328,19 @@ fn setup_dream_entities(
     let fluff_mats = [
         // Creamy dandelion seed
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(1.35, 1.30, 1.15, 1.0)),
+            base_color: glow(FLUFF[0]),
             unlit: true,
             ..default()
         }),
         // Pale blush petal
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(1.45, 1.12, 1.22, 1.0)),
+            base_color: glow(FLUFF[1]),
             unlit: true,
             ..default()
         }),
         // Sunlit buttercup speck
         materials.add(StandardMaterial {
-            base_color: Color::LinearRgba(LinearRgba::new(1.50, 1.35, 0.85, 1.0)),
+            base_color: glow(FLUFF[2]),
             unlit: true,
             ..default()
         }),
@@ -360,7 +369,7 @@ fn setup_dream_entities(
     commands
         .spawn((BeamsRoot, Transform::default(), beams_vis))
         .with_children(|parent| {
-            for (i, &(x, z, r, h)) in beam_spots.iter().enumerate() {
+            for (i, &(x, z, r, h)) in beam_spots.iter().enumerate().filter(|_| !removed("sunbeams")) {
                 let y = terrain::height(Vec2::new(x, z)) - 0.6;
                 let base_pos = Vec3::new(x, y, z);
                 let base_scale = Vec3::new(r, h, r);
@@ -380,7 +389,7 @@ fn setup_dream_entities(
                 ));
             }
 
-            for i in 0..FLUFF_COUNT {
+            for i in 0..if removed("drifting_fluff") { 0 } else { FLUFF_COUNT } {
                 let s = (i as u32).wrapping_mul(31).wrapping_add(701);
                 let ox = (hash01(s) - 0.5) * FLUFF_BOX_XZ;
                 let oy = hash01(s + 1) * FLUFF_BOX_Y;

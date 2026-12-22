@@ -2,7 +2,7 @@
 //! 3D micro-voxel world:
 //! - `WorldStamps`: pre-rasterizes the Pennsylvania stone farmhouse (with vaulted
 //!   interior, windows, doors, porch, corrugated rusty tin roof, chimney, hearth,
-//!   and upright walnut piano), ruined white board fences & sagging gate, all
+//!   and upright walnut piano), white fences & gate, all
 //!   45 placed trees & boulders from `farm.rs`, the yard trestle table, and
 //!   (in `demo` mode) the furrowed crop plot and river-fed irrigation channel.
 //! - `generate_chunk`: generates `32 × 32 × 32` micro-voxel terrain strata,
@@ -22,6 +22,7 @@ use bevy::{
     render::render_resource::PrimitiveTopology,
 };
 
+use crate::catalog::{self, removed};
 use crate::farm::{self, PAINTED, seg_dist, srgb};
 use crate::forest;
 use crate::house::{self, HOUSE_ORIGIN, HX, HZ, IX, IZ, PIANO_ORIGIN, PORCH_X, PORCH_Z1, Y_EAVE, Y_FLOOR, Y_PORCH};
@@ -359,6 +360,18 @@ impl StampBuf {
         }
     }
 
+    /// Every voxel that isn't air.
+    fn solid(&self) -> Vec<(IVec3, Voxel)> {
+        let mut out = vec![];
+        for (c, data) in &self.chunks {
+            for (i, &raw) in data.iter().enumerate().filter(|&(_, &r)| r != UNTOUCHED && r != STAMP_AIR) {
+                let local = IVec3::new((i % CS) as i32, (i / (CS * CS)) as i32, ((i / CS) % CS) as i32);
+                out.push((*c * CS_I + local, Voxel(raw)));
+            }
+        }
+        out
+    }
+
     fn finish(self, demo: bool) -> WorldStamps {
         let items: Vec<(IVec3, Box<[u32; CHUNK_VOL]>)> = self.chunks.into_iter().collect();
         let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
@@ -560,9 +573,12 @@ fn porch_eave_world_y(lx: f32) -> f32 {
     HOUSE_ORIGIN.y + 2.34 - 0.08 * (-((lx + 3.8) / 1.9).powi(2)).exp()
 }
 
-fn stamp_farmhouse(buf: &mut StampBuf) {
+/// The floorboards' voxel row.
+const FLOOR_VY: i32 = 4;
+
+fn stamp_farmhouse(buf: &mut StampBuf, rug: bool) {
     let o = HOUSE_ORIGIN;
-    let floor_vy = 4; // top face = 5 * 0.125 = 0.625 m (closest grid match to Y_FLOOR + 0.25 = 0.59 m)
+    let floor_vy = FLOOR_VY; // top face = 5 * 0.125 = 0.625 m (closest grid match to Y_FLOOR + 0.25 = 0.59 m)
     let porch_vy = 3; // top face = 4 * 0.125 = 0.500 m (closest grid match to Y_PORCH + 0.25 = 0.51 m)
 
     // Wall voxel bounds (4 voxels = 0.50 m thick around HOUSE_ORIGIN)
@@ -619,24 +635,9 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         IVec3::new(wx_e0 - 1, floor_vy, wz_s0 - 1),
         |v, _| oak_floor_voxel(v),
     );
-    // Faded woven Pennsylvania rag rug in the main hall
-    buf.fill_box(o + Vec3::new(-3.50, 0.25, -0.82), o + Vec3::new(-0.20, 0.36, 1.52), |v, w| {
-        if v.y != floor_vy {
-            return oak_floor_voxel(v);
-        }
-        let stripe = ((w.x * 3.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-        let weave = hash3(v, 117);
-        let col = if stripe < 0.25 {
-            Vec3::new(0.46, 0.20, 0.15) // faded barn-red
-        } else if stripe < 0.52 {
-            Vec3::new(0.62, 0.54, 0.41) // oatmeal cream
-        } else if stripe < 0.76 {
-            Vec3::new(0.24, 0.31, 0.36) // indigo slate
-        } else {
-            Vec3::new(0.55, 0.42, 0.24) // ochre
-        } * (0.86 + 0.22 * weave);
-        Voxel::from_srgb_f32(Mat::Wood, col.x, col.y, col.z)
-    });
+    if rug {
+        stamp_rag_rug(buf);
+    }
 
     // Front porch deck & foundation piers
     buf.fill_vox_box(
@@ -1088,8 +1089,32 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
             }
         }
     }
+}
 
-    // 10. Interior Furniture: Settle Bench (SW), Crate & Boards (SE), Upright Piano + Bench
+fn stamp_rag_rug(buf: &mut StampBuf) {
+    let (o, floor_vy) = (HOUSE_ORIGIN, FLOOR_VY);
+    // Faded woven Pennsylvania rag rug in the main hall
+    buf.fill_box(o + Vec3::new(-3.50, 0.25, -0.82), o + Vec3::new(-0.20, 0.36, 1.52), |v, w| {
+        if v.y != floor_vy {
+            return oak_floor_voxel(v);
+        }
+        let stripe = ((w.x * 3.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let weave = hash3(v, 117);
+        let col = if stripe < 0.25 {
+            Vec3::new(0.46, 0.20, 0.15) // faded barn-red
+        } else if stripe < 0.52 {
+            Vec3::new(0.62, 0.54, 0.41) // oatmeal cream
+        } else if stripe < 0.76 {
+            Vec3::new(0.24, 0.31, 0.36) // indigo slate
+        } else {
+            Vec3::new(0.55, 0.42, 0.24) // ochre
+        } * (0.86 + 0.22 * weave);
+        Voxel::from_srgb_f32(Mat::Wood, col.x, col.y, col.z)
+    });
+}
+
+fn stamp_settle_bench(buf: &mut StampBuf) {
+    let o = HOUSE_ORIGIN;
     // SW wooden settle bench
     buf.fill_box(o + Vec3::new(-4.48, Y_FLOOR + 0.04, 3.14), o + Vec3::new(-2.62, Y_FLOOR + 0.45, 3.58), |v, w| {
         let ly = w.y - (o.y + Y_FLOOR);
@@ -1100,13 +1125,13 @@ fn stamp_farmhouse(buf: &mut StampBuf) {
         }
     });
     buf.fill_box(o + Vec3::new(-4.48, Y_FLOOR + 0.45, 3.44), o + Vec3::new(-2.62, Y_FLOOR + 0.90, 3.58), |v, _| weathered_wood_voxel(v));
+}
 
+fn stamp_crate_and_boards(buf: &mut StampBuf) {
+    let o = HOUSE_ORIGIN;
     // SE corner crate & leaning boards
     buf.fill_box(o + Vec3::new(5.55, Y_FLOOR + 0.04, 3.00), o + Vec3::new(6.32, Y_FLOOR + 0.62, 3.65), |v, _| weathered_wood_voxel(v));
     buf.fill_beam(o + Vec3::new(6.25, Y_FLOOR + 0.04, 3.50), o + Vec3::new(6.40, Y_FLOOR + 1.80, 3.62), 0.07, |v, _| weathered_wood_voxel(v));
-
-    // Upright Walnut Piano at house::PIANO_ORIGIN
-    stamp_piano(buf, floor_vy);
 }
 
 fn stamp_piano(buf: &mut StampBuf, floor_vy: i32) {
@@ -1231,6 +1256,11 @@ fn stamp_painted_fences(buf: &mut StampBuf, geo: &farm::Geo) {
         let (ca, cb, cc) = (geo.col[ia], geo.col[ib], geo.col[ic]);
         rasterize_tri(a, b, c, step, |vx, p, bary| {
             let mut lin = ca * bary.x + cb * bary.y + cc * bary.z;
+            // the yard's own fence and gate (x -17..2, z -12..12) are kept in clean, even paint
+            if p.x > -17.5 && p.x < 4.8 && p.z.abs() < 12.5 {
+                buf.set(vx, Voxel::from_linear(Mat::PaintedWood, lin));
+                return;
+            }
             // Subtle peeling paint / weathering matching weathered.wesl kind 4
             let peel = vnoise(Vec2::new(p.x + p.z * 0.71, p.y * 2.0) * 3.0, 97);
             if peel > 0.34 {
@@ -1648,40 +1678,56 @@ fn stamp_demo_plot_and_channel(buf: &mut StampBuf) {
     }
 }
 
-/// Stamp charming handcrafted micro-voxel world details:
-/// - Lush flowering wild rose / berry shrubs around fence corners, lane, and meadows
-/// - Vibrant flower boxes tucked beneath the farmhouse windows
-/// - A weathered wooden river jetty extending into the water
-/// - Mossy fallen logs studded with bright shelf mushrooms
-fn stamp_world_details(buf: &mut StampBuf) {
-    // 1. Flowering shrubs & wild berry bushes (x, z, radius, blossom RGB)
-    let shrubs: &[(f32, f32, f32, (f32, f32, f32))] = &[
-        // Around the yard fence & gate (visible right from spawn!)
-        (4.8, -1.8, 0.72, (0.98, 0.30, 0.56)),   // wild rose magenta
-        (5.4, -3.2, 0.58, (1.00, 0.80, 0.14)),   // golden forsythia
-        (2.4, 3.6, 0.65, (0.98, 0.34, 0.58)),    // wild rose
-        (-1.2, 5.2, 0.68, (0.64, 0.38, 0.96)),   // lilac bush
-        (-13.8, 2.2, 0.76, (0.96, 0.22, 0.30)),  // crimson berry bush
-        (-15.2, -9.8, 0.80, (0.98, 0.52, 0.16)), // marigold-orange flowering shrub
-        (-2.5, -13.2, 0.66, (0.96, 0.44, 0.72)), // farmhouse corner rose
-        (2.5, -11.6, 0.70, (0.58, 0.42, 0.96)),  // lilac by east wall
-        // Toward the big oak & pasture
-        (5.2, 14.0, 0.82, (0.98, 0.30, 0.52)),
-        (-10.5, 19.5, 0.78, (1.00, 0.82, 0.16)),
-        (1.8, 23.0, 0.74, (0.66, 0.38, 0.94)),
-        (-11.8, 33.0, 0.85, (0.95, 0.22, 0.28)),
-        // Along the riverbank
-        (-20.2, 6.5, 0.75, (0.30, 0.62, 0.98)),  // hydrangea blue
-        (-21.0, -14.5, 0.78, (0.98, 0.36, 0.62)),
-        (-18.5, 22.0, 0.82, (1.00, 0.76, 0.14)),
-        (-16.5, 44.0, 0.86, (0.62, 0.36, 0.95)),
-        // Across the river & east meadow
-        (-36.5, -6.0, 0.90, (0.98, 0.30, 0.54)),
-        (-38.0, 10.0, 0.88, (1.00, 0.82, 0.14)),
-        (14.0, -4.0, 0.85, (0.96, 0.48, 0.16)),
-        (18.0, 8.5, 0.82, (0.64, 0.38, 0.96)),
-    ];
-    for (idx, &(sx, sz, rad, (br, bg, bb))) in shrubs.iter().enumerate() {
+/// Flowering shrubs & wild berry bushes (x, z, radius, blossom RGB)
+pub(crate) const SHRUBS: [(f32, f32, f32, (f32, f32, f32)); 20] = [
+    // Around the yard fence & gate (visible right from spawn!)
+    (4.8, -1.8, 0.72, (0.98, 0.30, 0.56)),   // wild rose magenta
+    (5.4, -3.2, 0.58, (1.00, 0.80, 0.14)),   // golden forsythia
+    (2.4, 3.6, 0.65, (0.98, 0.34, 0.58)),    // wild rose
+    (-1.2, 5.2, 0.68, (0.64, 0.38, 0.96)),   // lilac bush
+    (-13.8, 2.2, 0.76, (0.96, 0.22, 0.30)),  // crimson berry bush
+    (-15.2, -9.8, 0.80, (0.98, 0.52, 0.16)), // marigold-orange flowering shrub
+    (-2.5, -13.2, 0.66, (0.96, 0.44, 0.72)), // farmhouse corner rose
+    (2.5, -11.6, 0.70, (0.58, 0.42, 0.96)),  // lilac by east wall
+    // Toward the big oak & pasture
+    (5.2, 14.0, 0.82, (0.98, 0.30, 0.52)),
+    (-10.5, 19.5, 0.78, (1.00, 0.82, 0.16)),
+    (1.8, 23.0, 0.74, (0.66, 0.38, 0.94)),
+    (-11.8, 33.0, 0.85, (0.95, 0.22, 0.28)),
+    // Along the riverbank
+    (-20.2, 6.5, 0.75, (0.30, 0.62, 0.98)),  // hydrangea blue
+    (-21.0, -14.5, 0.78, (0.98, 0.36, 0.62)),
+    (-18.5, 22.0, 0.82, (1.00, 0.76, 0.14)),
+    (-16.5, 44.0, 0.86, (0.62, 0.36, 0.95)),
+    // Across the river & east meadow
+    (-36.5, -6.0, 0.90, (0.98, 0.30, 0.54)),
+    (-38.0, 10.0, 0.88, (1.00, 0.82, 0.14)),
+    (14.0, -4.0, 0.85, (0.96, 0.48, 0.16)),
+    (18.0, 8.5, 0.82, (0.64, 0.38, 0.96)),
+];
+
+/// Which bush it is, by its blossom.
+pub(crate) fn shrub_id((r, g, b): (f32, f32, f32)) -> &'static str {
+    if b > 0.9 {
+        if r < 0.4 { "shrub_hydrangea" } else { "shrub_lilac" }
+    } else if g > 0.7 {
+        "shrub_forsythia"
+    } else if b < 0.2 {
+        "shrub_marigold"
+    } else if b < 0.35 {
+        "shrub_berry"
+    } else {
+        "shrub_rose"
+    }
+}
+
+/// Lush flowering wild rose / berry shrubs around fence corners, lane, and meadows,
+/// those that are `want`ed.
+fn stamp_shrubs(buf: &mut StampBuf, want: impl Fn(&str) -> bool) {
+    for (idx, &(sx, sz, rad, (br, bg, bb))) in SHRUBS.iter().enumerate() {
+        if !want(shrub_id((br, bg, bb))) {
+            continue;
+        }
         let gy = terrain::height(Vec2::new(sx, sz));
         let center = Vec3::new(sx, gy + rad * 0.46, sz);
         let seed = 4100 + idx as u32 * 37;
@@ -1723,7 +1769,10 @@ fn stamp_world_details(buf: &mut StampBuf) {
             }
         }
     }
+}
 
+/// Vibrant flower boxes tucked beneath the farmhouse windows
+fn stamp_flower_boxes(buf: &mut StampBuf) {
     // 2. Colorful flower boxes beneath the farmhouse front (south) windows
     let win_y = Y_FLOOR + 0.85;
     let box_z = HOUSE_ORIGIN.y + HZ + 0.22;
@@ -1763,7 +1812,10 @@ fn stamp_world_details(buf: &mut StampBuf) {
             }
         }
     }
+}
 
+/// A weathered wooden river jetty extending into the water
+fn stamp_jetty(buf: &mut StampBuf) {
     // 3. Weathered wooden river jetty / dock extending from the east bank into the river
     let dock_z = -7.5_f32;
     let dock_x0 = terrain::river_x(dock_z) + RIVER_HALF - 4.2; // out over the water
@@ -1800,7 +1852,10 @@ fn stamp_world_details(buf: &mut StampBuf) {
             );
         }
     }
+}
 
+/// Mossy fallen logs studded with bright shelf mushrooms
+fn stamp_mossy_logs(buf: &mut StampBuf) {
     // 4. Mossy fallen logs with bright orange/red shelf mushrooms
     let logs: &[(Vec2, Vec2, f32)] = &[
         (Vec2::new(-10.5, 29.5), Vec2::new(-14.2, 31.8), 0.34),
@@ -1827,21 +1882,93 @@ fn stamp_world_details(buf: &mut StampBuf) {
     }
 }
 
+/// One thing on its own, for the catalogue: every voxel of it that isn't air.
+pub(crate) fn stamp_alone(id: &str) -> Vec<(IVec3, Voxel)> {
+    let mut buf = StampBuf::new();
+    match id {
+        "farmhouse" => stamp_farmhouse(&mut buf, false),
+        "rag_rug" => stamp_rag_rug(&mut buf),
+        "settle_bench" => stamp_settle_bench(&mut buf),
+        "crate_boards" => stamp_crate_and_boards(&mut buf),
+        "piano" => stamp_piano(&mut buf, FLOOR_VY),
+        "flower_boxes" => stamp_flower_boxes(&mut buf),
+        "table" => stamp_table(&mut buf),
+        "deposit_box" => stamp_deposit_box(&mut buf),
+        "jetty" => stamp_jetty(&mut buf),
+        "mossy_logs" => stamp_mossy_logs(&mut buf),
+        shrub => stamp_shrubs(&mut buf, |s| s == shrub),
+    }
+    let mut out = buf.solid();
+    // several of them stand about the valley: the first will do
+    let near = match id {
+        "mossy_logs" => Some(Vec2::new(-12.4, 30.6)),
+        _ => SHRUBS.iter().find(|s| shrub_id(s.3) == id).map(|s| Vec2::new(s.0, s.1)),
+    };
+    if let Some(c) = near {
+        out.retain(|(v, _)| vox_center(*v).xz().distance(c) < 3.5);
+    }
+    out
+}
+
+pub(crate) fn stamp_fence(geo: &farm::Geo) -> Vec<(IVec3, Voxel)> {
+    let mut buf = StampBuf::new();
+    stamp_painted_fences(&mut buf, geo);
+    buf.solid()
+}
+
+/// A boulder as it's stamped on open ground, for the catalogue.
+pub(crate) fn stamp_rock(size: f32, seed: u32) -> Vec<(IVec3, Voxel)> {
+    let mut buf = StampBuf::new();
+    let rock = crate::map::Item { id: 0, kind: Kind::Rock, at: Vec2::ZERO, size, lean: Vec2::ZERO, turn: 0.7, seed };
+    let alone = farm::Farm { geo: vec![], tree_geo: vec![], tree_voxels: vec![], items: vec![rock], forest: vec![], tracks: vec![], trees: vec![] };
+    stamp_trees_and_rocks(&mut buf, &alone);
+    buf.solid()
+}
+
 // ---------------------------------------------------------------------------
 // WorldStamps API
 // ---------------------------------------------------------------------------
 
 impl WorldStamps {
+    /// Nothing built: bare land.
+    pub fn empty() -> WorldStamps {
+        StampBuf::new().finish(false)
+    }
+
     pub fn build(demo: bool) -> WorldStamps {
         let mut buf = StampBuf::new();
         let f = farm::farm();
 
-        stamp_farmhouse(&mut buf);
+        if !removed("farmhouse") {
+            stamp_farmhouse(&mut buf, !removed("rag_rug"));
+        }
+        if !removed("settle_bench") {
+            stamp_settle_bench(&mut buf);
+        }
+        if !removed("crate_boards") {
+            stamp_crate_and_boards(&mut buf);
+        }
+        if !removed("piano") {
+            stamp_piano(&mut buf, FLOOR_VY);
+        }
         stamp_painted_fences(&mut buf, &f.geo[PAINTED]);
         stamp_trees_and_rocks(&mut buf, f);
-        stamp_table(&mut buf);
-        stamp_deposit_box(&mut buf);
-        stamp_world_details(&mut buf);
+        if !removed("table") {
+            stamp_table(&mut buf);
+        }
+        if !removed("deposit_box") {
+            stamp_deposit_box(&mut buf);
+        }
+        stamp_shrubs(&mut buf, |id| !removed(id));
+        if !removed("flower_boxes") {
+            stamp_flower_boxes(&mut buf);
+        }
+        if !removed("jetty") {
+            stamp_jetty(&mut buf);
+        }
+        if !removed("mossy_logs") {
+            stamp_mossy_logs(&mut buf);
+        }
         if demo {
             stamp_demo_plot_and_channel(&mut buf);
         }
@@ -1903,6 +2030,9 @@ pub fn generate_chunk(coord: IVec3, stamps: &WorldStamps, overrides: &HashMap<IV
 pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides: &[(IVec3, Voxel)]) -> Chunk {
     let mut chunk = Chunk::new_empty();
     let f = farm::farm();
+    // the ground cover that's been taken out of the game
+    let off = catalog::cover_off();
+    let on = |bit: u32| off & bit == 0;
     let x0 = coord.x * CS_I;
     let y0 = coord.y * CS_I;
     let z0 = coord.z * CS_I;
@@ -1915,6 +2045,8 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
 
     let cx_f = (x0 as f32 + CS as f32 * 0.5) * VOX;
     let cz_f = (z0 as f32 + CS as f32 * 0.5) * VOX;
+    // wild strawberries creep along the ground, so the grass stays clear of them
+    let berries = crate::crops::strawberries_near(Vec2::new(cx_f, cz_f), CS as f32 * VOX);
     let mut coarse_max_h = f32::NEG_INFINITY;
     for (ox, oz) in [(-2.0, -2.0), (2.0, -2.0), (-2.0, 2.0), (2.0, 2.0), (0.0, 0.0)] {
         coarse_max_h = coarse_max_h.max(terrain::height(Vec2::new(cx_f + ox, cz_f + oz)));
@@ -2078,7 +2210,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                             Voxel::from_srgb_f32(Mat::ForestHumus, 0.19 + 0.06 * n, 0.16 + 0.05 * n, 0.09 + 0.03 * n)
                         } else if slope > 1.2 {
                             Voxel::from_linear(Mat::Stone, rock_colour(vox_center(v)))
-                        } else if fd > 0.25 && hash2(IVec2::new(vx, vz), 920) < fd * 0.6 {
+                        } else if fd > 0.25 && on(catalog::LITTER) && hash2(IVec2::new(vx, vz), 920) < fd * 0.6 {
                             // fallen leaves: umber, rust and old gold, dark and damp
                             let leaf = hash2(IVec2::new(vx, vz), 921);
                             let (r, g, b) = if leaf < 0.55 {
@@ -2113,12 +2245,14 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         let pad_roll = hash2(IVec2::new(vx, vz), 541);
                         if edge_band * lily_patch > 0.14 && pad_roll < edge_band * lily_patch * 0.42 {
                             let lotus_roll = hash2(IVec2::new(vx, vz), 542);
-                            if lotus_roll < 0.18 {
+                            if lotus_roll < 0.18 && on(catalog::LOTUS) {
                                 if lotus_roll < 0.11 {
                                     Voxel::from_srgb_f32(Mat::Wildflower, 1.00, 0.56, 0.76) // pink lotus
                                 } else {
                                     Voxel::from_srgb_f32(Mat::Wildflower, 1.00, 0.96, 0.88) // ivory waterlily
                                 }
+                            } else if !on(catalog::LILY) {
+                                continue;
                             } else {
                                 let g = 0.42 + 0.14 * hash2(IVec2::new(vx, vz), 543);
                                 Voxel::from_srgb_f32(Mat::GrassBlade, 0.14, g, 0.18)
@@ -2132,7 +2266,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         let fern_patch = smoothstep(0.05, 0.5, fbm(p / 3.5 + Vec2::new(31.0, -8.0), 2, 930));
                         let roll = hash2(IVec2::new(vx, vz), 931);
                         let tall = hash2(IVec2::new(vx, vz), 932);
-                        if roll < fern_patch * 0.34 * fd {
+                        if roll < fern_patch * 0.34 * fd && on(catalog::FERN) {
                             // fronds: two or three voxels, arching darker at the tips
                             let top = if tall > 0.6 { 3 } else { 2 };
                             if dy <= top {
@@ -2142,16 +2276,16 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                             } else {
                                 continue;
                             }
-                        } else if dy == 1 && roll < fern_patch * 0.34 * fd + 0.05 * fd {
+                        } else if dy == 1 && roll >= fern_patch * 0.34 * fd && roll < fern_patch * 0.34 * fd + 0.05 * fd && on(catalog::MOSS) {
                             // low moss and sorrel
                             Voxel::from_srgb_f32(Mat::GrassBlade, 0.16, 0.34 + 0.1 * tall, 0.10)
-                        } else if dy == 1 && roll > 0.9965 {
+                        } else if dy == 1 && roll > 0.9965 && on(if tall < 0.5 { catalog::TOADSTOOL } else { catalog::MUSHROOM }) {
                             if tall < 0.5 {
                                 Voxel::from_srgb_f32(Mat::Wildflower, 0.86, 0.14, 0.12) // scarlet toadstool
                             } else {
                                 Voxel::from_srgb_f32(Mat::Wildflower, 0.90, 0.82, 0.66) // pale mushroom
                             }
-                        } else if dy <= 2 && roll > 0.992 && roll <= 0.9965 && fern_patch < 0.4 {
+                        } else if dy <= 2 && roll > 0.992 && roll <= 0.9965 && fern_patch < 0.4 && on(if tall < 0.6 { catalog::ANEMONE } else { catalog::WOOD_BLUEBELL }) {
                             // wood anemones and bluebells: a stem, then a pale or blue bloom
                             if dy == 1 {
                                 Voxel::from_srgb_f32(Mat::GrassBlade, 0.14, 0.40, 0.14)
@@ -2166,7 +2300,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                     } else if vy == top_vy + 1 && tree_bare > 0.45 && h >= WATER_Y + 0.25 && house_clear {
                         // Woodland red-capped toadstools & golden chanterelles under tree shade
                         let m_roll = hash2(IVec2::new(vx, vz), 550);
-                        if m_roll < 0.012 {
+                        if m_roll < 0.012 && on(if m_roll < 0.008 { catalog::TOADSTOOL } else { catalog::MUSHROOM }) {
                             if m_roll < 0.008 {
                                 Voxel::from_srgb_f32(Mat::Wildflower, 0.94, 0.16, 0.18) // scarlet toadstool
                             } else {
@@ -2179,6 +2313,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         && h >= WATER_Y + 0.08
                         && house_clear
                         && !items::under_table(p)
+                        && !berries.iter().any(|b| b.distance(p) < 0.62)
                         && !crate::deposit::under_box(p)
                         && worn <= 0.26
                         && tree_bare <= 0.45
@@ -2208,7 +2343,19 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         // leaving the rest calm green; none on the mown lawn
                         let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74));
                         let flower_chance = drift * 0.6 * wild * (1.0 - heather.max(bracken)) * (1.0 - bank * 0.55) * (1.0 - bare) * shade_mul * wear_mul;
-                        let is_flower = f_roll < flower_chance;
+                        // 8 vivid Monet wildflower colours, coherent per bouquet drift with occasional accents
+                        let flower_kind = if f_roll < flower_chance {
+                            let bed = p / 6.5 + Vec2::new(vnoise(p / 2.6, 511), vnoise(p / 2.6, 512)) * 0.45;
+                            let kind = if hash2(IVec2::new(vx, vz), 506) < 0.95 {
+                                hash2(bed.floor().as_ivec2(), 504)
+                            } else {
+                                hash2(IVec2::new(vx, vz), 507)
+                            };
+                            [0.15, 0.29, 0.42, 0.55, 0.68, 0.79, 0.90].iter().filter(|&&t| kind >= t).count()
+                        } else {
+                            0
+                        };
+                        let is_flower = f_roll < flower_chance && on(1 << flower_kind);
                         // Tuft height: 1 voxel on the lawn and in clover, up to 3 in seeding grass
                         let tuft_top = if heather.max(bracken) > 0.35 {
                             1 + (t_roll < 0.55) as i32 + (t_roll < 0.22 * bracken) as i32
@@ -2219,7 +2366,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         };
                         // Tall 2-voxel and 3-voxel flowers so blooms rise above the turf
                         let flower_top = if h_roll > 0.86 { 3 } else if h_roll > 0.46 { 2 } else { 1 };
-                        let is_cattail = bank > 0.42 && g_roll < bank * sub_clump * 0.42 * shade_mul;
+                        let is_cattail = bank > 0.42 && g_roll < bank * sub_clump * 0.42 * shade_mul && on(catalog::CATTAIL);
                         let cattail_head = is_cattail && h_roll > 0.68;
 
                         let dy = vy - top_vy;
@@ -2238,32 +2385,17 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                 // Fresh emerald flower stem
                                 Voxel::from_srgb_f32(Mat::GrassBlade, 0.18, 0.54, 0.16)
                             } else {
-                                // 8 vivid Monet wildflower colours, coherent per bouquet drift with occasional accents
-                                let bed = p / 6.5 + Vec2::new(vnoise(p / 2.6, 511), vnoise(p / 2.6, 512)) * 0.45;
-                                let drift_cell = bed.floor().as_ivec2();
-                                let kind = if hash2(IVec2::new(vx, vz), 506) < 0.95 {
-                                    hash2(drift_cell, 504)
-                                } else {
-                                    hash2(IVec2::new(vx, vz), 507)
-                                };
                                 let v_jit = 0.93 + 0.14 * hash2(IVec2::new(vx, vz), 508);
-                                let (fr, fg, fb) = if kind < 0.15 {
-                                    (0.98, 0.18, 0.20) // scarlet poppy
-                                } else if kind < 0.29 {
-                                    (1.00, 0.84, 0.10) // sunlit buttercup gold
-                                } else if kind < 0.42 {
-                                    (0.98, 0.32, 0.62) // wild rose magenta
-                                } else if kind < 0.55 {
-                                    (0.58, 0.34, 0.96) // royal lavender
-                                } else if kind < 0.68 {
-                                    (0.22, 0.54, 0.98) // cornflower blue
-                                } else if kind < 0.79 {
-                                    (1.00, 0.52, 0.10) // tangerine marigold
-                                } else if kind < 0.90 {
-                                    (0.99, 0.96, 0.88) // bright daisy cream
-                                } else {
-                                    (0.99, 0.50, 0.44) // warm coral-peach
-                                };
+                                let (fr, fg, fb) = [
+                                    (0.98, 0.18, 0.20), // scarlet poppy
+                                    (1.00, 0.84, 0.10), // sunlit buttercup gold
+                                    (0.98, 0.32, 0.62), // wild rose magenta
+                                    (0.58, 0.34, 0.96), // royal lavender
+                                    (0.22, 0.54, 0.98), // cornflower blue
+                                    (1.00, 0.52, 0.10), // tangerine marigold
+                                    (0.99, 0.96, 0.88), // bright daisy cream
+                                    (0.99, 0.50, 0.44), // warm coral-peach
+                                ][flower_kind];
                                 Voxel::from_srgb_f32(
                                     Mat::Wildflower,
                                     (fr * v_jit).min(1.0),
@@ -2271,20 +2403,20 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                     (fb * v_jit).min(1.0),
                                 )
                             }
-                        } else if dy == 1 && bare > 0.55 && a_roll < 0.02 {
+                        } else if dy == 1 && bare > 0.55 && a_roll < 0.02 && on(catalog::PEBBLE) {
                             // a pebble on the bare earth
                             Voxel::from_srgb_f32(Mat::Stone, 0.50 + 0.10 * n, 0.47 + 0.09 * n, 0.42 + 0.08 * n)
-                        } else if dy == 1 && mown > 0.5 && a_roll < 0.006 {
+                        } else if dy == 1 && mown > 0.5 && a_roll < 0.006 && on(catalog::DAISY) {
                             // a daisy in the lawn
                             Voxel::from_srgb_f32(Mat::Wildflower, 0.99, 0.97, 0.90)
-                        } else if dy == 1 && clover > 0.5 && a_roll < 0.012 * clover * wild {
+                        } else if dy == 1 && clover > 0.5 && a_roll < 0.012 * clover * wild && on(catalog::CLOVER) {
                             // white clover heads, a few with a pink blush
                             if t_roll < 0.25 {
                                 Voxel::from_srgb_f32(Mat::Wildflower, 0.96, 0.78, 0.84)
                             } else {
                                 Voxel::from_srgb_f32(Mat::Wildflower, 0.95, 0.96, 0.90)
                             }
-                        } else if dy >= 1 && dy <= tuft_top && g_roll < tuft_chance {
+                        } else if dy >= 1 && dy <= tuft_top && g_roll < tuft_chance && on(if heather > 0.35 { catalog::HEATHER } else if bracken > 0.35 { catalog::BRACKEN } else { catalog::GRASS }) {
                             let tint = 1.02 + 0.06 * hash2(IVec2::new(vx, vz), 503);
                             let mut tip_col = (mc * tint).lerp(srgb(0.56, 0.80, 0.20), 0.18 + 0.16 * bank);
                             if heather > 0.35 {
@@ -2306,7 +2438,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                                 tip_col = tip_col.lerp(srgb(0.62, 0.74, 0.26), 0.15 + 0.25 * straw);
                             }
                             Voxel::from_linear(Mat::GrassBlade, tip_col)
-                        } else if dy == 2 && bank > 0.30 && g_roll < bank * sub_clump * 0.42 * shade_mul {
+                        } else if dy == 2 && bank > 0.30 && bank <= 0.42 && on(catalog::GRASS) && g_roll < bank * sub_clump * 0.42 * shade_mul {
                             let tip_col = (mc * 1.08).lerp(srgb(0.66, 0.78, 0.24), 0.28);
                             Voxel::from_linear(Mat::GrassBlade, tip_col)
                         } else {
@@ -2428,16 +2560,18 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
                 let bloom_field = smoothstep(0.14, 0.56, fbm(p / 26.0 + Vec2::new(11.0, -19.0), 2, 77));
                 if bloom_field > 0.01 {
                     let hue = vnoise(p / 34.0 + Vec2::new(-7.0, 13.0), 79) * 0.5 + 0.5;
-                    let wash = if hue < 0.25 {
-                        srgb(0.92, 0.78, 0.16) // golden buttercup drift
+                    let (wash, near) = if hue < 0.25 {
+                        (srgb(0.92, 0.78, 0.16), 1 << 1) // golden buttercup drift
                     } else if hue < 0.50 {
-                        srgb(0.68, 0.46, 0.90) // lavender hillside wash
+                        (srgb(0.68, 0.46, 0.90), 1 << 3) // lavender hillside wash
                     } else if hue < 0.75 {
-                        srgb(0.92, 0.34, 0.44) // wild poppy & rose drift
+                        (srgb(0.92, 0.34, 0.44), 1 << 0) // wild poppy & rose drift
                     } else {
-                        srgb(0.36, 0.60, 0.94) // cornflower blue drift
+                        (srgb(0.36, 0.60, 0.94), 1 << 4) // cornflower blue drift
                     };
-                    mc = mc.lerp(wash, bloom_field * 0.32 * (1.0 - heather.max(bracken)));
+                    if catalog::cover_off() & near == 0 {
+                        mc = mc.lerp(wash, bloom_field * 0.32 * (1.0 - heather.max(bracken)));
+                    }
                 }
                 // Crisp per-cell meadow tuft & wildflower accents on mid-distance 1 m / 2 m steps
                 if step <= 2.1 {
@@ -2446,16 +2580,19 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
                     let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74)) * (1.0 - yard_mown(p)) * (1.0 - heather.max(bracken));
                     if speck > 1.0 - 0.3 * drift && rd > RIVER_HALF + 1.5 {
                         let fh = hash2(cell_id, 83);
-                        let flower = if fh < 0.25 {
-                            srgb(0.94, 0.80, 0.18)
+                        // (and the flower of the live meadow it stands for)
+                        let (flower, near) = if fh < 0.25 {
+                            (srgb(0.94, 0.80, 0.18), 1 << 1)
                         } else if fh < 0.50 {
-                            srgb(0.92, 0.34, 0.42)
+                            (srgb(0.92, 0.34, 0.42), 1 << 0)
                         } else if fh < 0.75 {
-                            srgb(0.36, 0.58, 0.94)
+                            (srgb(0.36, 0.58, 0.94), 1 << 4)
                         } else {
-                            srgb(0.72, 0.48, 0.92)
+                            (srgb(0.72, 0.48, 0.92), 1 << 3)
                         };
-                        mc = mc.lerp(flower, if step <= 1.25 { 0.48 } else { 0.30 });
+                        if catalog::cover_off() & near == 0 {
+                            mc = mc.lerp(flower, if step <= 1.25 { 0.48 } else { 0.30 });
+                        }
                     }
                 }
                 // Warm sandy/stony riverbank edge
@@ -3032,6 +3169,29 @@ mod tests {
         let idx = local_idx(l.x as usize, l.y as usize, l.z as usize) as u16;
         let entries = stamps.chunks.get(&c)?;
         entries.binary_search_by_key(&idx, |&(k, _)| k).ok().map(|i| entries[i].1)
+    }
+
+    #[test]
+    fn grass_keeps_clear_of_wild_strawberries() {
+        let stamps = WorldStamps::empty();
+        let mut looked = 0;
+        for at in crate::crops::strawberries_near(Vec2::ZERO, 200.0) {
+            let foot = world_to_vox(Vec3::new(at.x, terrain::height(at), at.y));
+            for (dx, dz) in (-3..=3).flat_map(|x| (-3..=3).map(move |z| (x, z))) {
+                for dy in 0..=5 {
+                    let v = foot + IVec3::new(dx, dy, dz);
+                    let c = v.div_euclid(IVec3::splat(CS_I));
+                    let l = v.rem_euclid(IVec3::splat(CS_I)).to_array().map(|i| i as usize);
+                    // (the woods have their own undergrowth)
+                    if forest::depth(at) <= 0.2 {
+                        looked += 1;
+                        let mat = generate_chunk_local(c, &stamps, &[]).get(l[0], l[1], l[2]).mat();
+                        assert!(mat != Mat::GrassBlade && mat != Mat::Wildflower, "{mat:?} over the strawberries at {at}");
+                    }
+                }
+            }
+        }
+        assert!(looked > 0);
     }
 
     #[test]

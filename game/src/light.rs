@@ -790,6 +790,9 @@ pub fn spawn_sky(commands: &mut Commands, meshes: &mut Assets<Mesh>, skies: &mut
         NotShadowReceiver,
     ));
 
+    if crate::catalog::removed("house_lamps") {
+        return;
+    }
     // Warm farmhouse hearth fire & porch/hall lamps that glow softly through the windows at night.
     let o = house::HOUSE_ORIGIN;
     for (local_pos, day_lumens, night_lumens, color, range, flicker_amp, phase) in [

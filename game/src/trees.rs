@@ -1422,6 +1422,7 @@ pub fn build_voxel_tree(kind: TreeKind, at: Vec2, size: f32, lean: Vec2, seed: u
         srgb(band(c.x * red), band(c.y), band(c.z))
     });
     let mut reach = 0.0_f32;
+    let mut leaves: FastMap<IVec3, Vec3> = FastMap::default();
     for (&b, leaf) in &crown.blocks {
         let wp = leaf_block_middle(b);
         reach = reach.max(wp.xz().distance(at));
@@ -1441,12 +1442,35 @@ pub fn build_voxel_tree(kind: TreeKind, at: Vec2, size: f32, lean: Vec2, seed: u
             col = col.lerp(srgb(1.0, 0.95, 0.96), 0.75);
         }
         for k in 0..LEAF_BLOCK.pow(3) {
-            let v = b * LEAF_BLOCK + IVec3::new(k % LEAF_BLOCK, k / LEAF_BLOCK % LEAF_BLOCK, k / (LEAF_BLOCK * LEAF_BLOCK));
-            if !wood.contains_key(&v) {
-                voxels.push((v, Mat::Leaf, col));
+            let part = IVec3::new(k % LEAF_BLOCK, k / LEAF_BLOCK % LEAF_BLOCK, k / (LEAF_BLOCK * LEAF_BLOCK));
+            let v = b * LEAF_BLOCK + part;
+            // nibble the block's outer edges and corners, so the crown has no square steps
+            let away = part * 2 - IVec3::ONE;
+            let bare = [IVec3::X, IVec3::Y, IVec3::Z].iter().filter(|&&a| !full(b + a * away)).count();
+            let nibble = match (bare, kind) {
+                (0 | 1, _) => 0.0,
+                // a willow's strands are thin enough already
+                (_, TreeKind::Willow) => 0.22,
+                (2, _) => 0.42,
+                _ => 0.76,
+            };
+            if !wood.contains_key(&v) && hash3_tree(v, seed ^ 0x1b17) >= nibble {
+                leaves.insert(v, col);
             }
         }
     }
+    // whatever the nibbling cut loose goes too
+    const SIDES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+    let mut edge: Vec<IVec3> = leaves.keys().copied().filter(|&v| SIDES.iter().any(|&d| wood.contains_key(&(v + d)))).collect();
+    let mut held: FastSet<IVec3> = edge.iter().copied().collect();
+    while let Some(v) = edge.pop() {
+        for d in SIDES {
+            if leaves.contains_key(&(v + d)) && held.insert(v + d) {
+                edge.push(v + d);
+            }
+        }
+    }
+    voxels.extend(leaves.into_iter().filter(|(v, _)| held.contains(v)).map(|(v, col)| (v, Mat::Leaf, col)));
 
     let crown = reach.max(spec.crown_radius * size * 0.65);
     (Tree { at, trunk: sk.trunk_collision, crown }, VoxelTree { voxels })

@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use bevy::prelude::*;
 
+use crate::catalog::removed;
 use crate::terrain;
 
 /// Where the farmhouse's local origin sits in the world.
@@ -82,6 +83,9 @@ fn local_box(x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> Aabb {
 }
 
 fn build_collision() -> HouseCollision {
+    if removed("farmhouse") {
+        return HouseCollision { solids: vec![], floors: vec![] };
+    }
     let mut solids = vec![];
     let mut floors = vec![];
 
@@ -198,7 +202,7 @@ pub fn under_house(p: Vec2) -> bool {
     let in_porch = rel.x >= -PORCH_X - 0.15 && rel.x <= PORCH_X + 0.15 && rel.y >= 4.20 && rel.y <= PORCH_Z1 + 0.15;
     let in_s_steps = rel.x >= -0.70 && rel.x <= 1.80 && rel.y >= PORCH_Z1 && rel.y <= 7.60;
     let in_e_steps = rel.x >= 7.00 && rel.x <= 8.25 && rel.y >= 0.15 && rel.y <= 1.90;
-    in_main || in_porch || in_s_steps || in_e_steps
+    (in_main || in_porch || in_s_steps || in_e_steps) && !removed("farmhouse")
 }
 
 /// Ray hit against farmhouse floors, porch, steps, or walls (within `reach`).

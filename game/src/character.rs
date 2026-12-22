@@ -406,6 +406,20 @@ pub fn spawn_character_rig(
     root
 }
 
+/// The farmer standing still, for the catalogue.
+pub(crate) fn catalogue_figure() -> Vec<(Mesh, Transform, LinearRgba)> {
+    let p = CharacterPalette::default();
+    let at = |m: Mesh, x: f32, y: f32| (m, Transform::from_xyz(x, y, 0.0), LinearRgba::WHITE);
+    vec![
+        at(build_torso_mesh(&p), 0.0, HIP_Y),
+        at(build_head_mesh(&p), 0.0, NECK_Y),
+        at(build_arm_mesh(&p), -0.26, SHOULDER_Y),
+        at(build_arm_mesh(&p), 0.26, SHOULDER_Y),
+        at(build_leg_mesh(&p), -0.10, HIP_Y),
+        at(build_leg_mesh(&p), 0.10, HIP_Y),
+    ]
+}
+
 fn setup_character(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,

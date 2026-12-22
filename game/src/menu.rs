@@ -1,12 +1,13 @@
-//! The ESC pause & settings menu.
+//! The ESC menu.
 //!
-//! Pressing `Esc` (when the satchel is not open) opens a clean overlay holding
+//! Pressing `Esc` (when the satchel is not open) opens a small menu: resume,
+//! save, load, start a new farm, settings, quit. Settings is a second page with
 //! all atmosphere, render distance, time-of-day, visual style, dream layer, and
 //! camera/movement controls that were previously scattered across hotkeys.
 
 use bevy::{
     prelude::*,
-    window::{CursorGrabMode, CursorOptions, PrimaryWindow},
+    window::{CursorGrabMode, CursorOptions},
 };
 
 use crate::{
@@ -17,23 +18,9 @@ use crate::{
     inventory_ui::{Crosshair, InventoryOpen},
     light::{AtmosphereSettings, TimeOfDay},
     paint::{CozyShading, Style},
+    save::{Saver, Want},
+    ui::{self, CREAM, GOLD, LARGE, MEDIUM, MUTED, SMALL, Tone, UiButton, text},
 };
-
-// Palette aligned with `inventory_ui.rs`
-const BACKDROP_BG: Color = Color::srgba(0.03, 0.03, 0.04, 0.56);
-const PANEL_BG: Color = Color::srgba(0.08, 0.07, 0.06, 0.94);
-const PANEL_BORDER: Color = Color::srgba(0.42, 0.36, 0.28, 0.92);
-const SECTION_BG: Color = Color::srgba(0.11, 0.10, 0.085, 0.72);
-const SECTION_BORDER: Color = Color::srgba(0.30, 0.26, 0.21, 0.65);
-const BTN_BG: Color = Color::srgba(0.20, 0.18, 0.145, 0.92);
-const BTN_HOVER_BG: Color = Color::srgba(0.32, 0.28, 0.22, 0.98);
-const BTN_ACTIVE_BG: Color = Color::srgba(0.26, 0.32, 0.24, 0.95);
-const BTN_ACTIVE_HOVER_BG: Color = Color::srgba(0.34, 0.42, 0.30, 0.98);
-const RESUME_BG: Color = Color::srgba(0.44, 0.34, 0.18, 0.96);
-const RESUME_HOVER_BG: Color = Color::srgba(0.56, 0.44, 0.24, 1.0);
-const TEXT_CREAM: Color = Color::srgb(0.98, 0.95, 0.88);
-const TEXT_MUTED: Color = Color::srgba(0.86, 0.81, 0.72, 0.74);
-const TEXT_GOLD: Color = Color::srgb(0.98, 0.85, 0.52);
 
 const RENDER_DIST_STEPS: [f32; 9] = [70.0, 95.0, 115.0, 135.0, 165.0, 200.0, 250.0, 320.0, 420.0];
 const TIME_SPEEDS: [f32; 3] = [1.0, 10.0, 30.0];
@@ -42,6 +29,18 @@ const TIME_SPEEDS: [f32; 3] = [1.0, 10.0, 30.0];
 #[derive(Resource, Default)]
 pub struct MenuOpen {
     pub open: bool,
+    page: Page,
+    /// Load and New farm throw away what's happened since the last save, so
+    /// they're clicked twice: this one's been clicked once
+    sure: Option<MenuAction>,
+}
+
+/// Which panel of the menu is showing.
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Main,
+    Settings,
 }
 
 #[derive(Component)]
@@ -50,6 +49,12 @@ pub(crate) struct MenuBackdrop;
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuAction {
     Resume,
+    Save,
+    Load,
+    NewFarm,
+    Settings,
+    Quit,
+    Back,
     FogDown,
     FogUp,
     FogMood,
@@ -76,6 +81,10 @@ enum MenuAction {
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueLabel {
+    SaveInfo,
+    Load,
+    NewFarm,
+    Quit,
     FogAmount,
     FogMood,
     RenderDist,
@@ -95,6 +104,16 @@ enum ValueLabel {
     Movement,
 }
 
+impl MenuAction {
+    fn page(self) -> Page {
+        use MenuAction::*;
+        match self {
+            Resume | Save | Load | NewFarm | Settings | Quit => Page::Main,
+            _ => Page::Settings,
+        }
+    }
+}
+
 pub struct MenuPlugin {
     pub interactive: bool,
 }
@@ -109,323 +128,145 @@ impl Plugin for MenuPlugin {
                     (
                         toggle_menu.after(crate::inventory_ui::toggle_inventory),
                         handle_menu_buttons,
+                        show_page,
                         refresh_menu_labels,
                     )
                         .chain(),
                 );
+        } else if std::env::var("VILLAGE_UI").is_ok_and(|v| v == "menu" || v == "settings") {
+            // VILLAGE_UI=menu|settings: that page of the menu open in the windowless renders
+            app.add_systems(Startup, setup_menu).add_systems(Update, (show_menu_for_shots, handle_menu_buttons, show_page, refresh_menu_labels).chain());
         }
     }
 }
 
-fn txt(s: &str, size: f32, colour: Color) -> impl Bundle {
-    (
-        Text::new(s),
-        TextFont { font_size: FontSize::Px(size), ..default() },
-        TextColor(colour),
-        TextShadow::default(),
-    )
-}
-
 fn spawn_btn(p: &mut ChildSpawnerCommands, action: MenuAction, label: &str, min_w: f32, val_tag: Option<ValueLabel>) {
-    p.spawn((
-        action,
-        Node {
-            min_width: px(min_w),
-            height: px(28),
-            padding: UiRect::axes(px(10), px(4)),
-            border: UiRect::all(px(1.5)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        },
-        BackgroundColor(BTN_BG),
-        BorderColor::all(SECTION_BORDER),
-    ))
-    .with_children(|b| {
+    p.spawn((action, ui::button(Tone::Wood, min_w))).with_children(|b| {
+        let mut t = b.spawn(text(label, SMALL, CREAM));
         if let Some(tag) = val_tag {
-            b.spawn((tag, txt(label, 13.5, TEXT_CREAM)));
-        } else {
-            b.spawn(txt(label, 13.5, TEXT_CREAM));
+            t.insert(tag);
         }
     });
 }
 
-fn spawn_row_stepper(
-    p: &mut ChildSpawnerCommands,
-    title: &str,
-    down: MenuAction,
-    up: MenuAction,
-    val: ValueLabel,
-    down_lbl: &str,
-    up_lbl: &str,
-) {
-    p.spawn(Node {
-        width: percent(100),
-        flex_direction: FlexDirection::Row,
-        justify_content: JustifyContent::SpaceBetween,
-        align_items: AlignItems::Center,
-        column_gap: px(10),
-        ..default()
-    })
-    .with_children(|row| {
-        row.spawn(txt(title, 14.0, TEXT_CREAM));
-        row.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            ..default()
-        })
-        .with_children(|ctrl| {
-            spawn_btn(ctrl, down, down_lbl, 30.0, None);
-            ctrl.spawn(Node {
-                min_width: px(74),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            })
-            .with_children(|v| {
-                v.spawn((val, txt("", 14.0, TEXT_GOLD)));
+fn spawn_row_stepper(p: &mut ChildSpawnerCommands, title: &str, down: MenuAction, up: MenuAction, val: ValueLabel, down_lbl: &str, up_lbl: &str) {
+    p.spawn(ui::spread(10.0)).with_children(|row| {
+        row.spawn(text(title, SMALL, CREAM));
+        row.spawn(ui::row(4.0)).with_children(|ctrl| {
+            spawn_btn(ctrl, down, down_lbl, 36.0, None);
+            ctrl.spawn(Node { min_width: px(64), justify_content: JustifyContent::Center, ..default() }).with_children(|v| {
+                v.spawn((val, text("", SMALL, GOLD)));
             });
-            spawn_btn(ctrl, up, up_lbl, 30.0, None);
+            spawn_btn(ctrl, up, up_lbl, 36.0, None);
         });
     });
 }
 
 fn spawn_row_toggle(p: &mut ChildSpawnerCommands, title: &str, action: MenuAction, val: ValueLabel) {
-    p.spawn(Node {
-        width: percent(100),
-        flex_direction: FlexDirection::Row,
-        justify_content: JustifyContent::SpaceBetween,
-        align_items: AlignItems::Center,
-        column_gap: px(10),
-        ..default()
-    })
-    .with_children(|row| {
-        row.spawn(txt(title, 14.0, TEXT_CREAM));
-        spawn_btn(row, action, "", 118.0, Some(val));
+    p.spawn(ui::spread(10.0)).with_children(|row| {
+        row.spawn(text(title, SMALL, CREAM));
+        spawn_btn(row, action, "", 144.0, Some(val));
     });
 }
 
-fn spawn_section(p: &mut ChildSpawnerCommands, heading: &str, body: impl FnOnce(&mut ChildSpawnerCommands)) {
-    p.spawn((
-        Node {
-            width: percent(100),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(7),
-            padding: UiRect::all(px(12)),
-            border: UiRect::all(px(1.5)),
-            ..default()
-        },
-        BackgroundColor(SECTION_BG),
-        BorderColor::all(SECTION_BORDER),
-    ))
-    .with_children(|sec| {
-        sec.spawn(txt(heading, 13.0, TEXT_GOLD));
-        body(sec);
+/// A full-width button of the small menu.
+fn spawn_wide_btn(p: &mut ChildSpawnerCommands, action: MenuAction, tone: Tone, label: &str, tag: Option<ValueLabel>) {
+    p.spawn((action, ui::button(tone, 300.0))).with_children(|b| {
+        let mut t = b.spawn(text(label, SMALL, CREAM));
+        if let Some(tag) = tag {
+            t.insert(tag);
+        }
     });
 }
 
 fn setup_menu(mut commands: Commands) {
-    commands
-        .spawn((
-            MenuBackdrop,
-            Visibility::Hidden,
-            GlobalZIndex(50),
-            Node {
-                position_type: PositionType::Absolute,
-                top: px(0),
-                left: px(0),
-                width: percent(100),
-                height: percent(100),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            BackgroundColor(BACKDROP_BG),
-        ))
-        .with_children(|root| {
-            root.spawn((
-                Node {
-                    width: px(760),
-                    max_width: percent(94),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(12),
-                    padding: UiRect::all(px(18)),
-                    border: UiRect::all(px(2.5)),
-                    ..default()
-                },
-                BackgroundColor(PANEL_BG),
-                BorderColor::all(PANEL_BORDER),
-            ))
-            .with_children(|panel| {
-                // Header
-                panel
-                    .spawn(Node {
-                        width: percent(100),
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Baseline,
-                        ..default()
-                    })
-                    .with_children(|hdr| {
-                        hdr.spawn(txt("Farm Menu", 22.0, TEXT_GOLD));
-                        hdr.spawn(txt("Press Esc to resume", 13.0, TEXT_MUTED));
+    commands.spawn((MenuBackdrop, ui::backdrop(50))).with_children(|root| {
+        root.spawn((Page::Main, ui::panel(ui::column(8.0)))).with_children(|panel| {
+            panel.spawn(Node { margin: UiRect::bottom(px(6)), ..ui::column(4.0) }).with_children(|hdr| {
+                hdr.spawn(text("Farm", LARGE, GOLD));
+                hdr.spawn((ValueLabel::SaveInfo, text("", SMALL, MUTED)));
+            });
+            spawn_wide_btn(panel, MenuAction::Resume, Tone::Gold, "Resume", None);
+            spawn_wide_btn(panel, MenuAction::Save, Tone::Wood, "Save", None);
+            spawn_wide_btn(panel, MenuAction::Load, Tone::Wood, "", Some(ValueLabel::Load));
+            spawn_wide_btn(panel, MenuAction::NewFarm, Tone::Wood, "", Some(ValueLabel::NewFarm));
+            spawn_wide_btn(panel, MenuAction::Settings, Tone::Wood, "Settings", None);
+            spawn_wide_btn(panel, MenuAction::Quit, Tone::Wood, "", Some(ValueLabel::Quit));
+        });
+        root.spawn((Page::Settings, ui::panel(Node { display: Display::None, width: px(840), max_width: percent(96), ..ui::column(10.0) }))).with_children(|panel| {
+            panel.spawn(ui::spread(10.0)).with_children(|hdr| {
+                hdr.spawn(text("Settings", LARGE, GOLD));
+                hdr.spawn(text("Esc to go back", SMALL, MUTED));
+            });
+
+            let half = || Node { flex_grow: 1.0, flex_basis: px(0), ..ui::column(10.0) };
+            panel.spawn(Node { align_items: AlignItems::Stretch, ..ui::spread(10.0) }).with_children(|cols| {
+                // Left column: Atmosphere & Time
+                cols.spawn(half()).with_children(|left| {
+                    ui::section(left, "Atmosphere & fog", |s| {
+                        spawn_row_stepper(s, "Fog density", MenuAction::FogDown, MenuAction::FogUp, ValueLabel::FogAmount, "-", "+");
+                        spawn_row_toggle(s, "Fog mood", MenuAction::FogMood, ValueLabel::FogMood);
+                        spawn_row_stepper(s, "Render distance", MenuAction::RenderDistDown, MenuAction::RenderDistUp, ValueLabel::RenderDist, "-", "+");
                     });
-
-                // Two-column body
-                panel
-                    .spawn(Node {
-                        width: percent(100),
-                        flex_direction: FlexDirection::Row,
-                        column_gap: px(12),
-                        align_items: AlignItems::Stretch,
-                        ..default()
-                    })
-                    .with_children(|cols| {
-                        // Left column: Atmosphere & Time
-                        cols.spawn(Node {
-                            flex_grow: 1.0,
-                            flex_basis: px(0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(10),
-                            ..default()
-                        })
-                        .with_children(|left| {
-                            spawn_section(left, "ATMOSPHERE & FOG", |s| {
-                                spawn_row_stepper(s, "Fog Density", MenuAction::FogDown, MenuAction::FogUp, ValueLabel::FogAmount, "-", "+");
-                                spawn_row_toggle(s, "Fog Mood", MenuAction::FogMood, ValueLabel::FogMood);
-                                spawn_row_stepper(
-                                    s,
-                                    "Render Distance",
-                                    MenuAction::RenderDistDown,
-                                    MenuAction::RenderDistUp,
-                                    ValueLabel::RenderDist,
-                                    "-",
-                                    "+",
-                                );
-                            });
-
-                            spawn_section(left, "TIME OF DAY", |s| {
-                                spawn_row_stepper(
-                                    s,
-                                    "Clock",
-                                    MenuAction::TimeBack,
-                                    MenuAction::TimeForward,
-                                    ValueLabel::TimeOfDay,
-                                    "-1h",
-                                    "+1h",
-                                );
-                                s.spawn(Node {
-                                    width: percent(100),
-                                    flex_direction: FlexDirection::Row,
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    column_gap: px(6),
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    spawn_btn(row, MenuAction::TimePreset(0), "Dawn", 68.0, None);
-                                    spawn_btn(row, MenuAction::TimePreset(1), "Noon", 68.0, None);
-                                    spawn_btn(row, MenuAction::TimePreset(2), "Sunset", 68.0, None);
-                                    spawn_btn(row, MenuAction::TimePreset(3), "Night", 68.0, None);
-                                });
-                                spawn_row_toggle(s, "Day/Night Cycle", MenuAction::TogglePauseTime, ValueLabel::PauseTime);
-                                spawn_row_toggle(s, "Time Speed", MenuAction::CycleTimeSpeed, ValueLabel::TimeSpeed);
-                            });
+                    ui::section(left, "Time of day", |s| {
+                        spawn_row_stepper(s, "Clock", MenuAction::TimeBack, MenuAction::TimeForward, ValueLabel::TimeOfDay, "-1h", "+1h");
+                        s.spawn(ui::spread(6.0)).with_children(|row| {
+                            for (i, name) in ["Dawn", "Noon", "Sunset", "Night"].into_iter().enumerate() {
+                                spawn_btn(row, MenuAction::TimePreset(i as u8), name, 80.0, None);
+                            }
                         });
+                        spawn_row_toggle(s, "Day/night cycle", MenuAction::TogglePauseTime, ValueLabel::PauseTime);
+                        spawn_row_toggle(s, "Time speed", MenuAction::CycleTimeSpeed, ValueLabel::TimeSpeed);
+                    });
+                });
 
-                        // Right column: Visuals, Dream & Player
-                        cols.spawn(Node {
-                            flex_grow: 1.0,
-                            flex_basis: px(0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(10),
-                            ..default()
-                        })
-                        .with_children(|right| {
-                            spawn_section(right, "VISUAL STYLE", |s| {
-                                spawn_row_toggle(s, "Paint Style", MenuAction::CyclePaintStyle, ValueLabel::PaintStyle);
-                                spawn_row_stepper(
-                                    s,
-                                    "Brush Size",
-                                    MenuAction::BrushSmaller,
-                                    MenuAction::BrushLarger,
-                                    ValueLabel::BrushScale,
-                                    "-",
-                                    "+",
-                                );
-                                spawn_row_toggle(s, "Bloom", MenuAction::CycleBloom, ValueLabel::Bloom);
-                                spawn_row_toggle(s, "Cozy Soft Voxels", MenuAction::ToggleCozy, ValueLabel::Cozy);
-                            });
-
-                            spawn_section(right, "DREAM LAYERS", |s| {
-                                spawn_row_toggle(s, "All Dream Layers", MenuAction::ToggleDreamAll, ValueLabel::DreamAll);
-                                s.spawn(Node {
-                                    width: percent(100),
-                                    flex_direction: FlexDirection::Row,
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    column_gap: px(6),
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    spawn_btn(row, MenuAction::ToggleDreamMotes, "Motes", 150.0, Some(ValueLabel::DreamMotes));
-                                    spawn_btn(row, MenuAction::ToggleDreamBloom, "Glow", 150.0, Some(ValueLabel::DreamBloom));
-                                });
-                                s.spawn(Node {
-                                    width: percent(100),
-                                    flex_direction: FlexDirection::Row,
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    column_gap: px(6),
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    spawn_btn(row, MenuAction::ToggleDreamSky, "Sky", 150.0, Some(ValueLabel::DreamSky));
-                                    spawn_btn(row, MenuAction::ToggleDreamBeams, "Beams", 150.0, Some(ValueLabel::DreamBeams));
-                                });
-                            });
-
-                            spawn_section(right, "PLAYER & CAMERA", |s| {
-                                spawn_row_toggle(s, "Camera View", MenuAction::ToggleView, ValueLabel::CameraView);
-                                spawn_row_toggle(s, "Movement Mode", MenuAction::ToggleFly, ValueLabel::Movement);
-                            });
+                // Right column: Visuals, Dream & Player
+                cols.spawn(half()).with_children(|right| {
+                    ui::section(right, "Visual style", |s| {
+                        spawn_row_toggle(s, "Paint style", MenuAction::CyclePaintStyle, ValueLabel::PaintStyle);
+                        spawn_row_stepper(s, "Brush size", MenuAction::BrushSmaller, MenuAction::BrushLarger, ValueLabel::BrushScale, "-", "+");
+                        spawn_row_toggle(s, "Bloom", MenuAction::CycleBloom, ValueLabel::Bloom);
+                        spawn_row_toggle(s, "Cozy soft voxels", MenuAction::ToggleCozy, ValueLabel::Cozy);
+                    });
+                    ui::section(right, "Dream layers", |s| {
+                        spawn_row_toggle(s, "All dream layers", MenuAction::ToggleDreamAll, ValueLabel::DreamAll);
+                        s.spawn(ui::spread(6.0)).with_children(|row| {
+                            for (action, val) in [
+                                (MenuAction::ToggleDreamMotes, ValueLabel::DreamMotes),
+                                (MenuAction::ToggleDreamBloom, ValueLabel::DreamBloom),
+                                (MenuAction::ToggleDreamSky, ValueLabel::DreamSky),
+                                (MenuAction::ToggleDreamBeams, ValueLabel::DreamBeams),
+                            ] {
+                                spawn_btn(row, action, "", 80.0, Some(val));
+                            }
                         });
                     });
-
-                // Footer: Resume + compact core controls reminder
-                panel
-                    .spawn(Node {
-                        width: percent(100),
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        margin: UiRect::top(px(4)),
-                        ..default()
-                    })
-                    .with_children(|ftr| {
-                        ftr.spawn(txt(
-                            "WASD move · Shift hurry · Space jump · Tab satchel · Q drop · 1-9 hotbar",
-                            12.5,
-                            TEXT_MUTED,
-                        ));
-                        ftr.spawn((
-                            MenuAction::Resume,
-                            Node {
-                                min_width: px(120),
-                                height: px(34),
-                                padding: UiRect::axes(px(18), px(6)),
-                                border: UiRect::all(px(2.0)),
-                                justify_content: JustifyContent::Center,
-                                align_items: AlignItems::Center,
-                                ..default()
-                            },
-                            BackgroundColor(RESUME_BG),
-                            BorderColor::all(TEXT_GOLD),
-                        ))
-                        .with_children(|b| {
-                            b.spawn(txt("Resume", 15.0, TEXT_CREAM));
-                        });
+                    ui::section(right, "Player & camera", |s| {
+                        spawn_row_toggle(s, "Camera view", MenuAction::ToggleView, ValueLabel::CameraView);
+                        spawn_row_toggle(s, "Movement", MenuAction::ToggleFly, ValueLabel::Movement);
                     });
+                });
+            });
+
+            // Footer: compact core controls reminder + Back
+            panel.spawn(ui::spread(10.0)).with_children(|ftr| {
+                ftr.spawn(text("WASD move · Shift hurry · Space jump · Tab satchel · Q drop · 1-9 hotbar", SMALL, MUTED));
+                ftr.spawn((MenuAction::Back, ui::button(Tone::Gold, 130.0))).with_children(|b| {
+                    b.spawn(text("Back", MEDIUM, CREAM));
+                });
             });
         });
+    });
+}
+
+fn show_menu_for_shots(mut menu: ResMut<MenuOpen>, mut backdrop: Single<&mut Visibility, With<MenuBackdrop>>) {
+    if !menu.open {
+        menu.open = true;
+        if std::env::var("VILLAGE_UI").is_ok_and(|v| v == "settings") {
+            menu.page = Page::Settings;
+        }
+        **backdrop = Visibility::Inherited;
+    }
 }
 
 pub(crate) fn toggle_menu(
@@ -442,6 +283,11 @@ pub(crate) fn toggle_menu(
         return;
     }
     if keys.just_pressed(KeyCode::Escape) {
+        menu.sure = None;
+        if menu.open && menu.page == Page::Settings {
+            menu.page = Page::Main;
+            return;
+        }
         menu.open = !menu.open;
         if menu.open {
             **backdrop = Visibility::Inherited;
@@ -461,16 +307,22 @@ pub(crate) fn toggle_menu(
     }
 }
 
-fn under(node: &ComputedNode, at: &UiGlobalTransform, cursor: Option<Vec2>) -> bool {
-    cursor.is_some_and(|c| node.contains_point(*at, c))
+/// Show the panel of the page we're on.
+fn show_page(menu: Res<MenuOpen>, mut panels: Query<(&Page, &mut Node)>) {
+    for (page, mut node) in &mut panels {
+        let want = if *page == menu.page { Display::Flex } else { Display::None };
+        if node.display != want {
+            node.display = want;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_menu_buttons(
-    mouse: Res<ButtonInput<MouseButton>>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut saver: ResMut<Saver>,
     mut menu: ResMut<MenuOpen>,
-    mut cursor: Single<&mut CursorOptions>,
+    mut cursor: Option<Single<&mut CursorOptions>>,
     mut backdrop: Single<&mut Visibility, With<MenuBackdrop>>,
     mut crosshair: Query<&mut Visibility, (With<Crosshair>, Without<MenuBackdrop>)>,
     mut atmo: ResMut<AtmosphereSettings>,
@@ -480,26 +332,46 @@ fn handle_menu_buttons(
     mut dream: ResMut<Dream>,
     mut view: ResMut<CameraView>,
     mut player: Single<&mut Player>,
-    mut buttons: Query<(&MenuAction, &ComputedNode, &UiGlobalTransform, &mut BackgroundColor)>,
+    mut buttons: Query<(&MenuAction, &mut UiButton)>,
 ) {
     if !menu.open {
         return;
     }
-    let pos = window.physical_cursor_position();
-    let clicked = mouse.just_pressed(MouseButton::Left);
-
-    for (action, node, at, mut bg) in &mut buttons {
-        let over = under(node, at, pos);
-        if over && clicked {
+    let page = menu.page;
+    for (action, mut button) in &mut buttons {
+        if action.page() != page {
+            continue;
+        }
+        let dim = match action {
+            MenuAction::Save => !saver.enabled(),
+            MenuAction::Load => !saver.has_save(),
+            _ => false,
+        };
+        if button.clicked && !dim {
+            let sure = menu.sure.take() == Some(*action);
             match *action {
-                MenuAction::Resume => {
+                MenuAction::Load | MenuAction::NewFarm if !sure => menu.sure = Some(*action),
+                MenuAction::Save => saver.want = Some(Want::Save),
+                MenuAction::Quit => saver.want = Some(Want::SaveAndQuit),
+                MenuAction::Settings => menu.page = Page::Settings,
+                MenuAction::Back => menu.page = Page::Main,
+                MenuAction::Resume | MenuAction::Load | MenuAction::NewFarm => {
+                    match action {
+                        MenuAction::Load => saver.want = Some(Want::Load),
+                        MenuAction::NewFarm => saver.want = Some(Want::NewFarm),
+                        _ => {}
+                    }
+                    // or the held button would swing the hoe as the menu closes
+                    mouse.reset(MouseButton::Left);
                     menu.open = false;
                     **backdrop = Visibility::Hidden;
                     for mut ch in &mut crosshair {
                         *ch = Visibility::Inherited;
                     }
-                    cursor.grab_mode = CursorGrabMode::Locked;
-                    cursor.visible = false;
+                    if let Some(cursor) = &mut cursor {
+                        cursor.grab_mode = CursorGrabMode::Locked;
+                        cursor.visible = false;
+                    }
                     return;
                 }
                 MenuAction::FogDown => {
@@ -596,8 +468,7 @@ fn handle_menu_buttons(
             }
         }
 
-        let is_resume = *action == MenuAction::Resume;
-        let is_on = match action {
+        let on = match action {
             MenuAction::ToggleCozy => cozy.enabled,
             MenuAction::ToggleDreamAll => dream.any_on(),
             MenuAction::ToggleDreamMotes => dream.motes,
@@ -608,24 +479,16 @@ fn handle_menu_buttons(
             MenuAction::TogglePauseTime => !tod.paused,
             _ => false,
         };
-        let want = if is_resume {
-            if over { RESUME_HOVER_BG } else { RESUME_BG }
-        } else if is_on {
-            if over { BTN_ACTIVE_HOVER_BG } else { BTN_ACTIVE_BG }
-        } else if over {
-            BTN_HOVER_BG
-        } else {
-            BTN_BG
-        };
-        if bg.0 != want {
-            bg.0 = want;
-        }
+        // the first click of two turns it gold
+        let tone = if *action == MenuAction::Resume || *action == MenuAction::Back || menu.sure == Some(*action) { Tone::Gold } else { Tone::Wood };
+        button.set_if_neq(UiButton { on, dim, tone, ..*button });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn refresh_menu_labels(
     menu: Res<MenuOpen>,
+    saver: Res<Saver>,
     atmo: Res<AtmosphereSettings>,
     tod: Res<TimeOfDay>,
     brush: Res<Brush>,
@@ -644,6 +507,12 @@ fn refresh_menu_labels(
 
     for (tag, mut text) in &mut labels {
         let next = match *tag {
+            ValueLabel::SaveInfo => saver.notice().map(str::to_string).unwrap_or_else(|| saver.describe()),
+            ValueLabel::Load if menu.sure == Some(MenuAction::Load) => "Lose changes? Click again".to_string(),
+            ValueLabel::Load => "Load last save".to_string(),
+            ValueLabel::NewFarm if menu.sure == Some(MenuAction::NewFarm) => "Leave this farm? Click again".to_string(),
+            ValueLabel::NewFarm => "New farm".to_string(),
+            ValueLabel::Quit => if saver.enabled() { "Save & quit" } else { "Quit" }.to_string(),
             ValueLabel::FogAmount => {
                 let pct = (atmo.fog_amount * 100.0).round() as i32;
                 if pct == 0 { "Clear".to_string() } else { format!("{pct}%") }
@@ -653,20 +522,39 @@ fn refresh_menu_labels(
             ValueLabel::TimeOfDay => format!("{:02}:{:02}", hh, mm),
             ValueLabel::PauseTime => if tod.paused { "Paused" } else { "Running" }.to_string(),
             ValueLabel::TimeSpeed => format!("{:.0}x", tod.time_speed),
-            ValueLabel::PaintStyle => brush.style.name().to_string(),
+            ValueLabel::PaintStyle => match brush.style {
+                Style::Clean => "Clean",
+                Style::Pixels => "Pixels",
+                Style::Dots => "Dots",
+            }
+            .to_string(),
             ValueLabel::BrushScale => format!("{:.2}x", brush.scale),
             ValueLabel::Bloom => ["Off", "Soft", "Strong"][brush.bloom].to_string(),
-            ValueLabel::Cozy => if cozy.enabled { "ON" } else { "Off" }.to_string(),
-            ValueLabel::DreamAll => if dream.any_on() { "ON" } else { "Off" }.to_string(),
-            ValueLabel::DreamMotes => format!("Motes: {}", if dream.motes { "ON" } else { "Off" }),
-            ValueLabel::DreamBloom => format!("Glow: {}", if dream.bloom { "ON" } else { "Off" }),
-            ValueLabel::DreamSky => format!("Sky: {}", if dream.sky { "ON" } else { "Off" }),
-            ValueLabel::DreamBeams => format!("Beams: {}", if dream.beams { "ON" } else { "Off" }),
+            ValueLabel::Cozy => if cozy.enabled { "On" } else { "Off" }.to_string(),
+            ValueLabel::DreamAll => if dream.any_on() { "On" } else { "Off" }.to_string(),
+            ValueLabel::DreamMotes => "Motes".to_string(),
+            ValueLabel::DreamBloom => "Glow".to_string(),
+            ValueLabel::DreamSky => "Sky".to_string(),
+            ValueLabel::DreamBeams => "Beams".to_string(),
             ValueLabel::CameraView => view.name().to_string(),
             ValueLabel::Movement => if player.flying { "Flying" } else { "Walking" }.to_string(),
         };
         if text.0 != next {
             text.0 = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// These only run with a window; Bevy panics here if what they borrow clashes.
+    #[test]
+    fn windowed_systems_can_run() {
+        let mut world = World::new();
+        IntoSystem::into_system(toggle_menu).initialize(&mut world);
+        IntoSystem::into_system(handle_menu_buttons).initialize(&mut world);
+        IntoSystem::into_system(refresh_menu_labels).initialize(&mut world);
     }
 }

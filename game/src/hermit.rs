@@ -11,16 +11,18 @@ use std::f32::consts::PI;
 
 use bevy::{
     prelude::*,
-    window::{CursorGrabMode, CursorOptions, PrimaryWindow},
+    window::{CursorGrabMode, CursorOptions},
 };
 
+use crate::catalog::removed;
 use crate::crops::Crop;
-use crate::deposit::Purse;
+use crate::deposit::{Purse, coin_image};
 use crate::editor::Editing;
 use crate::farm::srgb;
 use crate::inventory_ui::{Crosshair, icon_image};
 use crate::items::{Inventory, Item, ItemLooks, TOTAL_SLOTS, rest_pose};
 use crate::terrain;
+use crate::ui::{self, CREAM, FAINT, GOLD, LARGE, MUTED, SMALL, Tone, UiButton, text};
 use crate::voxel::VoxelWorld;
 use crate::voxel_mesh::MiniVoxelBuilder;
 use crate::Player;
@@ -153,16 +155,16 @@ struct Fur {
 impl Fur {
     fn new() -> Self {
         Fur {
-            fur: srgb(0.46, 0.28, 0.14),
-            dark: srgb(0.34, 0.19, 0.09),
-            hi: srgb(0.58, 0.37, 0.19),
-            belly: srgb(0.80, 0.62, 0.40),
-            muzzle: srgb(0.74, 0.55, 0.34),
+            fur: srgb(0.60, 0.35, 0.16),
+            dark: srgb(0.47, 0.25, 0.10),
+            hi: srgb(0.69, 0.43, 0.20),
+            belly: srgb(0.86, 0.65, 0.40),
+            muzzle: srgb(0.80, 0.57, 0.33),
             nose: srgb(0.09, 0.07, 0.06),
             skin: srgb(0.88, 0.66, 0.52),
             cheek: srgb(0.92, 0.50, 0.44),
             beard: srgb(0.93, 0.92, 0.88),
-            beard_shade: srgb(0.76, 0.75, 0.72),
+            beard_shade: srgb(0.87, 0.85, 0.80),
             eye: srgb(0.10, 0.09, 0.08),
             tooth: srgb(0.98, 0.95, 0.86),
             claw: srgb(0.94, 0.90, 0.78),
@@ -172,20 +174,20 @@ impl Fur {
             patch_blue: srgb(0.26, 0.42, 0.72),
             stitch: srgb(0.96, 0.88, 0.64),
             staff: srgb(0.50, 0.35, 0.20),
-            staff_dark: srgb(0.34, 0.23, 0.12),
+            staff_dark: srgb(0.43, 0.29, 0.16),
             leather: srgb(0.40, 0.22, 0.12),
             tin: srgb(0.70, 0.72, 0.74),
             ribbon: srgb(0.90, 0.16, 0.20),
         }
     }
 
-    /// Shaggy fur: a speckle of darker and lighter tufts.
+    /// Warm fur, drifting softly between darker and lighter, with only a hint of a tuft here and there.
     fn at(&self, p: IVec3) -> Vec3 {
-        match hash(p) % 9 {
-            0 | 1 => self.dark,
-            2 => self.hi,
-            _ => self.fur,
-        }
+        let q = p.as_vec3();
+        let drift = (q.y * 0.34 + (q.x * 0.31).sin() * 1.3).sin() + (q.x * 0.27 - q.z * 0.36 + q.y * 0.13).sin();
+        let tuft = (hash(p) % 16) as f32 / 15.0 - 0.5;
+        let t = drift * 0.28 + tuft * 0.22;
+        if t < 0.0 { self.fur.lerp(self.dark, -t) } else { self.fur.lerp(self.hi, t) }
     }
 }
 
@@ -257,8 +259,8 @@ fn body_mesh(f: &Fur) -> Mesh {
             if dx * dx + dy * dy <= 1.0
                 && let Some(z) = front_z(&b, x, y)
             {
-                let c = if hash(IVec3::new(x, y, 7)) % 5 == 0 { f.muzzle } else { f.belly };
-                b.set(IVec3::new(x, y, z), c);
+                // paling toward the middle
+                b.set(IVec3::new(x, y, z), f.belly.lerp(f.muzzle, dx * dx + dy * dy));
             }
         }
     }
@@ -297,7 +299,7 @@ fn body_mesh(f: &Fur) -> Mesh {
             for z in -8..=8 {
                 let p = IVec3::new(x, y, z);
                 if b.voxels.contains_key(&p) && [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z].iter().any(|d| !b.voxels.contains_key(&(p + *d))) {
-                    b.set(p, if (x + z + y) % 3 == 0 { f.claw } else { f.rope });
+                    b.set(p, if (x + z + y) % 3 == 0 { f.rope.lerp(f.claw, 0.3) } else { f.rope });
                 }
             }
         }
@@ -699,38 +701,73 @@ fn ground_at(p: Vec2, voxels: Option<&VoxelWorld>) -> f32 {
     voxels.map_or(h, |v| v.floor_at(p, h + 0.6))
 }
 
+/// Bramble standing as he does at rest, for the catalogue.
+pub(crate) fn catalogue_figure() -> Vec<(Mesh, Transform, LinearRgba)> {
+    let f = Fur::new();
+    vec![
+        (body_mesh(&f), Transform::IDENTITY, LinearRgba::WHITE),
+        (head_mesh(&f), Transform::from_xyz(0.0, NECK_Y, 0.0), LinearRgba::WHITE),
+        (arm_mesh(&f, false), Transform::from_xyz(-SHOULDER_X, SHOULDER_Y, 0.0).with_rotation(Quat::from_rotation_z(-0.15)), LinearRgba::WHITE),
+        (arm_mesh(&f, true), Transform::from_xyz(SHOULDER_X, SHOULDER_Y, 0.0).with_rotation(Quat::from_rotation_z(0.12) * Quat::from_rotation_x(-0.25)), LinearRgba::WHITE),
+    ]
+}
+
+/// Where the lantern hangs on its pole.
+const HANG: Vec3 = Vec3::new(7.0 * 0.03, 45.0 * 0.03, 0.015);
+
+/// The crate, the honey, the lean-to and the lantern, for the catalogue.
+pub(crate) fn catalogue_camp() -> [Vec<(Mesh, Transform, LinearRgba)>; 4] {
+    let w = Wood::new();
+    let one = |m: Mesh| vec![(m, Transform::IDENTITY, LinearRgba::WHITE)];
+    let mut lantern = one(lantern_pole_mesh(&w));
+    lantern.push((lantern_frame_mesh(&w), Transform::from_translation(HANG), LinearRgba::WHITE));
+    lantern.push((lantern_glow_mesh(), Transform::from_translation(HANG), Color::srgb(1.0, 0.85, 0.5).to_linear()));
+    [one(crate_mesh(&w)), one(honey_mesh(&w)), one(lean_to_mesh(&w)), lantern]
+}
+
 fn spawn_hermit(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let f = Fur::new();
     let w = Wood::new();
     let mat = materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.92, reflectance: 0.12, ..default() });
 
     let at = |p: Vec2| Vec3::new(p.x, terrain::height(p), p.y);
-    let root = commands
-        .spawn((Hermit { yaw: REST_YAW }, OnGround(HERMIT_AT), Transform::from_translation(at(HERMIT_AT)).with_rotation(Quat::from_rotation_y(REST_YAW)), Visibility::Inherited))
-        .id();
-    let body = commands.spawn((HermitBody, Mesh3d(meshes.add(body_mesh(&f))), MeshMaterial3d(mat.clone()), Transform::default())).id();
-    let head = commands
-        .spawn((HermitHead, Mesh3d(meshes.add(head_mesh(&f))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.0, NECK_Y, 0.0)))
-        .id();
-    let left = commands
-        .spawn((HermitArm { side: -1.0 }, Mesh3d(meshes.add(arm_mesh(&f, false))), MeshMaterial3d(mat.clone()), Transform::from_xyz(-SHOULDER_X, SHOULDER_Y, 0.0)))
-        .id();
-    let right = commands
-        .spawn((HermitArm { side: 1.0 }, Mesh3d(meshes.add(arm_mesh(&f, true))), MeshMaterial3d(mat.clone()), Transform::from_xyz(SHOULDER_X, SHOULDER_Y, 0.0)))
-        .id();
-    commands.entity(body).add_children(&[head, left, right]);
-    commands.entity(root).add_child(body);
+    if !removed("hermit") {
+        let root = commands
+            .spawn((Hermit { yaw: REST_YAW }, OnGround(HERMIT_AT), Transform::from_translation(at(HERMIT_AT)).with_rotation(Quat::from_rotation_y(REST_YAW)), Visibility::Inherited))
+            .id();
+        let body = commands.spawn((HermitBody, Mesh3d(meshes.add(body_mesh(&f))), MeshMaterial3d(mat.clone()), Transform::default())).id();
+        let head = commands
+            .spawn((HermitHead, Mesh3d(meshes.add(head_mesh(&f))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.0, NECK_Y, 0.0)))
+            .id();
+        let left = commands
+            .spawn((HermitArm { side: -1.0 }, Mesh3d(meshes.add(arm_mesh(&f, false))), MeshMaterial3d(mat.clone()), Transform::from_xyz(-SHOULDER_X, SHOULDER_Y, 0.0)))
+            .id();
+        let right = commands
+            .spawn((HermitArm { side: 1.0 }, Mesh3d(meshes.add(arm_mesh(&f, true))), MeshMaterial3d(mat.clone()), Transform::from_xyz(SHOULDER_X, SHOULDER_Y, 0.0)))
+            .id();
+        commands.entity(body).add_children(&[head, left, right]);
+        commands.entity(root).add_child(body);
+    }
 
     // the camp
     let crate_top = 14.0 * PV;
-    commands
-        .spawn((OnGround(CRATE_AT), Mesh3d(meshes.add(crate_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_translation(at(CRATE_AT)).with_rotation(Quat::from_rotation_y(-0.12))))
-        .with_children(|c| {
-            c.spawn((CrateTop, Transform::from_xyz(0.0, crate_top, 0.0), Visibility::Inherited));
-            c.spawn((Mesh3d(meshes.add(honey_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.36, crate_top, 0.12)));
-        });
+    if !removed("trade_crate") {
+        commands
+            .spawn((OnGround(CRATE_AT), Mesh3d(meshes.add(crate_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_translation(at(CRATE_AT)).with_rotation(Quat::from_rotation_y(-0.12))))
+            .with_children(|c| {
+                c.spawn((CrateTop, Transform::from_xyz(0.0, crate_top, 0.0), Visibility::Inherited));
+                if !removed("honey_pot") {
+                    c.spawn((Mesh3d(meshes.add(honey_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_xyz(0.36, crate_top, 0.12)));
+                }
+            });
+    }
     let tent_at = HERMIT_AT + Vec2::new(0.4, -0.9);
-    commands.spawn((OnGround(tent_at), Mesh3d(meshes.add(lean_to_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_translation(at(tent_at)).with_rotation(Quat::from_rotation_y(PI + 0.2))));
+    if !removed("lean_to") {
+        commands.spawn((OnGround(tent_at), Mesh3d(meshes.add(lean_to_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_translation(at(tent_at)).with_rotation(Quat::from_rotation_y(PI + 0.2))));
+    }
+    if removed("lantern") {
+        return;
+    }
     let pole_at = CRATE_AT + Vec2::new(-0.85, 0.1);
     let glow = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.85, 0.5),
@@ -741,7 +778,7 @@ fn spawn_hermit(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ma
     commands
         .spawn((OnGround(pole_at), Mesh3d(meshes.add(lantern_pole_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_translation(at(pole_at)).with_rotation(Quat::from_rotation_y(0.9))))
         .with_children(|p| {
-            let hang = Vec3::new(7.0 * 0.03, 45.0 * 0.03, 0.015);
+            let hang = HANG;
             p.spawn((Mesh3d(meshes.add(lantern_frame_mesh(&w))), MeshMaterial3d(mat.clone()), Transform::from_translation(hang)));
             p.spawn((Mesh3d(meshes.add(lantern_glow_mesh())), MeshMaterial3d(glow), Transform::from_translation(hang)));
             p.spawn((
@@ -766,7 +803,7 @@ fn lay_out_wares(mut commands: Commands, looks: Option<Res<ItemLooks>>, top: Que
         (Item::Seeds(Crop::Bluebell), Vec3::new(0.14, 0.0, 0.08), 1.1),
     ];
     commands.entity(top).with_children(|c| {
-        for (item, p, yaw) in lay {
+        for (item, p, yaw) in lay.into_iter().filter(|l| !l.0.removed()) {
             let (pose, ..) = rest_pose(item, yaw);
             c.spawn((Mesh3d(looks.mesh(item)), MeshMaterial3d(looks.material.clone()), Transform::from_translation(p) * pose));
         }
@@ -858,12 +895,12 @@ pub fn keep_clear(mut player: Query<&mut Transform, With<Player>>) {
     let mut xz = p.translation.xz();
     let d = xz - HERMIT_AT;
     let min = 0.62;
-    if d.length() < min {
+    if d.length() < min && !removed("hermit") {
         xz = HERMIT_AT + d.normalize_or(Vec2::Y) * min;
     }
     let half = CRATE_HALF + Vec2::splat(0.3);
     let local = xz - CRATE_AT;
-    if local.x.abs() < half.x && local.y.abs() < half.y {
+    if local.x.abs() < half.x && local.y.abs() < half.y && !removed("trade_crate") {
         let push_x = half.x - local.x.abs();
         let push_z = half.y - local.y.abs();
         if push_x < push_z {
@@ -882,23 +919,8 @@ pub fn keep_clear(mut player: Query<&mut Transform, With<Player>>) {
 // The trading panel
 // ---------------------------------------------------------------------------
 
-const PANEL_BG: Color = Color::srgba(0.09, 0.065, 0.045, 0.94);
-const PANEL_BORDER: Color = Color::srgba(0.55, 0.38, 0.22, 0.95);
-const ROW_BG: Color = Color::srgba(0.05, 0.04, 0.03, 0.55);
-const BTN_BG: Color = Color::srgba(0.30, 0.20, 0.11, 0.95);
-const BTN_HOVER_BG: Color = Color::srgba(0.48, 0.32, 0.16, 1.0);
-const BTN_DIM_BG: Color = Color::srgba(0.16, 0.13, 0.10, 0.7);
-const TEXT_CREAM: Color = Color::srgb(0.98, 0.95, 0.88);
-const TEXT_MUTED: Color = Color::srgba(0.88, 0.83, 0.74, 0.72);
-const TEXT_GOLD: Color = Color::srgb(0.98, 0.85, 0.52);
-const TEXT_DIM: Color = Color::srgba(0.70, 0.66, 0.60, 0.45);
-const COIN: Color = Color::srgb(1.0, 0.80, 0.22);
-
 #[derive(Component)]
 pub struct ShopBackdrop;
-
-#[derive(Component)]
-struct ShopPanel;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Deal {
@@ -923,99 +945,56 @@ struct GreetingText;
 #[derive(Component)]
 struct MessageText;
 
-fn text(s: &str, size: f32, colour: Color) -> impl Bundle {
-    (Text::new(s), TextFont { font_size: FontSize::Px(size), ..default() }, TextColor(colour), TextShadow::default())
-}
-
-fn coin_dot(p: &mut ChildSpawnerCommands, size: f32) {
-    p.spawn((
-        Node { width: px(size), height: px(size), border: UiRect::all(px(1.5)), border_radius: BorderRadius::all(percent(50)), ..default() },
-        BackgroundColor(COIN),
-        BorderColor::all(Color::srgb(0.70, 0.46, 0.08)),
-    ));
-}
-
-fn deal_row(p: &mut ChildSpawnerCommands, images: &mut Assets<Image>, deal: Deal, item: Item, name: &str, price: u32, button: &str) {
-    p.spawn((
-        Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: px(8), padding: UiRect::axes(px(6), px(3)), width: px(318), ..default() },
-        BackgroundColor(ROW_BG),
-    ))
-    .with_children(|r| {
-        r.spawn((ImageNode::new(images.add(icon_image(item))), Node { width: px(28), height: px(28), ..default() }));
-        r.spawn(Node { flex_direction: FlexDirection::Column, flex_grow: 1.0, ..default() }).with_children(|c| {
-            c.spawn((DealLabel(deal), text(name, 14.0, TEXT_CREAM)));
-            c.spawn((DealNote(deal), text("", 11.5, TEXT_MUTED)));
+fn deal_row(p: &mut ChildSpawnerCommands, picture: Handle<Image>, coin: Handle<Image>, deal: Deal, name: &str, price: u32, button: &str) {
+    p.spawn(ui::tray(Node { padding: UiRect::axes(px(10), px(4)), width: px(376), height: px(46), ..ui::row(10.0) })).with_children(|r| {
+        r.spawn(ui::picture(picture, 32.0));
+        r.spawn(Node { flex_grow: 1.0, ..ui::column(0.0) }).with_children(|c| {
+            c.spawn((DealLabel(deal), text(name, SMALL, CREAM)));
+            c.spawn((DealNote(deal), text("", SMALL, MUTED)));
         });
-        r.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: px(4), width: px(42), ..default() }).with_children(|c| {
-            c.spawn(text(&price.to_string(), 14.0, TEXT_GOLD));
-            coin_dot(c, 10.0);
+        r.spawn(Node { justify_content: JustifyContent::FlexEnd, ..ui::row(4.0) }).with_children(|c| {
+            c.spawn(text(&price.to_string(), SMALL, GOLD));
+            c.spawn(ui::picture(coin, 16.0));
         });
-        r.spawn((DealButton(deal), Node { padding: UiRect::axes(px(10), px(3)), border: UiRect::all(px(1.5)), width: px(52), justify_content: JustifyContent::Center, ..default() }, BackgroundColor(BTN_BG), BorderColor::all(PANEL_BORDER)))
-            .with_children(|b| {
-                b.spawn(text(button, 13.0, TEXT_CREAM));
-            });
+        r.spawn((DealButton(deal), ui::button(Tone::Wood, 56.0))).with_children(|b| {
+            b.spawn(text(button, SMALL, CREAM));
+        });
     });
 }
 
 fn setup_shop_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    commands
-        .spawn((
-            ShopBackdrop,
-            GlobalZIndex(25),
-            Visibility::Hidden,
-            Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
-            BackgroundColor(Color::srgba(0.03, 0.02, 0.01, 0.42)),
-        ))
-        .with_children(|bg| {
-            bg.spawn((
-                ShopPanel,
-                Node { flex_direction: FlexDirection::Column, padding: UiRect::all(px(16)), row_gap: px(10), border: UiRect::all(px(2)), ..default() },
-                BackgroundColor(PANEL_BG),
-                BorderColor::all(PANEL_BORDER),
-            ))
-            .with_children(|panel| {
-                panel
-                    .spawn(Node { flex_direction: FlexDirection::Row, justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, width: percent(100), ..default() })
-                    .with_children(|hdr| {
-                        hdr.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }).with_children(|l| {
-                            l.spawn(text("Bramble's Pack", 22.0, TEXT_GOLD));
-                            l.spawn((GreetingText, text("", 13.0, TEXT_MUTED)));
-                        });
-                        hdr.spawn((
-                            Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: px(6), padding: UiRect::axes(px(10), px(5)), border: UiRect::all(px(1.5)), ..default() },
-                            BackgroundColor(ROW_BG),
-                            BorderColor::all(PANEL_BORDER),
-                        ))
-                        .with_children(|c| {
-                            coin_dot(c, 14.0);
-                            c.spawn((CoinText, text("0", 18.0, TEXT_CREAM)));
-                        });
-                    });
-                // tools on the left, seeds on the right
-                panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(14), ..default() }).with_children(|cols| {
-                    for (title, range) in [("Tools", 0..4), ("Seeds", 4..WARES.len())] {
-                        cols.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(3), ..default() }).with_children(|c| {
-                            c.spawn((text(title, 14.0, TEXT_GOLD), Node { margin: UiRect::bottom(px(2)), ..default() }));
-                            for i in range {
-                                let w = WARES[i];
-                                let name = if w.count > 1 { format!("{} x{}", w.item.name(), w.count) } else { w.item.name().to_string() };
-                                deal_row(c, &mut images, Deal::Buy(i), w.item, &name, w.price, "Buy");
-                            }
-                        });
-                    }
+    let coin = images.add(coin_image());
+    commands.spawn((ShopBackdrop, ui::backdrop(25))).with_children(|bg| {
+        bg.spawn(ui::panel(ui::column(10.0))).with_children(|panel| {
+            panel.spawn(ui::spread(10.0)).with_children(|hdr| {
+                hdr.spawn(ui::column(2.0)).with_children(|l| {
+                    l.spawn(text("Bramble's Pack", LARGE, GOLD));
+                    l.spawn((GreetingText, text("", SMALL, MUTED)));
                 });
-                panel
-                    .spawn(Node { flex_direction: FlexDirection::Row, justify_content: JustifyContent::SpaceBetween, width: percent(100), height: px(20), ..default() })
-                    .with_children(|f| {
-                        f.spawn((MessageText, text("", 14.0, TEXT_CREAM)));
-                        f.spawn(text("Esc to leave", 12.5, TEXT_MUTED));
+                ui::purse(hdr, coin.clone(), CoinText);
+            });
+            // tools on the left, seeds on the right
+            panel.spawn(Node { align_items: AlignItems::FlexStart, ..ui::row(14.0) }).with_children(|cols| {
+                for (title, range) in [("Tools", 0..4), ("Seeds", 4..WARES.len())] {
+                    cols.spawn(ui::column(4.0)).with_children(|c| {
+                        c.spawn(text(title, SMALL, GOLD));
+                        for i in range {
+                            let w = WARES[i];
+                            if w.item.removed() {
+                                continue;
+                            }
+                            let name = if w.count > 1 { format!("{} x{}", w.item.name(), w.count) } else { w.item.name().to_string() };
+                            deal_row(c, images.add(icon_image(w.item)), coin.clone(), Deal::Buy(i), &name, w.price, "Buy");
+                        }
                     });
+                }
+            });
+            panel.spawn(Node { height: px(20), ..ui::spread(10.0) }).with_children(|f| {
+                f.spawn((MessageText, text("", SMALL, CREAM)));
+                f.spawn(text("Esc to leave", SMALL, MUTED));
             });
         });
-}
-
-fn under(node: &ComputedNode, at: &UiGlobalTransform, cursor: Option<Vec2>) -> bool {
-    cursor.is_some_and(|c| node.contains_point(*at, c))
+    });
 }
 
 /// Is the ray from `o` along `d` on Bramble (or his crate) within `reach`?
@@ -1100,27 +1079,22 @@ pub fn interact_hermit(
 /// Clicking the Buy buttons.
 #[allow(clippy::too_many_arguments)]
 fn shop_input(
-    mouse: Res<ButtonInput<MouseButton>>,
-    window: Single<&Window, With<PrimaryWindow>>,
     mut shop: ResMut<ShopState>,
     mut purse: ResMut<Purse>,
     mut inv: ResMut<Inventory>,
-    mut buttons: Query<(&DealButton, &ComputedNode, &UiGlobalTransform, &mut BackgroundColor)>,
+    mut buttons: Query<(&DealButton, &mut UiButton)>,
 ) {
     if !shop.open {
         return;
     }
-    let pos = window.physical_cursor_position();
-    for (btn, node, at, mut bg) in &mut buttons {
+    for (btn, mut button) in &mut buttons {
         let able = match btn.0 {
             Deal::Buy(i) => purse.coins >= WARES[i].price,
         };
-        let over = under(node, at, pos);
-        let want = if !able { BTN_DIM_BG } else if over { BTN_HOVER_BG } else { BTN_BG };
-        if bg.0 != want {
-            bg.0 = want;
+        if button.dim == able {
+            button.dim = !able;
         }
-        if !(over && mouse.just_pressed(MouseButton::Left)) {
+        if !button.clicked {
             continue;
         }
         match btn.0 {
@@ -1148,7 +1122,7 @@ fn refresh_shop(
     mut texts: ParamSet<(
         Single<&mut Text, With<CoinText>>,
         Single<&mut Text, With<GreetingText>>,
-        Single<(&mut Text, &mut TextColor), With<MessageText>>,
+        Single<(&mut Text, &mut TextColor, &mut TextShadow), With<MessageText>>,
         Query<(&DealNote, &mut Text)>,
         Query<(&DealLabel, &mut TextColor)>,
     )>,
@@ -1166,14 +1140,15 @@ fn refresh_shop(
     }
     {
         let mut m = texts.p2();
-        let (ref mut t, ref mut c) = *m;
+        let (ref mut t, ref mut c, ref mut shadow) = *m;
         if t.0 != shop.message {
             t.0 = shop.message.clone();
         }
         let a = (1.0 - (shop.message_t - 3.0) / 1.0).clamp(0.0, 1.0);
-        let want = TEXT_CREAM.with_alpha(a);
+        let want = CREAM.with_alpha(a);
         if c.0 != want {
             c.0 = want;
+            shadow.color = shadow.color.with_alpha(a);
         }
     }
     for (note, mut t) in &mut texts.p3() {
@@ -1191,7 +1166,7 @@ fn refresh_shop(
         let able = match label.0 {
             Deal::Buy(i) => purse.coins >= WARES[i].price,
         };
-        let want = if able { TEXT_CREAM } else { TEXT_DIM };
+        let want = if able { CREAM } else { FAINT };
         if c.0 != want {
             c.0 = want;
         }
@@ -1220,7 +1195,7 @@ impl Plugin for HermitPlugin {
             .add_systems(Update, (lay_out_wares, settle_on_ground, animate_hermit, refresh_shop));
         // VILLAGE_SHOP=1: the trading panel open in the windowless renders
         if !self.interactive && std::env::var("VILLAGE_SHOP").is_ok() {
-            app.add_systems(Update, show_shop_for_shots.before(refresh_shop));
+            app.add_systems(Update, (show_shop_for_shots, shop_input).chain().before(refresh_shop));
         }
         if self.interactive {
             app.add_systems(
@@ -1239,6 +1214,14 @@ impl Plugin for HermitPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These only run with a window; Bevy panics here if what they borrow clashes.
+    #[test]
+    fn windowed_systems_can_run() {
+        let mut world = World::new();
+        IntoSystem::into_system(interact_hermit).initialize(&mut world);
+        IntoSystem::into_system(shop_input).initialize(&mut world);
+    }
 
     #[test]
     fn hermit_meshes_are_non_empty() {

@@ -25,6 +25,7 @@ use crate::editor::Editing;
 use crate::hands::Aim;
 use crate::items::{BACKPACK_ROWS, HOTBAR, Inventory, Item, ItemLooks, Stack, TOTAL_SLOTS, WorldItem, spawn_world_item};
 use crate::terrain;
+use crate::ui::{self, CREAM, GOLD, LARGE, MEDIUM, MUTED, SMALL, Skin, TINY, Tone, UiButton, text, under};
 use crate::voxel::VoxelWorld;
 
 // ---------------------------------------------------------------------------
@@ -379,22 +380,10 @@ struct Icons(Vec<Handle<Image>>);
 // Layout & state
 // ---------------------------------------------------------------------------
 
-const SLOT: f32 = 46.0;
-const SATCHEL_SLOT: f32 = 50.0;
+const SLOT: f32 = 48.0;
+const SATCHEL_SLOT: f32 = 52.0;
+const SLOT_GAP: f32 = 4.0;
 const ICON: f32 = 32.0;
-
-const PANEL_BG: Color = Color::srgba(0.08, 0.07, 0.055, 0.92);
-const PANEL_BORDER: Color = Color::srgba(0.42, 0.36, 0.28, 0.9);
-const SLOT_BG: Color = Color::srgba(0.07, 0.06, 0.05, 0.58);
-const SLOT_HOVER_BG: Color = Color::srgba(0.20, 0.17, 0.13, 0.85);
-const SLOT_BORDER: Color = Color::srgba(0.30, 0.27, 0.24, 0.8);
-const SLOT_SELECTED_BORDER: Color = Color::srgb(1.0, 0.97, 0.86);
-const SLOT_HOVER_BORDER: Color = Color::srgb(0.98, 0.86, 0.58);
-const BTN_BG: Color = Color::srgba(0.22, 0.19, 0.15, 0.9);
-const BTN_HOVER_BG: Color = Color::srgba(0.34, 0.29, 0.22, 0.95);
-const TEXT_CREAM: Color = Color::srgb(0.98, 0.95, 0.88);
-const TEXT_MUTED: Color = Color::srgba(0.88, 0.83, 0.74, 0.72);
-const TEXT_GOLD: Color = Color::srgb(0.98, 0.85, 0.52);
 
 /// Whether the full 36-slot satchel overlay is open.
 #[derive(Resource, Default)]
@@ -405,7 +394,7 @@ pub struct InventoryOpen {
 
 /// A stack currently picked up on the mouse cursor while the satchel is open.
 #[derive(Resource, Default)]
-pub(crate) struct HeldCursor(Option<Stack>);
+pub(crate) struct HeldCursor(pub(crate) Option<Stack>);
 
 /// Which inventory slot (`0..TOTAL_SLOTS`) the mouse cursor is hovering in the satchel.
 #[derive(Resource, Default)]
@@ -478,77 +467,43 @@ struct NameFlash {
     t: f32,
 }
 
-fn text(s: &str, size: f32, colour: Color) -> impl Bundle {
-    (Text::new(s), TextFont { font_size: FontSize::Px(size), ..default() }, TextColor(colour), TextShadow::default())
-}
-
-fn slot_contents(p: &mut ChildSpawnerCommands, index: usize, icons: &Icons, show_hotkey: bool) {
-    if show_hotkey && index < HOTBAR {
-        p.spawn((
-            text(&(index + 1).to_string(), 10.5, Color::srgba(0.92, 0.88, 0.78, 0.55)),
-            Node { position_type: PositionType::Absolute, left: px(3), top: px(1), ..default() },
-        ));
-    }
-    p.spawn((SlotIcon(index), ImageNode::new(icons.0[0].clone()), Node { width: px(ICON), height: px(ICON), ..default() }, Visibility::Hidden));
-    p.spawn((
-        SlotCount(index),
-        text("", 14.5, Color::WHITE),
-        Node { position_type: PositionType::Absolute, right: px(3), bottom: px(0), ..default() },
-    ));
-}
-
 fn spawn_slot(p: &mut ChildSpawnerCommands, index: usize, icons: &Icons, size: f32, satchel: bool) {
-    let mut e = p.spawn((
-        SlotBox(index),
-        Node {
-            width: px(size),
-            height: px(size),
-            border: UiRect::all(px(2.5)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        },
-        BackgroundColor(SLOT_BG),
-        BorderColor::all(SLOT_BORDER),
-    ));
+    let mut e = p.spawn((SlotBox(index), ui::slot(size)));
     if satchel {
         e.insert(SatchelSlot);
     }
-    e.with_children(|p| slot_contents(p, index, icons, index < HOTBAR));
+    e.with_children(|p| {
+        p.spawn((SlotIcon(index), ui::picture(icons.0[0].clone(), ICON), Visibility::Hidden));
+        if index < HOTBAR {
+            p.spawn((text(&(index + 1).to_string(), TINY, MUTED), Node { position_type: PositionType::Absolute, left: px(8), top: px(5), ..default() }));
+        }
+        p.spawn((SlotCount(index), text("", SMALL, CREAM), Node { position_type: PositionType::Absolute, right: px(7), bottom: px(4), ..default() }));
+    });
 }
 
 fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let icons = Icons(Item::ALL.iter().map(|i| images.add(icon_image(*i))).collect());
 
     // the crosshair
-    commands.spawn((
-        Crosshair,
-        text("+", 24.0, Color::srgba(1.0, 1.0, 1.0, 0.85)),
-        Node { position_type: PositionType::Absolute, top: percent(50), left: percent(50), margin: UiRect { left: px(-7), top: px(-15), ..default() }, ..default() },
-    ));
+    commands
+        .spawn((
+            Crosshair,
+            Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
+        ))
+        .with_children(|p| {
+            p.spawn(ui::picture(images.add(ui::crosshair_image()), ui::CROSSHAIR));
+        });
 
     // along the bottom: what you're looking at, the name of what's in hand, the hotbar
     commands
         .spawn((
             HotbarHud,
-            Node {
-                position_type: PositionType::Absolute,
-                bottom: px(10),
-                width: percent(100),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                row_gap: px(6),
-                ..default()
-            },
+            Node { position_type: PositionType::Absolute, bottom: px(10), width: percent(100), align_items: AlignItems::Center, ..ui::column(6.0) },
         ))
         .with_children(|p| {
-            p.spawn((HintText, text("", 17.0, Color::srgba(1.0, 0.98, 0.92, 0.95)), TextLayout::justify(Justify::Center)));
-            p.spawn((NameText, text("", 18.0, Color::srgba(1.0, 1.0, 1.0, 0.0))));
-            p.spawn((
-                Node { flex_direction: FlexDirection::Row, padding: UiRect::all(px(3)), column_gap: px(2), ..default() },
-                BackgroundColor(Color::srgba(0.05, 0.04, 0.03, 0.38)),
-            ))
-            .with_children(|p| {
+            p.spawn((HintText, text("", MEDIUM, CREAM), TextLayout::justify(Justify::Center)));
+            p.spawn((NameText, text("", MEDIUM, GOLD.with_alpha(0.0))));
+            p.spawn(ui::tray(Node { padding: UiRect::all(px(6)), ..ui::row(2.0) })).with_children(|p| {
                 for i in 0..HOTBAR {
                     spawn_slot(p, i, &icons, SLOT, false);
                 }
@@ -556,128 +511,62 @@ fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         });
 
     // full 36-slot satchel overlay (hidden until Tab / I)
-    commands
-        .spawn((
-            SatchelBackdrop,
-            GlobalZIndex(20),
-            Visibility::Hidden,
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.03, 0.025, 0.02, 0.48)),
-        ))
-        .with_children(|bg| {
-            bg.spawn((
-                SatchelPanel,
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(16)),
-                    row_gap: px(10),
-                    border: UiRect::all(px(2)),
-                    ..default()
-                },
-                BackgroundColor(PANEL_BG),
-                BorderColor::all(PANEL_BORDER),
-            ))
-            .with_children(|panel| {
-                // Header: title, slot counter, action buttons
-                panel
-                    .spawn(Node {
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        width: percent(100),
-                        ..default()
-                    })
-                    .with_children(|hdr| {
-                        hdr.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Baseline, column_gap: px(10), ..default() })
-                            .with_children(|left| {
-                                left.spawn(text("Satchel", 20.0, TEXT_CREAM));
-                                left.spawn((SatchelCountText, text("0 / 36 slots", 13.0, TEXT_MUTED)));
-                            });
-                        hdr.spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(6), ..default() })
-                            .with_children(|btns| {
-                                for (kind, label) in [(ActionKind::Restock, "Restock"), (ActionKind::Sort, "Sort")] {
-                                    btns.spawn((
-                                        ActionButton(kind),
-                                        Node {
-                                            padding: UiRect::axes(px(10), px(4)),
-                                            border: UiRect::all(px(1.5)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(BTN_BG),
-                                        BorderColor::all(PANEL_BORDER),
-                                    ))
-                                    .with_children(|b| {
-                                        b.spawn(text(label, 13.5, TEXT_CREAM));
-                                    });
-                                }
-                            });
-                    });
-
-                // Backpack grid: 3 rows x 9 cols (slots 9..36)
-                panel
-                    .spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), ..default() })
-                    .with_children(|grid| {
-                        for row in 0..BACKPACK_ROWS {
-                            grid.spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(4), ..default() })
-                                .with_children(|r| {
-                                    for col in 0..HOTBAR {
-                                        spawn_slot(r, HOTBAR + row * HOTBAR + col, &icons, SATCHEL_SLOT, true);
-                                    }
-                                });
-                        }
-                    });
-
-                // Divider label for hotbar
-                panel.spawn((
-                    Node { margin: UiRect::top(px(4)), ..default() },
-                    text("Hotbar (1-9)", 12.5, TEXT_MUTED),
-                ));
-
-                // Hotbar row (slots 0..9)
-                panel
-                    .spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(4), ..default() })
-                    .with_children(|r| {
-                        for col in 0..HOTBAR {
-                            spawn_slot(r, col, &icons, SATCHEL_SLOT, true);
-                        }
-                    });
-
-                // Bottom tooltip / controls bar
-                panel
-                    .spawn((
-                        Node {
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(3),
-                            padding: UiRect::axes(px(10), px(8)),
-                            margin: UiRect::top(px(4)),
-                            // fixed size, as wide as the slot grid: if it followed its text the panel
-                            // would resize under the cursor as you hover from slot to slot
-                            width: px(HOTBAR as f32 * SATCHEL_SLOT + (HOTBAR - 1) as f32 * 4.0),
-                            height: px(72),
-                            overflow: Overflow::clip(),
-                            border: UiRect::all(px(1)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.05, 0.04, 0.035, 0.72)),
-                        BorderColor::all(Color::srgba(0.28, 0.24, 0.19, 0.7)),
-                    ))
-                    .with_children(|tip| {
-                        tip.spawn(Node { flex_direction: FlexDirection::Row, justify_content: JustifyContent::SpaceBetween, width: percent(100), ..default() })
-                            .with_children(|row| {
-                                row.spawn((TooltipTitle, text("", 15.0, TEXT_GOLD)));
-                                row.spawn((TooltipMeta, text("", 12.5, TEXT_MUTED)));
-                            });
-                        tip.spawn((TooltipBody, text("", 12.5, TEXT_MUTED), Node { width: percent(100), ..default() }));
-                    });
+    commands.spawn((SatchelBackdrop, ui::backdrop(20))).with_children(|bg| {
+        bg.spawn((SatchelPanel, ui::panel(ui::column(10.0)))).with_children(|panel| {
+            // Header: title, slot counter, action buttons
+            panel.spawn(ui::spread(10.0)).with_children(|hdr| {
+                hdr.spawn(ui::row(12.0)).with_children(|left| {
+                    left.spawn(text("Satchel", LARGE, GOLD));
+                    left.spawn((SatchelCountText, text("0 / 36 slots", SMALL, MUTED)));
+                });
+                hdr.spawn(ui::row(6.0)).with_children(|btns| {
+                    for (kind, label) in [(ActionKind::Restock, "Restock"), (ActionKind::Sort, "Sort")] {
+                        btns.spawn((ActionButton(kind), ui::button(Tone::Wood, 0.0))).with_children(|b| {
+                            b.spawn(text(label, SMALL, CREAM));
+                        });
+                    }
+                });
             });
+
+            // Backpack grid: 3 rows x 9 cols (slots 9..36)
+            panel.spawn(ui::column(SLOT_GAP)).with_children(|grid| {
+                for row in 0..BACKPACK_ROWS {
+                    grid.spawn(ui::row(SLOT_GAP)).with_children(|r| {
+                        for col in 0..HOTBAR {
+                            spawn_slot(r, HOTBAR + row * HOTBAR + col, &icons, SATCHEL_SLOT, true);
+                        }
+                    });
+                }
+            });
+
+            // Hotbar row (slots 0..9)
+            panel.spawn(text("Hotbar (1-9)", SMALL, GOLD));
+            panel.spawn(ui::row(SLOT_GAP)).with_children(|r| {
+                for col in 0..HOTBAR {
+                    spawn_slot(r, col, &icons, SATCHEL_SLOT, true);
+                }
+            });
+
+            // Bottom tooltip / controls bar
+            panel
+                .spawn(ui::tray(Node {
+                    padding: UiRect::axes(px(12), px(10)),
+                    // fixed size, as wide as the slot grid: if it followed its text the panel
+                    // would resize under the cursor as you hover from slot to slot
+                    width: px(HOTBAR as f32 * SATCHEL_SLOT + (HOTBAR - 1) as f32 * SLOT_GAP),
+                    height: px(84),
+                    overflow: Overflow::clip(),
+                    ..ui::column(6.0)
+                }))
+                .with_children(|tip| {
+                    tip.spawn(ui::spread(10.0)).with_children(|row| {
+                        row.spawn((TooltipTitle, text("", SMALL, GOLD)));
+                        row.spawn((TooltipMeta, text("", SMALL, MUTED)));
+                    });
+                    tip.spawn((TooltipBody, text("", SMALL, CREAM), Node { width: percent(100), ..default() }));
+                });
         });
+    });
 
     // Floating cursor stack icon when dragging/carrying a stack in the satchel
     commands
@@ -695,12 +584,8 @@ fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             },
         ))
         .with_children(|g| {
-            g.spawn((CursorGhostIcon, ImageNode::new(icons.0[0].clone()), Node { width: px(ICON), height: px(ICON), ..default() }));
-            g.spawn((
-                CursorGhostCount,
-                text("", 14.5, Color::WHITE),
-                Node { position_type: PositionType::Absolute, right: px(0), bottom: px(-2), ..default() },
-            ));
+            g.spawn((CursorGhostIcon, ui::picture(icons.0[0].clone(), ICON)));
+            g.spawn((CursorGhostCount, text("", SMALL, CREAM), Node { position_type: PositionType::Absolute, right: px(0), bottom: px(-2), ..default() }));
         });
 
     commands.insert_resource(icons);
@@ -709,10 +594,6 @@ fn setup_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 // ---------------------------------------------------------------------------
 // Satchel interaction & dropping
 // ---------------------------------------------------------------------------
-
-fn under(node: &ComputedNode, at: &UiGlobalTransform, cursor: Option<Vec2>) -> bool {
-    cursor.is_some_and(|c| node.contains_point(*at, c))
-}
 
 fn drop_stack_in_world(
     commands: &mut Commands,
@@ -818,7 +699,7 @@ fn satchel_input(
     mut hovered: ResMut<HoveredSlot>,
     slots: Query<(&SlotBox, &ComputedNode, &UiGlobalTransform), With<SatchelSlot>>,
     panel: Single<(&ComputedNode, &UiGlobalTransform), With<SatchelPanel>>,
-    mut buttons: Query<(&ActionButton, &ComputedNode, &UiGlobalTransform, &mut BackgroundColor)>,
+    buttons: Query<(&ActionButton, &UiButton)>,
     looks: Option<Res<ItemLooks>>,
     voxels: Option<Res<VoxelWorld>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
@@ -843,13 +724,8 @@ fn satchel_input(
 
     // Header action buttons (Sort / Restock)
     let mut clicked_button = false;
-    for (btn, node, at, mut bg) in &mut buttons {
-        let over = under(node, at, pos);
-        let want = if over { BTN_HOVER_BG } else { BTN_BG };
-        if bg.0 != want {
-            bg.0 = want;
-        }
-        if over && mouse.just_pressed(MouseButton::Left) {
+    for (btn, button) in &buttons {
+        if button.clicked {
             clicked_button = true;
             match btn.0 {
                 ActionKind::Sort => inv.sort_backpack(),
@@ -915,9 +791,9 @@ fn refresh_slots(
     hovered: Res<HoveredSlot>,
     open: Res<InventoryOpen>,
     icons: Res<Icons>,
-    mut slot_icons: Query<(&SlotIcon, &mut ImageNode, &mut Visibility)>,
+    mut slot_icons: Query<(&SlotIcon, &mut ImageNode, &mut Visibility), Without<SlotBox>>,
     mut counts: Query<(&SlotCount, &mut Text), Without<SatchelCountText>>,
-    mut boxes: Query<(&SlotBox, Option<&SatchelSlot>, &mut BorderColor, &mut BackgroundColor)>,
+    mut boxes: Query<(&SlotBox, Option<&SatchelSlot>, &mut ImageNode)>,
     mut satchel_count: Single<&mut Text, (With<SatchelCountText>, Without<SlotCount>)>,
 ) {
     if !inv.is_changed() && !hovered.is_changed() && !open.is_changed() {
@@ -936,17 +812,17 @@ fn refresh_slots(
         let n = inv.slots[s.0].map(|s| s.count).unwrap_or(0);
         t.0 = if n > 1 { n.to_string() } else { String::new() };
     }
-    for (b, is_satchel, mut border, mut bg) in &mut boxes {
+    for (b, is_satchel, mut image) in &mut boxes {
         let is_hovered = open.open && is_satchel.is_some() && hovered.0 == Some(b.0);
         let is_selected = b.0 == inv.selected;
-        *border = if is_hovered {
-            BorderColor::all(SLOT_HOVER_BORDER)
+        let skin = if is_hovered {
+            Skin::SlotHover
         } else if is_selected {
-            BorderColor::all(SLOT_SELECTED_BORDER)
+            Skin::SlotPicked
         } else {
-            BorderColor::all(SLOT_BORDER)
+            Skin::Slot
         };
-        bg.0 = if is_hovered { SLOT_HOVER_BG } else { SLOT_BG };
+        image.image = skin.handle();
     }
     satchel_count.0 = format!("{} / {} slots", inv.used_slots(), TOTAL_SLOTS);
 }
@@ -987,14 +863,14 @@ fn refresh_cursor_and_tooltip(
     if let Some(st) = inspect {
         tip_title.0 = st.item.name().to_string();
         tip_meta.0 = match crate::deposit::price(st.item) {
-            Some(p) => format!("{}  •  {} / {}  •  {p} coins each", st.item.category_name(), st.count, st.item.max_stack()),
-            None => format!("{}  •  {} / {}", st.item.category_name(), st.count, st.item.max_stack()),
+            Some(p) => format!("{} · {} / {} · {p} coins each", st.item.category_name(), st.count, st.item.max_stack()),
+            None => format!("{} · {} / {}", st.item.category_name(), st.count, st.item.max_stack()),
         };
         tip_body.0 = st.item.description().to_string();
     } else {
         tip_title.0 = "Satchel Controls".to_string();
         tip_meta.0 = "Tab / I / Esc to close".to_string();
-        tip_body.0 = "L-Click move/merge  •  R-Click split/place 1  •  Shift+Click quick-move  •  1-9 swap  •  Q drop".to_string();
+        tip_body.0 = "Click move · Right-click split · Shift+click quick-move\n1-9 swap · Q drop".to_string();
     }
 }
 
@@ -1018,10 +894,10 @@ fn refresh_text(
     if name_text.0 != want_name {
         name_text.0 = want_name.to_string();
     }
-    let want_col = Color::srgba(1.0, 1.0, 1.0, a);
+    let want_col = GOLD.with_alpha(a);
     if name_colour.0 != want_col {
         name_colour.0 = want_col;
-        shadow.color = Color::srgba(0.0, 0.0, 0.0, 0.8 * a);
+        shadow.color = shadow.color.with_alpha(a);
     }
     let want = aim.map(|a| a.hint.clone()).unwrap_or_default();
     if hint.0 != want {
@@ -1051,6 +927,14 @@ fn hotbar_input(
     }
 }
 
+fn show_satchel_for_shots(mut open: ResMut<InventoryOpen>, mut hovered: ResMut<HoveredSlot>, mut backdrop: Single<&mut Visibility, With<SatchelBackdrop>>) {
+    if !open.open {
+        open.open = true;
+        hovered.0 = Some(3);
+        **backdrop = Visibility::Inherited;
+    }
+}
+
 pub struct InventoryUiPlugin {
     pub interactive: bool,
 }
@@ -1065,6 +949,9 @@ impl Plugin for InventoryUiPlugin {
             .add_systems(Update, (refresh_slots, refresh_text, refresh_cursor_and_tooltip));
         if self.interactive {
             app.add_systems(Update, (toggle_inventory, satchel_input, hotbar_input).chain().before(refresh_slots));
+        } else if std::env::var("VILLAGE_UI").is_ok_and(|v| v == "satchel") {
+            // VILLAGE_UI=satchel: the satchel open in the windowless renders
+            app.add_systems(Update, show_satchel_for_shots.before(refresh_slots));
         }
     }
 }
@@ -1072,6 +959,15 @@ impl Plugin for InventoryUiPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These only run with a window; Bevy panics here if what they borrow clashes.
+    #[test]
+    fn windowed_systems_can_run() {
+        let mut world = World::new();
+        IntoSystem::into_system(toggle_inventory).initialize(&mut world);
+        IntoSystem::into_system(satchel_input).initialize(&mut world);
+        IntoSystem::into_system(hotbar_input).initialize(&mut world);
+    }
 
     #[test]
     fn icons_are_sixteen_square() {

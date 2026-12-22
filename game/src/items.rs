@@ -10,6 +10,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use bevy::{light::NotShadowCaster, prelude::*};
 
+use crate::catalog::removed;
 use crate::crops::Crop;
 use crate::farm::srgb;
 use crate::terrain;
@@ -67,6 +68,24 @@ impl Item {
             Item::Produce(c) => 5 + Crop::COUNT + c.index(),
             Item::Sword => 5 + 2 * Crop::COUNT,
         }
+    }
+
+    /// Its name in the catalogue; a crop's seeds and produce come and go with the crop.
+    pub fn asset_id(self) -> &'static str {
+        match self {
+            Item::Hoe => "hoe",
+            Item::Shovel => "shovel",
+            Item::Pickaxe => "pickaxe",
+            Item::Dirt => "loose_dirt",
+            Item::WaterBucket => "water_bucket",
+            Item::Seeds(c) | Item::Produce(c) => c.asset_id(),
+            Item::Sword => "old_sword",
+        }
+    }
+
+    /// Taken out of the game?
+    pub fn removed(self) -> bool {
+        removed(self.asset_id())
     }
 
     pub fn name(self) -> &'static str {
@@ -187,6 +206,9 @@ impl Inventory {
     /// Pick up `n` of an item: onto stacks of it first, then into empty
     /// slots (hotbar first, then satchel). Returns how many didn't fit.
     pub fn add(&mut self, item: Item, n: u32) -> u32 {
+        if item.removed() {
+            return 0; // no such thing any more: it just goes
+        }
         self.add_to_range(item, n, 0..TOTAL_SLOTS)
     }
 
@@ -560,22 +582,19 @@ fn radish_mesh() -> Mesh {
 /// A cut micro-voxel sunflower head, face up (+y), on a green stem stub.
 fn sunflower_head_mesh() -> Mesh {
     let mut b = MiniVoxelBuilder::new(0.028);
-    let seed = srgb(0.24, 0.14, 0.07);
-    let ring = srgb(0.36, 0.22, 0.10);
-    let petal = srgb(0.98, 0.78, 0.08);
-    let gold = srgb(0.94, 0.62, 0.05);
-    let stem = srgb(0.28, 0.48, 0.14);
+    let stem = srgb(0.46, 0.66, 0.22);
+    let calyx = srgb(0.52, 0.72, 0.26);
     for z in -5..=5 {
         for x in -5..=5 {
-            let d2 = x * x + z * z;
-            if d2 <= 9 {
-                b.set(IVec3::new(x, 1, z), if (x + z) % 2 == 0 { seed } else { ring });
-            } else if d2 <= 26 {
-                b.set(IVec3::new(x, 1, z), if (x + z) % 2 == 0 { petal } else { gold });
+            if let Some(c) = crate::crops::sunflower_face(x, z) {
+                b.set(IVec3::new(x, 1, z), c);
+                if x * x + z * z <= 5 {
+                    b.set(IVec3::new(x, 0, z), calyx);
+                }
             }
         }
     }
-    b.fill_box(IVec3::new(0, 0, 0), IVec3::new(0, 0, 2), stem);
+    b.fill_box(IVec3::new(0, -1, 0), IVec3::new(0, -1, 3), stem);
     b.build()
 }
 
@@ -602,7 +621,7 @@ fn lavender_produce_mesh() -> Mesh {
 /// A cut scarlet poppy blossom on a slender green stem.
 fn poppy_produce_mesh() -> Mesh {
     let mut b = MiniVoxelBuilder::new(0.024);
-    let stem = srgb(0.22, 0.52, 0.16);
+    let stem = srgb(0.42, 0.56, 0.16);
     let red = srgb(0.96, 0.14, 0.18);
     let red_hi = srgb(1.00, 0.32, 0.24);
     let core = srgb(0.10, 0.08, 0.10);
@@ -627,7 +646,7 @@ fn strawberry_produce_mesh() -> Mesh {
     let mut b = MiniVoxelBuilder::new(0.022);
     let red = srgb(0.94, 0.12, 0.22);
     let seed = srgb(0.98, 0.84, 0.36);
-    let leaf = srgb(0.22, 0.58, 0.18);
+    let leaf = srgb(0.46, 0.64, 0.20);
     b.set(IVec3::new(0, 0, 0), red);
     b.fill_box(IVec3::new(-1, 1, -1), IVec3::new(1, 3, 1), red);
     for (x, y, z) in [(1, 2, 0), (-1, 2, 0), (0, 2, 1), (0, 3, -1)] {
@@ -720,7 +739,7 @@ pub fn rest_pose(item: Item, yaw: f32) -> (Transform, Vec3, Vec3, f32) {
             let t = Transform::from_translation(Vec3::Y * 0.035).with_rotation(turn * Quat::from_rotation_z(FRAC_PI_2));
             (t, Vec3::new(-0.05, 0.04, 0.0), Vec3::new(0.08, 0.04, 0.0), 0.08)
         }
-        Item::Produce(Crop::Sunflower) => (Transform::from_rotation(turn), Vec3::Y * 0.03, Vec3::Y * 0.03, 0.2),
+        Item::Produce(Crop::Sunflower) => (Transform::from_translation(Vec3::Y * 0.028).with_rotation(turn), Vec3::Y * 0.03, Vec3::Y * 0.03, 0.2),
         Item::Produce(Crop::Lavender) => (Transform::from_rotation(turn), Vec3::Y * 0.06, Vec3::Y * 0.22, 0.10),
         Item::Produce(Crop::Poppy) => (Transform::from_rotation(turn), Vec3::Y * 0.06, Vec3::Y * 0.18, 0.10),
         Item::Produce(Crop::Strawberry) => (Transform::from_rotation(turn), Vec3::Y * 0.04, Vec3::Y * 0.10, 0.09),
@@ -797,6 +816,9 @@ pub fn table_top() -> f32 {
 
 /// Where a ray meets the table top, if it does within `reach`.
 pub fn table_hit(o: Vec3, d: Vec3, reach: f32) -> Option<f32> {
+    if removed("table") {
+        return None;
+    }
     let lo = Vec3::new(TABLE_AT.x - TABLE_HALF.x, table_top() - 0.06, TABLE_AT.y - TABLE_HALF.y);
     let hi = Vec3::new(TABLE_AT.x + TABLE_HALF.x, table_top(), TABLE_AT.y + TABLE_HALF.y);
     // slab test
@@ -811,7 +833,7 @@ pub fn table_hit(o: Vec3, d: Vec3, reach: f32) -> Option<f32> {
 /// Is a spot on the ground under the table (so the grass there is kept short)?
 pub fn under_table(p: Vec2) -> bool {
     let d = (p - TABLE_AT).abs();
-    d.x < TABLE_HALF.x + 0.4 && d.y < TABLE_HALF.y + 0.4
+    !removed("table") && d.x < TABLE_HALF.x + 0.4 && d.y < TABLE_HALF.y + 0.4
 }
 
 /// What's laid out on the table to begin with.
@@ -826,28 +848,27 @@ fn table_stock() -> Vec<(Stack, Vec2, f32)> {
     ]
 }
 
+pub(crate) fn item_mesh(item: Item) -> Mesh {
+    match item {
+        Item::Hoe => hoe_mesh(),
+        Item::Shovel => shovel_mesh(),
+        Item::Pickaxe => pickaxe_mesh(),
+        Item::Dirt => dirt_mesh(),
+        Item::WaterBucket => bucket_mesh(),
+        Item::Seeds(c) => pouch_mesh(c),
+        Item::Produce(Crop::Radish) => radish_mesh(),
+        Item::Produce(Crop::Sunflower) => sunflower_head_mesh(),
+        Item::Produce(Crop::Lavender) => lavender_produce_mesh(),
+        Item::Produce(Crop::Poppy) => poppy_produce_mesh(),
+        Item::Produce(Crop::Strawberry) => strawberry_produce_mesh(),
+        Item::Produce(Crop::Bluebell) => bluebell_produce_mesh(),
+        Item::Produce(Crop::Pumpkin) => pumpkin_produce_mesh(),
+        Item::Sword => crate::forest::sword_mesh(),
+    }
+}
+
 fn setup_items(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let item_meshes = Item::ALL
-        .iter()
-        .map(|item| {
-            meshes.add(match item {
-                Item::Hoe => hoe_mesh(),
-                Item::Shovel => shovel_mesh(),
-                Item::Pickaxe => pickaxe_mesh(),
-                Item::Dirt => dirt_mesh(),
-                Item::WaterBucket => bucket_mesh(),
-                Item::Seeds(c) => pouch_mesh(*c),
-                Item::Produce(Crop::Radish) => radish_mesh(),
-                Item::Produce(Crop::Sunflower) => sunflower_head_mesh(),
-                Item::Produce(Crop::Lavender) => lavender_produce_mesh(),
-                Item::Produce(Crop::Poppy) => poppy_produce_mesh(),
-                Item::Produce(Crop::Strawberry) => strawberry_produce_mesh(),
-                Item::Produce(Crop::Bluebell) => bluebell_produce_mesh(),
-                Item::Produce(Crop::Pumpkin) => pumpkin_produce_mesh(),
-                Item::Sword => crate::forest::sword_mesh(),
-            })
-        })
-        .collect();
+    let item_meshes = Item::ALL.iter().map(|item| meshes.add(item_mesh(*item))).collect();
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 0.88,
@@ -859,9 +880,11 @@ fn setup_items(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     // The weathered trestle table itself is stamped into the 3D micro-voxel world.
     // Snap item resting height cleanly onto the voxel table top!
     let top = (table_top() * crate::voxel::VOX_PER_M).ceil() * crate::voxel::VOX;
-    for (stack, at, yaw) in table_stock() {
+    for (stack, at, yaw) in table_stock().into_iter().filter(|s| !s.0.item.removed()) {
         let p = TABLE_AT + at;
-        spawn_world_item(&mut commands, &looks, stack, Vec3::new(p.x, top, p.y), yaw);
+        // with no table, on the ground's surface voxel
+        let y = if removed("table") { ((terrain::height(p) * crate::voxel::VOX_PER_M).floor() + 1.0) * crate::voxel::VOX } else { top };
+        spawn_world_item(&mut commands, &looks, stack, Vec3::new(p.x, y, p.y), yaw);
     }
     // the hoe, leaning on the table's near edge with its blade in the grass
     let grip = Vec3::new(TABLE_AT.x + TABLE_HALF.x + 0.04, top + 0.04, TABLE_AT.y + 0.35);
@@ -872,12 +895,14 @@ fn setup_items(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     let side = along.cross(fwd);
     let rot = Quat::from_mat3(&Mat3::from_cols(side, along, fwd));
     let t = Transform::from_translation(grip).with_rotation(rot);
-    commands.spawn((
-        WorldItem { stack: Stack::new(Item::Hoe, 1), a: grip.lerp(blade, 0.1), b: blade, r: 0.12, rest: t },
-        Mesh3d(looks.mesh(Item::Hoe)),
-        MeshMaterial3d(looks.material.clone()),
-        t,
-    ));
+    if !removed("table") && !Item::Hoe.removed() {
+        commands.spawn((
+            WorldItem { stack: Stack::new(Item::Hoe, 1), a: grip.lerp(blade, 0.1), b: blade, r: 0.12, rest: t },
+            Mesh3d(looks.mesh(Item::Hoe)),
+            MeshMaterial3d(looks.material.clone()),
+            t,
+        ));
+    }
     commands.insert_resource(looks);
 }
 

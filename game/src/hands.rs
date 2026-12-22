@@ -18,6 +18,7 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions},
 };
 
+use crate::catalog::removed;
 use crate::crops::{Action, Crop, Field, Plant, SEED_FALL, WildPlant, uproot_wild, vox_top_center};
 use crate::farm::srgb;
 use crate::items::{Inventory, Item, ItemLooks, Stack, WorldItem, held_bundle, spawn_world_item, table_hit};
@@ -1037,6 +1038,9 @@ fn rnd_dir() -> Vec3 {
 
 /// Throw `n` bits of `kind` out from `at`, roughly along `dir` at `speed`.
 pub fn burst(commands: &mut Commands, fx: &Fx, at: Vec3, kind: Spray, n: u32, dir: Vec3, speed: f32) {
+    if removed("debris") {
+        return;
+    }
     let looks = &fx.meshes[kind as usize];
     for i in 0..n {
         let v = (dir + rnd_dir() * 0.9).normalize() * speed * (0.5 + 0.7 * rnd());
@@ -1061,6 +1065,9 @@ pub fn burst(commands: &mut Commands, fx: &Fx, at: Vec3, kind: Spray, n: u32, di
 
 /// Seed thrown from the hand to land in the furrow at `to`.
 fn toss(commands: &mut Commands, fx: &Fx, from: Vec3, to: Vec3, n: u32) {
+    if removed("debris") {
+        return;
+    }
     let looks = &fx.meshes[Spray::Seed as usize];
     for i in 0..n {
         let t = SEED_FALL * (0.8 + 0.4 * rnd());
@@ -1109,44 +1116,31 @@ fn fly_bits(mut commands: Commands, time: Res<Time>, mut bits: Query<(Entity, &m
     }
 }
 
+/// The bits that fly, by `Spray`: how big a cube, and its colour.
+pub(crate) fn bits() -> [[(f32, Vec3); 3]; 5] {
+    [
+        [(0.055, srgb(0.36, 0.24, 0.13)), (0.045, srgb(0.28, 0.18, 0.10)), (0.062, srgb(0.42, 0.29, 0.16))],
+        [(0.045, srgb(0.32, 0.56, 0.15)), (0.040, srgb(0.48, 0.68, 0.19)), (0.050, srgb(0.22, 0.44, 0.12))],
+        [(0.022, srgb(0.22, 0.16, 0.10)), (0.020, srgb(0.30, 0.22, 0.13)), (0.024, srgb(0.18, 0.12, 0.08))],
+        [(0.042, srgb(0.99, 0.80, 0.09)), (0.036, srgb(0.95, 0.62, 0.05)), (0.046, srgb(1.00, 0.86, 0.18))],
+        [(0.048, srgb(0.54, 0.53, 0.50)), (0.040, srgb(0.42, 0.41, 0.40)), (0.054, srgb(0.66, 0.64, 0.60))],
+    ]
+}
+
 fn setup_fx(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let cube = |meshes: &mut Assets<Mesh>, scale: f32, col: Vec3| -> Handle<Mesh> {
         let mut b = MiniVoxelBuilder::new(scale);
         b.set(IVec3::ZERO, col);
         meshes.add(b.build())
     };
-    let soil = vec![
-        cube(&mut meshes, 0.055, srgb(0.36, 0.24, 0.13)),
-        cube(&mut meshes, 0.045, srgb(0.28, 0.18, 0.10)),
-        cube(&mut meshes, 0.062, srgb(0.42, 0.29, 0.16)),
-    ];
-    let grass = vec![
-        cube(&mut meshes, 0.045, srgb(0.32, 0.56, 0.15)),
-        cube(&mut meshes, 0.040, srgb(0.48, 0.68, 0.19)),
-        cube(&mut meshes, 0.050, srgb(0.22, 0.44, 0.12)),
-    ];
-    let seed = vec![
-        cube(&mut meshes, 0.022, srgb(0.22, 0.16, 0.10)),
-        cube(&mut meshes, 0.020, srgb(0.30, 0.22, 0.13)),
-        cube(&mut meshes, 0.024, srgb(0.18, 0.12, 0.08)),
-    ];
-    let petal = vec![
-        cube(&mut meshes, 0.042, srgb(0.99, 0.80, 0.09)),
-        cube(&mut meshes, 0.036, srgb(0.95, 0.62, 0.05)),
-        cube(&mut meshes, 0.046, srgb(1.00, 0.86, 0.18)),
-    ];
-    let stone = vec![
-        cube(&mut meshes, 0.048, srgb(0.54, 0.53, 0.50)),
-        cube(&mut meshes, 0.040, srgb(0.42, 0.41, 0.40)),
-        cube(&mut meshes, 0.054, srgb(0.66, 0.64, 0.60)),
-    ];
+    let looks = bits().map(|kind| kind.into_iter().map(|(scale, col)| cube(&mut meshes, scale, col)).collect());
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 0.90,
         reflectance: 0.18,
         ..default()
     });
-    commands.insert_resource(Fx { meshes: [soil, grass, seed, petal, stone], material });
+    commands.insert_resource(Fx { meshes: looks, material });
 }
 
 /// For the windowless renders: keep digging the turf by the demo plot

@@ -12,6 +12,7 @@ use bevy::{
     render::render_resource::PrimitiveTopology,
 };
 
+use crate::catalog::removed;
 use crate::terrain::{self, WATER_Y, pcg};
 
 fn hash01(seed: u32) -> f32 {
@@ -70,7 +71,7 @@ struct Dragonfly {
 // ---------------------------------------------------------------------------
 
 /// A single butterfly wing extending from x=0 outward in +X (or -X when mirrored).
-fn wing_mesh(side: f32, span: f32, chord: f32) -> Mesh {
+pub(crate) fn wing_mesh(side: f32, span: f32, chord: f32) -> Mesh {
     let s = side;
     let pos = vec![
         [0.0, 0.0, chord * 0.25],
@@ -87,7 +88,7 @@ fn wing_mesh(side: f32, span: f32, chord: f32) -> Mesh {
 }
 
 /// Sleek swept bird wing extending from body x=0 outward.
-fn bird_wing_mesh(side: f32) -> Mesh {
+pub(crate) fn bird_wing_mesh(side: f32) -> Mesh {
     let s = side;
     let pos = vec![
         [0.0, 0.0, -0.10],
@@ -104,7 +105,7 @@ fn bird_wing_mesh(side: f32) -> Mesh {
 }
 
 /// Slender dragonfly body dart aligned along -Z.
-fn dragonfly_mesh() -> Mesh {
+pub(crate) fn dragonfly_mesh() -> Mesh {
     let pos = vec![
         [0.0, 0.0, -0.11],
         [-0.015, 0.0, 0.02],
@@ -131,6 +132,16 @@ fn dragonfly_mesh() -> Mesh {
 // Spawning & animation
 // ---------------------------------------------------------------------------
 
+/// (name, r, g, b)
+pub(crate) const BUTTERFLIES: [(&str, f32, f32, f32); 5] =
+    [("Monarch", 1.0, 0.48, 0.08), ("Morpho", 0.16, 0.56, 1.0), ("Brimstone", 1.0, 0.90, 0.16), ("Cabbage white", 0.98, 0.95, 0.86), ("Small copper", 1.0, 0.62, 0.22)];
+pub(crate) const SWALLOWS: [(&str, f32, f32, f32); 2] = [("Blue-black", 0.14, 0.22, 0.42), ("Brown", 0.28, 0.24, 0.22)];
+pub(crate) const DRAGONFLIES: [(&str, f32, f32, f32); 2] = [("Teal", 0.10, 0.86, 0.92), ("Green", 0.24, 0.94, 0.52)];
+
+fn colour((_, r, g, b): (&str, f32, f32, f32)) -> Color {
+    Color::srgb(r, g, b)
+}
+
 fn setup_wildlife(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -142,35 +153,35 @@ fn setup_wildlife(
     let butterfly_mats = [
         // Monarch vibrant orange
         materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.48, 0.08),
+            base_color: colour(BUTTERFLIES[0]),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
         }),
         // Morpho electric azure blue
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.16, 0.56, 1.0),
+            base_color: colour(BUTTERFLIES[1]),
             cull_mode: None,
             perceptual_roughness: 0.5,
             ..default()
         }),
         // Brimstone sunlit yellow
         materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.90, 0.16),
+            base_color: colour(BUTTERFLIES[2]),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
         }),
         // Cabbage white
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.98, 0.95, 0.86),
+            base_color: colour(BUTTERFLIES[3]),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
         }),
         // Small copper
         materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.62, 0.22),
+            base_color: colour(BUTTERFLIES[4]),
             cull_mode: None,
             perceptual_roughness: 0.7,
             ..default()
@@ -197,7 +208,7 @@ fn setup_wildlife(
         Vec2::new(14.0, 18.0),
     ];
 
-    for i in 0..14u32 {
+    for i in 0..if removed("butterfly") { 0 } else { 14u32 } {
         let s = i.wrapping_mul(53).wrapping_add(901);
         let base = butterfly_homes[(i as usize) % butterfly_homes.len()];
         let home = base + Vec2::new((hash01(s) - 0.5) * 7.0, (hash01(s + 1) - 0.5) * 7.0);
@@ -241,13 +252,13 @@ fn setup_wildlife(
     let bird_right = meshes.add(bird_wing_mesh(1.0));
     let bird_mats = [
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.14, 0.22, 0.42),
+            base_color: colour(SWALLOWS[0]),
             cull_mode: None,
             perceptual_roughness: 0.85,
             ..default()
         }),
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.28, 0.24, 0.22),
+            base_color: colour(SWALLOWS[1]),
             cull_mode: None,
             perceptual_roughness: 0.85,
             ..default()
@@ -262,7 +273,7 @@ fn setup_wildlife(
 
     // One loose flock wheeling over the valley together, rather than lone birds
     // scattered everywhere: a single thing to look up and follow.
-    for i in 0..13u32 {
+    for i in 0..if removed("swallow") { 0 } else { 13u32 } {
         let s = i.wrapping_mul(71).wrapping_add(1401);
         let rank = i.div_ceil(2) as f32;
         let wing = if i % 2 == 0 { 1.0 } else { -1.0 };
@@ -306,20 +317,20 @@ fn setup_wildlife(
     let df_mesh = meshes.add(dragonfly_mesh());
     let df_mats = [
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.10, 0.86, 0.92),
+            base_color: colour(DRAGONFLIES[0]),
             emissive: LinearRgba::new(0.04, 0.28, 0.34, 1.0),
             cull_mode: None,
             ..default()
         }),
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.24, 0.94, 0.52),
+            base_color: colour(DRAGONFLIES[1]),
             emissive: LinearRgba::new(0.06, 0.30, 0.14, 1.0),
             cull_mode: None,
             ..default()
         }),
     ];
 
-    for i in 0..14u32 {
+    for i in 0..if removed("dragonfly") { 0 } else { 14u32 } {
         let s = i.wrapping_mul(41).wrapping_add(2101);
         let home_z = -24.0 + (i as f32) * 7.0 + (hash01(s) - 0.5) * 4.0;
         let x_bias = (hash01(s + 1) - 0.5) * 8.0;
