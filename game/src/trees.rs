@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use bevy::platform::collections::HashMap as FastMap;
+use bevy::platform::collections::{HashMap as FastMap, HashSet as FastSet};
 use bevy::prelude::*;
 
 use crate::farm::{Geo, Tree, srgb};
@@ -227,7 +227,7 @@ impl TreeKind {
                 zigzag: 0.18,
                 upward_bias: 0.08,
                 colonise_points: 2300,
-                weeping_len: 1.25,
+                weeping_len: 0.0,
                 crown_radius: 6.6,
                 crown_height: 14.8,
                 crown_center_frac: 0.64,
@@ -321,7 +321,7 @@ impl TreeKind {
                 zigzag: 0.20,
                 upward_bias: 0.02,
                 colonise_points: 3000,
-                weeping_len: 5.0,
+                weeping_len: 0.0,
                 crown_radius: 10.6,
                 crown_height: 15.6,
                 crown_center_frac: 0.60,
@@ -387,44 +387,44 @@ impl TreeKind {
                 shadow_blob_scale: 1.0,
             },
 
-            // 7. Ancient Caledonian "granny" Scots pine — tall rugged cinnamon-red trunk, gnarled spreading limbs & tiered dark pine clouds
+            // 7. Tall highland pine: one straight mast under drooping, layered skirts of needles
             TreeKind::ScotsPine => TreeSpec {
-                habit: Habit::Parasol,
-                crown_shape: CrownShape::Parasol,
+                habit: Habit::Excurrent,
+                crown_shape: CrownShape::Column,
                 bark_style: BarkStyle::Plated,
-                height: 26.5,
-                clear_bole: 0.34,
-                leader_frac: 0.84,
-                trunk_radius: 0.72,
-                trunk_sway: 0.036,
+                height: 24.0,
+                clear_bole: 0.13,
+                leader_frac: 0.97,
+                trunk_radius: 0.52,
+                trunk_sway: 0.012,
                 stems: 1,
                 stem_spread: 0.0,
-                flare: 0.48,
+                flare: 0.40,
                 flare_height: 2.2,
                 surface_roots: 5,
-                gnarl: 0.24,
+                gnarl: 0.12,
                 taper_power: 0.62,
-                bark_base: srgb(0.32, 0.26, 0.22),
-                bark_upper: srgb(0.76, 0.40, 0.21), // iconic glowing Highland terracotta-cinnamon upper bark
+                bark_base: srgb(0.33, 0.25, 0.20),
+                bark_upper: srgb(0.50, 0.33, 0.22),
                 moss: 0.16,
-                primary_count: 11,
-                pitch_min: -0.06,
-                pitch_max: 0.46,
-                arch_curve: 0.22, // heavy gnarled horizontal limbs turning gently up into flat-bottomed cloud pads
-                bough_reach: 0.92,
+                primary_count: 10,
+                pitch_min: -0.10,
+                pitch_max: 0.30,
+                arch_curve: -0.10,
+                bough_reach: 0.50,
                 zigzag: 0.28,
                 upward_bias: 0.08,
-                colonise_points: 2500,
+                colonise_points: 420,
                 weeping_len: 0.0,
-                crown_radius: 11.2,
-                crown_height: 15.0,
-                crown_center_frac: 0.68,
-                floor_frac: 0.34,
-                lobe_amp: 0.32,
-                tier_gaps: 0.34,
-                leaf_shade: srgb(0.03, 0.13, 0.12),
-                leaf_mid: srgb(0.11, 0.31, 0.16),
-                leaf_light: srgb(0.30, 0.49, 0.20),
+                crown_radius: 5.4,
+                crown_height: 21.0,
+                crown_center_frac: 0.57,
+                floor_frac: 0.21,
+                lobe_amp: 0.12,
+                tier_gaps: 0.0,
+                leaf_shade: srgb(0.05, 0.21, 0.16),
+                leaf_mid: srgb(0.13, 0.39, 0.21),
+                leaf_light: srgb(0.36, 0.58, 0.25),
                 leaf_len: (0.28, 0.42),
                 leaf_aspect: (0.42, 0.58),
                 leaf_budget: 34000.0,
@@ -1309,10 +1309,8 @@ pub fn build_tree(kind: TreeKind, at: Vec2, size: f32, lean: Vec2, seed: u32) ->
 /// Build one tree directly as 12.5 cm (`VOX`) micro-voxels:
 /// - Solid SDF-capsule trunks, fluted root buttresses, surface roots, and boughs
 ///   with tangent-aligned bark grain and upward-facing velvet moss.
-/// - Sculpted, layered bough-tip foliage cushions (with deliberate negative space
-///   so interior branch architecture reads cleanly) and cascading willow curtains.
-/// - Morphological cleanup to remove floating 1-voxel confetti.
-/// - Baked 3D voxel crown ambient occlusion and sunlit rim warmth.
+/// - A crown of leaf blocks (see `Foliage`), all of it joined to the wood, coloured by
+///   how much sky and sun each block sees.
 pub fn build_voxel_tree(kind: TreeKind, at: Vec2, size: f32, lean: Vec2, seed: u32, forest_depth: f32) -> (Tree, VoxelTree) {
     let mut rng = Rng::new(seed);
     let sk = grow_skeleton(kind, at, size, lean, seed, forest_depth, &mut rng);
@@ -1385,412 +1383,280 @@ pub fn build_voxel_tree(kind: TreeKind, at: Vec2, size: f32, lean: Vec2, seed: u
     }
 
     // -----------------------------------------------------------------------
-    // 2. Sculpted painterly foliage pads + weeping curtains
+    // 2. Foliage, in leaf blocks two voxels wide (the size distant trees are drawn at too,
+    //    so a tree keeps its shape as you walk up to it)
     // -----------------------------------------------------------------------
-    struct LeafCell {
-        tint: Vec3,
-        pad_y: f32, // -1 bottom of pad .. +1 top of pad
-        weeping: bool,
-    }
-    let mut leaves: FastMap<IVec3, LeafCell> = FastMap::default();
-    let mut crown_reach = 0.0_f32;
-
-    // Species-tuned compound foliage-cloud geometry:
-    // (radius_x_range, aspect_y_range, min_pad_spacing, ruffle_amp, shell_keep, min_rho)
-    // Broadleaves use fuller, tighter-coalescing billowing leaf masses with deep ruffled edges
-    // so crowns read as continuous grand bough domes rather than separate flat saucers;
-    // Scots Pine keeps sculptural flat-bottomed tiered cloud pads with sky gaps between limbs.
-    let (pad_rx_rng, pad_ry_ratio, pad_spacing, ruffle_amp, shell_keep, min_rho) = match kind {
-        TreeKind::ScotsPine => ((1.50_f32, 2.25_f32), (0.28_f32, 0.42_f32), 1.95_f32, 0.44_f32, 0.68_f32, 0.40_f32),
-        TreeKind::PastureOak => ((1.45, 2.25), (0.56, 0.76), 1.68, 0.48, 0.66, 0.36),
-        TreeKind::Beech => ((1.32, 2.02), (0.52, 0.72), 1.62, 0.44, 0.68, 0.36),
-        TreeKind::ValleyElm => ((1.22, 1.90), (0.48, 0.66), 1.60, 0.46, 0.66, 0.42),
-        TreeKind::Linden => ((1.18, 1.78), (0.56, 0.74), 1.52, 0.40, 0.72, 0.34),
-        TreeKind::MeadowAsh => ((1.06, 1.60), (0.52, 0.68), 1.52, 0.46, 0.64, 0.38),
-        TreeKind::SilverBirch => ((0.78, 1.24), (0.56, 0.74), 1.32, 0.48, 0.58, 0.36),
-        TreeKind::Poplar => ((0.68, 1.04), (1.02, 1.36), 1.12, 0.38, 0.76, 0.22),
-        TreeKind::OrchardApple => ((0.76, 1.18), (0.54, 0.72), 1.12, 0.40, 0.72, 0.38),
-        TreeKind::Willow => ((1.08, 1.62), (0.48, 0.66), 1.52, 0.44, 0.64, 0.38),
-    };
-    let underside_squash = if kind == TreeKind::ScotsPine { 0.62_f32 } else { 0.86_f32 };
-
-    let s_pad = size.powf(0.85).clamp(0.45, 1.65);
-    let min_space = (pad_spacing * s_pad).max(0.55);
-    let inv_space = 1.0 / min_space;
-    let mut pad_grid: FastMap<IVec3, Vec<Vec3>> = FastMap::default();
-    let mut pad_idx = 0u32;
-
-    // Collect terminal twigs, preferring outer shell twigs so inner boughs stay dramatic and readable!
-    let mut anchors: Vec<usize> = (0..nodes.len())
-        .filter(|&i| !nodes[i].clear_trunk && !nodes[i].weeping && nodes[i].parent.is_some() && sk.tipdist[i] <= 1)
-        .collect();
-    // Sort outer-first so outer rim clouds win spacing slots and form crisp sculpted crowns
-    anchors.sort_by(|&a, &b| {
-        let da = sk.env.inside(nodes[a].pos).unwrap_or(1.0);
-        let db = sk.env.inside(nodes[b].pos).unwrap_or(1.0);
-        db.total_cmp(&da)
-    });
-
-    for &i in &anchors {
-        let pos = nodes[i].pos;
-        let rho = sk.env.inside(pos).unwrap_or(1.0);
-        // Carve out the cathedral under-canopy: skip deep core pads so primary boughs arch visibly overhead!
-        if rho < min_rho {
-            continue;
-        }
-        let horiz_frac = pos.xz().distance(at) / sk.env.radius.max(1.0);
-        if kind != TreeKind::Poplar && pos.y < sk.env.centre.y - sk.env.half_h * 0.24 && horiz_frac < 0.46 {
-            continue;
-        }
-        // Spatial thinning so bough clouds stay sculpted with natural sky pockets between major limbs
-        let gc = (pos * inv_space).floor().as_ivec3();
-        let mut too_close = false;
-        'cell: for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(list) = pad_grid.get(&(gc + IVec3::new(dx, dy, dz))) {
-                        for &other in list {
-                            if other.distance_squared(pos) < min_space * min_space {
-                                too_close = true;
-                                break 'cell;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if too_close {
-            continue;
-        }
-        pad_grid.entry(gc).or_default().push(pos);
-        pad_idx += 1;
-
-        let rx = rng.range(pad_rx_rng.0, pad_rx_rng.1) * s_pad * (0.86 + 0.24 * rho);
-        let rz = rx * rng.range(0.82, 1.20);
-        let ry = rx * rng.range(pad_ry_ratio.0, pad_ry_ratio.1);
-        // Slightly lift pad center above twig so sturdy boughs visibly cradle the foliage from underneath
-        let center = pos + Vec3::Y * (ry * 0.38);
-        let pad_seed = pcg(seed ^ pad_idx.wrapping_mul(2_654_435_761));
-        // Cohesive painterly per-cloud value & warmth shift
-        let pad_tint = Vec3::new(
-            rng.range(0.92, 1.10),
-            rng.range(0.94, 1.08),
-            rng.range(0.90, 1.10),
-        );
-
-        // Main dome + two overlapping secondary tuft lobes fuse into an organic billowing bough cloud.
-        // Iterating each lobe with its own tight AABB and skipping noise outside the surface shell is ~25x faster!
-        let a1 = rng.range(0.0, std::f32::consts::TAU);
-        let a2 = a1 + rng.range(1.75, 3.85);
-        let c1 = center + Vec3::new(a1.cos() * rx * 0.48, ry * rng.range(0.06, 0.30), a1.sin() * rz * 0.48);
-        let c2 = center + Vec3::new(a2.cos() * rx * 0.44, ry * rng.range(-0.08, 0.20), a2.sin() * rz * 0.44);
-        let s1 = rng.range(0.56, 0.72);
-        let s2 = rng.range(0.50, 0.66);
-
-        let lobes = [(center, 1.0_f32), (c1, s1), (c2, s2)];
-        let d_hi = (1.0 + ruffle_amp).min(1.24);
-        let d_hi2 = d_hi * d_hi;
-        let d_lo = (1.0 - ruffle_amp).max(0.0).min(shell_keep);
-        let d_lo2 = d_lo * d_lo;
-
-        for &(lobe_c, scale) in &lobes {
-            let lrx = rx * scale;
-            let lry = ry * scale;
-            let lrz = rz * scale;
-            let inv_rx = 1.0 / lrx.max(0.12);
-            let inv_rz = 1.0 / lrz.max(0.12);
-            let inv_ry_up = 1.0 / lry.max(0.12);
-            let inv_ry_dn = 1.0 / (lry * underside_squash).max(0.12);
-
-            let v0 = Vec3::new(lobe_c.x - lrx * d_hi, lobe_c.y - lry * underside_squash * d_hi, lobe_c.z - lrz * d_hi);
-            let v1 = Vec3::new(lobe_c.x + lrx * d_hi, lobe_c.y + lry * d_hi, lobe_c.z + lrz * d_hi);
-            let iv0 = (v0 * VOX_PER_M).floor().as_ivec3();
-            let iv1 = (v1 * VOX_PER_M).ceil().as_ivec3();
-
-            for vy in iv0.y..=iv1.y {
-                let wy = (vy as f32 + 0.5) * VOX;
-                let dy_rel = wy - lobe_c.y;
-                let qy = dy_rel * if dy_rel < 0.0 { inv_ry_dn } else { inv_ry_up };
-                let qy2 = qy * qy;
-                if qy2 > d_hi2 {
-                    continue;
-                }
-                let pad_y = ((wy - center.y) / ry.max(0.14)).clamp(-1.0, 1.0);
-                for vz in iv0.z..=iv1.z {
-                    let wz = (vz as f32 + 0.5) * VOX;
-                    let qz = (wz - lobe_c.z) * inv_rz;
-                    let qyz2 = qy2 + qz * qz;
-                    if qyz2 > d_hi2 {
-                        continue;
-                    }
-                    for vx in iv0.x..=iv1.x {
-                        let wx = (vx as f32 + 0.5) * VOX;
-                        let qx = (wx - lobe_c.x) * inv_rx;
-                        let d2 = qyz2 + qx * qx;
-                        if d2 > d_hi2 {
-                            continue;
-                        }
-                        let v = IVec3::new(vx, vy, vz);
-                        if wood.contains_key(&v) {
-                            continue;
-                        }
-                        if d2 > d_lo2 {
-                            let d = d2.sqrt();
-                            let wp = Vec3::new(wx, wy, wz);
-                            // Multi-octave 3D organic billow ruffle only in the outer surface shell
-                            let n1 = vnoise3_tree(wp * 1.45, pad_seed);
-                            let n2 = vnoise3_tree(wp * 3.80, pad_seed.wrapping_add(17));
-                            let ruffle = ruffle_amp * (0.64 * n1 + 0.36 * n2);
-                            if d > 1.0 + ruffle {
-                                continue;
-                            }
-                            if d > shell_keep {
-                                let tuft = vnoise3_tree(wp * 5.6, pad_seed ^ 0x99) * 0.5 + 0.5;
-                                let edge_t = ((d - shell_keep) / (1.0 + ruffle - shell_keep).max(0.05)).clamp(0.0, 1.0);
-                                if tuft < edge_t * 0.62 {
-                                    continue;
-                                }
-                            }
-                        }
-                        leaves
-                            .entry(v)
-                            .and_modify(|cur| {
-                                if pad_y > cur.pad_y {
-                                    cur.pad_y = pad_y;
-                                    cur.tint = pad_tint;
-                                }
-                            })
-                            .or_insert(LeafCell {
-                                tint: pad_tint,
-                                pad_y,
-                                weeping: false,
-                            });
-                        crown_reach = crown_reach.max(Vec2::new(wx, wz).distance(at));
-                    }
-                }
+    let mut crown = Foliage::default();
+    match kind {
+        TreeKind::ScotsPine => crown.skirts(&sk, size, seed),
+        _ => {
+            crown.clumps(&sk, kind, at, size, seed, &mut rng);
+            if kind == TreeKind::Willow {
+                crown.curtains(&sk, size, seed);
             }
         }
     }
+    let wood_blocks: FastSet<IVec3> = wood.keys().map(|v| v.div_euclid(IVec3::splat(LEAF_BLOCK))).collect();
+    crown.drop_floating(&wood_blocks);
 
     // -----------------------------------------------------------------------
-    // 2b. Weeping waterfall curtains (River Willow & delicate Silver Birch tips)
-    // -----------------------------------------------------------------------
-    if spec.weeping_len > 0.05 {
-        for (idx, n) in nodes.iter().enumerate() {
-            if !n.weeping {
-                continue;
-            }
-            let Some(p_idx) = n.parent else { continue };
-            let a = nodes[p_idx].pos;
-            let b = n.pos;
-            let is_tip = n.kids.is_empty();
-            let strand_seed = pcg(seed ^ (idx as u32).wrapping_mul(7919));
-            let strand_tint = Vec3::new(
-                0.92 + 0.16 * hash3_tree(IVec3::new(idx as i32, 1, 0), seed),
-                0.94 + 0.14 * hash3_tree(IVec3::new(idx as i32, 2, 0), seed),
-                0.90 + 0.16 * hash3_tree(IVec3::new(idx as i32, 3, 0), seed),
-            );
-            // Step densely along each hanging curtain segment
-            let seg_len = a.distance(b).max(0.05);
-            let steps = ((seg_len / (VOX * 0.7)).ceil() as usize).max(2);
-            let thick = if kind == TreeKind::Willow {
-                if is_tip { 0.10 } else { 0.22 * size.clamp(0.6, 1.3) }
-            } else {
-                0.10
-            };
-            for s in 0..=steps {
-                let t = s as f32 / steps as f32;
-                let p = a.lerp(b, t);
-                let vc = (p * VOX_PER_M).floor().as_ivec3();
-                let rad_vox = (thick * VOX_PER_M).ceil() as i32;
-                for dy in -rad_vox..=rad_vox {
-                    for dz in -rad_vox..=rad_vox {
-                        for dx in -rad_vox..=rad_vox {
-                            let v = vc + IVec3::new(dx, dy, dz);
-                            if wood.contains_key(&v) {
-                                continue;
-                            }
-                            let wp = (v.as_vec3() + Vec3::splat(0.5)) * VOX;
-                            if wp.distance_squared(p) > (thick + VOX * 0.45).powi(2) {
-                                continue;
-                            }
-                            if (dx != 0 || dz != 0) && hash3_tree(v, strand_seed) > 0.62 {
-                                continue;
-                            }
-                            leaves.entry(v).or_insert(LeafCell {
-                                tint: strand_tint,
-                                pad_y: 0.15 - 0.55 * t,
-                                weeping: true,
-                            });
-                            crown_reach = crown_reach.max(wp.xz().distance(at));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Build a compact 3D occupancy bitset over the tree's bounding box so pruning
-    // and the 14 AO probes per leaf voxel are O(1) L1/L2 bit-checks instead of HashMap lookups.
-    let mut bb_min = IVec3::splat(i32::MAX);
-    let mut bb_max = IVec3::splat(i32::MIN);
-    for &v in wood.keys().chain(leaves.keys()) {
-        bb_min = bb_min.min(v);
-        bb_max = bb_max.max(v);
-    }
-    let dims = if bb_min.x <= bb_max.x {
-        (bb_max - bb_min + IVec3::ONE).as_uvec3()
-    } else {
-        UVec3::ONE
-    };
-    let dx_len = dims.x as usize;
-    let dz_len = dims.z as usize;
-    let dy_len = dims.y as usize;
-    let total_bits = dx_len * dz_len * dy_len;
-    let mut occ_bits = vec![0u64; (total_bits + 63) >> 6];
-    let bit_idx = |v: IVec3| -> Option<usize> {
-        let r = v - bb_min;
-        if r.x < 0 || r.y < 0 || r.z < 0 {
-            return None;
-        }
-        let (rx, ry, rz) = (r.x as usize, r.y as usize, r.z as usize);
-        if rx >= dx_len || ry >= dy_len || rz >= dz_len {
-            return None;
-        }
-        Some((ry * dz_len + rz) * dx_len + rx)
-    };
-    for &v in wood.keys().chain(leaves.keys()) {
-        if let Some(i) = bit_idx(v) {
-            occ_bits[i >> 6] |= 1u64 << (i & 63);
-        }
-    }
-    let is_occ = |bits: &[u64], v: IVec3| -> bool {
-        if let Some(i) = bit_idx(v) {
-            (bits[i >> 6] & (1u64 << (i & 63))) != 0
-        } else {
-            false
-        }
-    };
-
-    // -----------------------------------------------------------------------
-    // 3. Morphological cleanup: prune isolated floating 1-voxel leaf confetti
-    // -----------------------------------------------------------------------
-    const DIRS6: [IVec3; 6] = [
-        IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z,
-    ];
-    let to_prune: Vec<IVec3> = leaves
-        .iter()
-        .filter_map(|(&v, cell)| {
-            if cell.weeping {
-                // Keep slender weeping tips connected by any 26-neighbor
-                let mut has_nb = false;
-                'nb26: for dz in -1..=1 {
-                    for dy in -1..=1 {
-                        for dx in -1..=1 {
-                            if dx == 0 && dy == 0 && dz == 0 {
-                                continue;
-                            }
-                            if is_occ(&occ_bits, v + IVec3::new(dx, dy, dz)) {
-                                has_nb = true;
-                                break 'nb26;
-                            }
-                        }
-                    }
-                }
-                (!has_nb).then_some(v)
-            } else {
-                // Regular foliage pads: prune voxels with 0 face-neighbors
-                let has_nb = DIRS6.iter().any(|&d| is_occ(&occ_bits, v + d));
-                (!has_nb).then_some(v)
-            }
-        })
-        .collect();
-    for v in to_prune {
-        leaves.remove(&v);
-        if let Some(i) = bit_idx(v) {
-            occ_bits[i >> 6] &= !(1u64 << (i & 63));
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 4. Baked 3D Voxel Crown AO + Directional Sunlit Rim Shading
+    // 3. Colour: bright, sunlit tops and rims over a deeper but still green inside
     // -----------------------------------------------------------------------
     let sun_dir = Vec3::new(0.55, 0.78, 0.30).normalize();
-    let sun_steps: [IVec3; 5] = [
-        (sun_dir * 2.0).round().as_ivec3(),
-        (sun_dir * 5.5).round().as_ivec3(),
-        (sun_dir * 10.5).round().as_ivec3(),
-        (sun_dir * 17.0).round().as_ivec3(),
-        (sun_dir * 25.0).round().as_ivec3(),
-    ];
     let top_y = sk.env.centre.y + sk.env.half_h;
-    let mut voxels: Vec<(IVec3, Mat, Vec3)> = Vec::with_capacity(wood.len() + leaves.len());
-
+    let full = |b: IVec3| crown.blocks.contains_key(&b);
+    let mut voxels: Vec<(IVec3, Mat, Vec3)> = Vec::with_capacity(wood.len() + crown.blocks.len() * 8);
     for (v, col) in &wood {
         voxels.push((*v, bark_mat, *col));
     }
-
-    for (&v, cell) in &leaves {
-        let wp = (v.as_vec3() + Vec3::splat(0.5)) * VOX;
-        let out_n = sk.env.normal(wp);
-
-        // Probe sky (+Y), sunward, and outward occlusion across the monumental crown
-        let mut sky_hits = 0.0_f32;
-        for step_k in [2, 5, 10, 16, 24] {
-            if is_occ(&occ_bits, v + IVec3::new(0, step_k, 0)) {
-                sky_hits += 1.0;
-            }
-        }
-        let mut sun_hits = 0.0_f32;
-        for &off in &sun_steps {
-            if is_occ(&occ_bits, v + off) {
-                sun_hits += 1.0;
-            }
-        }
-        let mut out_hits = 0.0_f32;
-        for step_k in [2.0_f32, 6.0, 12.0] {
-            let q = v + (out_n * step_k).round().as_ivec3();
-            if is_occ(&occ_bits, q) {
-                out_hits += 1.0;
-            }
-        }
-
-        let top_exposed = !is_occ(&occ_bits, v + IVec3::Y);
-        let sky_open = 1.0 - sky_hits * 0.20;
-        let sun_open = 1.0 - sun_hits * 0.20;
-        let out_open = 1.0 - out_hits * 0.333;
-
+    // A handful of tones per tree, deep to sunlit, each in the middle of one of the
+    // mesher's 16-step colour bands, so that rounding can't turn a dark green brown.
+    const TONES: usize = 9;
+    let ramp: [Vec3; TONES] = std::array::from_fn(|i| {
+        let t = i as f32 / (TONES - 1) as f32;
+        let deep = spec.leaf_shade.lerp(spec.leaf_mid, 0.40);
+        let c = if t < 0.5 { deep.lerp(spec.leaf_mid, t * 2.0) } else { spec.leaf_mid.lerp(spec.leaf_light, t * 2.0 - 1.0) };
+        let band = |x: f32| (((x * 1.25).min(0.96).powf(1.0 / 2.2) * 16.0).floor() * 16.0 + 8.0) / 255.0;
+        // sunlit leaves stay a clear green rather than olive
+        let red = if kind == TreeKind::OrchardApple { 1.0 } else { 1.0 - 0.28 * t };
+        srgb(band(c.x * red), band(c.y), band(c.z))
+    });
+    let mut reach = 0.0_f32;
+    for (&b, leaf) in &crown.blocks {
+        let wp = leaf_block_middle(b);
+        reach = reach.max(wp.xz().distance(at));
+        let open = |dir: Vec3, steps: [f32; 4]| {
+            1.0 - 0.25 * steps.iter().filter(|&&k| full(b + (dir * k).round().as_ivec3())).count() as f32
+        };
+        let sky = open(Vec3::Y, [1.0, 2.0, 4.0, 8.0]);
+        let sun = open(sun_dir, [1.6, 3.0, 6.0, 11.0]);
+        let out = open(sk.env.normal(wp), [1.6, 3.0, 5.0, 8.0]);
         let up = ((wp.y - sk.gy) / (top_y - sk.gy).max(1.0)).clamp(0.0, 1.0);
-        let pad_lift = (cell.pad_y * 0.5 + 0.5).clamp(0.0, 1.0);
-
-        // Rich painterly volumetric ramp: deep cool under-bough shade -> lush forest mid -> glowing sunlit crown rim
-        let open = (0.42 * sky_open + 0.30 * out_open + 0.28 * pad_lift).clamp(0.0, 1.0);
-        let lit_amt = (0.46 * sun_open + 0.28 * up.powf(1.20) + 0.26 * if top_exposed { 1.0 } else { 0.18 }).clamp(0.0, 1.0);
-
-        let mid_to_light = spec.leaf_mid.lerp(spec.leaf_light, lit_amt.powf(1.28)) * cell.tint;
-        let mut col = spec.leaf_shade.lerp(mid_to_light, open.powf(0.82));
-
-        // Subtle cool emerald-teal shadow shift underneath, warm golden sunlit lift on exposed upper crests
-        if open < 0.38 {
-            col *= Vec3::new(0.82, 0.94, 1.10);
-        } else if top_exposed && sun_open > 0.72 {
-            col *= Vec3::new(1.10, 1.06, 0.90);
-        }
-
-        // Gentle clustered painterly brushwork (2-voxel dabs so leaves read softly & greedy-merge cleanly)
-        let h = hash3_tree(v.div_euclid(IVec3::splat(2)), seed ^ 0x4242);
-        col *= 0.94 + 0.12 * h;
-
-        // Orchard apple: delicate sunlit cream-white blossom flecks on outer tips
-        if kind == TreeKind::OrchardApple && top_exposed && sun_open > 0.72 && hash3_tree(v, seed ^ 0x7777) > 0.86 {
+        let shown = (0.36 * sky + 0.28 * out + 0.36 * leaf.rise).clamp(0.0, 1.0);
+        let lit = (0.45 * sun + 0.25 * up + 0.30 * sky * leaf.rise).clamp(0.0, 1.0);
+        // each block its own shade, as on the bushes
+        let tone = 0.18 + 0.38 * shown + 0.40 * lit * lit + leaf.tone + 0.12 * (hash3_tree(b, seed ^ 0x4242) - 0.5);
+        let mut col = ramp[((tone * TONES as f32) as usize).min(TONES - 1)];
+        if kind == TreeKind::OrchardApple && sky > 0.9 && hash3_tree(b, seed ^ 0x7777) > 0.80 {
             col = col.lerp(srgb(1.0, 0.95, 0.96), 0.75);
         }
-
-        voxels.push((v, Mat::Leaf, col));
+        for k in 0..LEAF_BLOCK.pow(3) {
+            let v = b * LEAF_BLOCK + IVec3::new(k % LEAF_BLOCK, k / LEAF_BLOCK % LEAF_BLOCK, k / (LEAF_BLOCK * LEAF_BLOCK));
+            if !wood.contains_key(&v) {
+                voxels.push((v, Mat::Leaf, col));
+            }
+        }
     }
 
-    let crown = crown_reach.max(spec.crown_radius * size * 0.65);
+    let crown = reach.max(spec.crown_radius * size * 0.65);
     (Tree { at, trunk: sk.trunk_collision, crown }, VoxelTree { voxels })
+}
+
+/// Leaf blocks are this many voxels wide.
+const LEAF_BLOCK: i32 = 2;
+const LEAF_SIZE: f32 = LEAF_BLOCK as f32 * VOX;
+
+fn leaf_block_middle(b: IVec3) -> Vec3 {
+    (b.as_vec3() + Vec3::splat(0.5)) * LEAF_SIZE
+}
+
+struct Leaf {
+    /// lighter or darker than its neighbours
+    tone: f32,
+    /// how near the lit top (or rim) of its clump, 0..1
+    rise: f32,
+}
+
+#[derive(Default)]
+struct Foliage {
+    blocks: FastMap<IVec3, Leaf>,
+}
+
+impl Foliage {
+    /// Rounded, overlapping clumps on the ends of the boughs, large toward the middle of
+    /// the crown and smaller at its rim, round a full heart that hides no lower limbs.
+    fn clumps(&mut self, sk: &Skeleton, kind: TreeKind, at: Vec2, size: f32, seed: u32, rng: &mut Rng) {
+        let env = &sk.env;
+        // clump radius as a share of the crown's, its height as a share of its width
+        let (share, tall) = match kind {
+            TreeKind::Poplar => ((0.34, 0.48), (1.1, 1.5)),
+            TreeKind::SilverBirch => ((0.22, 0.34), (0.70, 0.95)),
+            TreeKind::OrchardApple => ((0.24, 0.36), (0.62, 0.82)),
+            TreeKind::PastureOak | TreeKind::Beech => ((0.20, 0.30), (0.58, 0.78)),
+            _ => ((0.21, 0.32), (0.62, 0.84)),
+        };
+        let space = env.radius * (share.0 + share.1) * 0.5 * 0.86;
+        let mut anchors: Vec<(Vec3, f32)> = (0..sk.nodes.len())
+            .filter(|&i| !sk.nodes[i].clear_trunk && !sk.nodes[i].weeping && sk.nodes[i].parent.is_some() && sk.tipdist[i] <= 1)
+            .map(|i| (sk.nodes[i].pos, env.inside(sk.nodes[i].pos).unwrap_or(1.0)))
+            .collect();
+        anchors.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let heart = Vec3::new(0.56, 0.52, 0.56) * Vec3::new(env.radius, env.half_h, env.radius);
+        if kind != TreeKind::SilverBirch {
+            self.clump(env.centre + Vec3::Y * (env.half_h * 0.16), heart, 0.0, seed);
+        }
+        let mut set: Vec<Vec3> = Vec::new();
+        for (pos, rho) in anchors {
+            // leave the room under the crown open, so the limbs show from below
+            if kind == TreeKind::Willow {
+                // only a dome of leaves on top: the curtains hang from it
+                let out = pos.xz().distance(env.centre.xz()) / env.radius;
+                let dome = (pos.y - env.centre.y) / env.half_h - 0.85 + 1.15 * out * out;
+                if out > 0.84 || !(-0.55..0.0).contains(&dome) {
+                    continue;
+                }
+            }
+            let low = pos.y < env.centre.y - env.half_h * 0.30 && pos.xz().distance(at) < env.radius * 0.45;
+            if (low && kind != TreeKind::Poplar) || set.iter().any(|o| o.distance_squared(pos) < space * space) {
+                continue;
+            }
+            set.push(pos);
+            let r = env.radius * rng.range(share.0, share.1) * (1.22 - 0.30 * rho.min(1.0));
+            let radii = Vec3::new(r, r * rng.range(tall.0, tall.1), r * rng.range(0.86, 1.16)).max(Vec3::splat(0.45 * size.sqrt()));
+            let tone = rng.range(-0.08, 0.08);
+            self.clump(pos + Vec3::Y * (radii.y * 0.25), radii, tone, pcg(seed ^ (set.len() as u32).wrapping_mul(2_654_435_761)));
+        }
+    }
+
+    /// One clump: a dome, flatter beneath, with an uneven skin.
+    fn clump(&mut self, c: Vec3, r: Vec3, tone: f32, seed: u32) {
+        let far = r * 1.3;
+        let lo = ((c - far) / LEAF_SIZE).floor().as_ivec3();
+        let hi = ((c + far) / LEAF_SIZE).ceil().as_ivec3();
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    let b = IVec3::new(x, y, z);
+                    let p = leaf_block_middle(b);
+                    let mut q = (p - c) / r;
+                    if q.y < 0.0 {
+                        q.y /= 0.72;
+                    }
+                    let d2 = q.length_squared();
+                    if d2 > 1.69 {
+                        continue;
+                    }
+                    if d2 > 0.45 {
+                        let skin = 1.0 + 0.22 * vnoise3_tree(p * 0.85, seed) + 0.12 * vnoise3_tree(p * 2.1, seed ^ 17);
+                        let d = d2.sqrt();
+                        if d > skin || (d > skin - 0.13 && hash3_tree(b, seed ^ 0x99) < 0.22) {
+                            continue;
+                        }
+                    }
+                    self.put(b, Leaf { tone, rise: (0.5 + 0.55 * q.y).clamp(0.0, 1.0) });
+                }
+            }
+        }
+    }
+
+    fn put(&mut self, b: IVec3, leaf: Leaf) {
+        let cur = self.blocks.entry(b).or_insert(Leaf { tone: leaf.tone, rise: leaf.rise });
+        if leaf.rise > cur.rise {
+            *cur = leaf;
+        }
+    }
+
+    /// A conifer: tier upon tier of drooping skirts round one straight mast, each widest
+    /// at its hem, narrowing to a point.
+    fn skirts(&mut self, sk: &Skeleton, size: f32, seed: u32) {
+        let foot = sk.gy + sk.height * sk.spec.floor_frac;
+        let tip = sk.gy + sk.height * 1.03;
+        let radius = sk.spec.crown_radius * size;
+        let tiers = (sk.height * 0.42).round().clamp(5.0, 13.0);
+        // the mast, from the ground up
+        let mast: Vec<Vec3> = std::iter::successors(Some(sk.stem_roots[0].0), |&i| {
+            sk.nodes[i].kids.first().copied().filter(|&k| k == i + 1)
+        })
+        .map(|i| sk.nodes[i].pos)
+        .collect();
+        let axis = |y: f32| {
+            let k = mast.partition_point(|p| p.y < y).clamp(1, mast.len() - 1);
+            let (a, b) = (mast[k - 1], mast[k]);
+            a.lerp(b, ((y - a.y) / (b.y - a.y).max(1e-3)).clamp(0.0, 1.0)).xz()
+        };
+        const DROOP: f32 = 0.30;
+        let lo = ((foot - radius * DROOP * 1.3) / LEAF_SIZE).floor() as i32;
+        for y in lo..=(tip / LEAF_SIZE).ceil() as i32 {
+            let c = axis((y as f32 + 0.5) * LEAF_SIZE);
+            let lo = ((c - radius * 1.4) / LEAF_SIZE).floor().as_ivec2();
+            let hi = ((c + radius * 1.4) / LEAF_SIZE).ceil().as_ivec2();
+            for z in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let b = IVec3::new(x, y, z);
+                    let p = leaf_block_middle(b);
+                    let off = p.xz() - c;
+                    let r = off.length();
+                    let turn = off / r.max(0.05);
+                    // boughs hang, so a point further out belongs to a higher tier
+                    let u = (p.y + DROOP * r - foot) / (tip - foot);
+                    if !(0.0..1.0).contains(&u) {
+                        continue;
+                    }
+                    let tier = (u * tiers).floor();
+                    let within = u * tiers - tier;
+                    let sway = vnoise3_tree(Vec3::new(turn.x * 1.7, tier * 3.1, turn.y * 1.7), seed);
+                    let limit = (radius * (1.0 - u).powf(0.92) + 0.20) * (1.16 - 0.56 * within) * (1.0 + 0.24 * sway);
+                    if r > limit || (r > limit - LEAF_SIZE * 1.2 && r > 0.4 && hash3_tree(b, seed ^ 0x99) < 0.20) {
+                        continue;
+                    }
+                    let tone = 0.10 * (hash3_tree(IVec3::new(tier as i32, 0, 0), seed) - 0.5);
+                    self.put(b, Leaf { tone, rise: (1.5 * r / limit.max(0.3) - 0.5).clamp(0.0, 1.0) });
+                }
+            }
+        }
+    }
+
+    /// A willow's curtains: strands of uneven length hanging from the underside of the
+    /// crown, thick round the rim and parted here and there.
+    fn curtains(&mut self, sk: &Skeleton, size: f32, seed: u32) {
+        let mut under: FastMap<IVec2, (i32, f32)> = FastMap::default();
+        for (b, leaf) in &self.blocks {
+            let e = under.entry(IVec2::new(b.x, b.z)).or_insert((b.y, leaf.tone));
+            if b.y < e.0 {
+                *e = (b.y, leaf.tone);
+            }
+        }
+        let ground = sk.gy + 0.9 * size;
+        for (c, (y, tone)) in under {
+            let p = leaf_block_middle(IVec3::new(c.x, y, c.y));
+            let out = p.xz().distance(sk.env.centre.xz()) / sk.env.radius;
+            // strands hang in bunches three blocks wide
+            let bunch = IVec3::new(c.x.div_euclid(3), 0, c.y.div_euclid(3));
+            let thick = if out > 0.66 { 0.66 } else { 0.10 };
+            if hash3_tree(bunch, seed ^ 0x31) > thick || hash3_tree(IVec3::new(c.x, 1, c.y), seed) < 0.18 {
+                continue;
+            }
+            let long = 0.30 + 0.70 * hash3_tree(bunch, seed ^ 0x57) - 0.16 * hash3_tree(IVec3::new(c.x, 2, c.y), seed);
+            let end = ((p.y - (p.y - ground).max(0.0) * long) / LEAF_SIZE).floor() as i32;
+            for k in end..y {
+                let rise = 0.30 + 0.45 * (k - end) as f32 / (y - end) as f32;
+                self.put(IVec3::new(c.x, k, c.y), Leaf { tone, rise });
+            }
+        }
+    }
+
+    /// Leaves must hang on to the tree: drop every bit of crown that no path of touching
+    /// blocks joins to the wood.
+    fn drop_floating(&mut self, wood: &FastSet<IVec3>) {
+        const SIDES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+        let mut held: FastSet<IVec3> = FastSet::default();
+        let mut edge: Vec<IVec3> = self
+            .blocks
+            .keys()
+            .copied()
+            .filter(|&b| wood.contains(&b) || SIDES.iter().any(|&d| wood.contains(&(b + d))))
+            .collect();
+        held.extend(edge.iter().copied());
+        while let Some(b) = edge.pop() {
+            for d in SIDES {
+                if self.blocks.contains_key(&(b + d)) && held.insert(b + d) {
+                    edge.push(b + d);
+                }
+            }
+        }
+        self.blocks.retain(|b, _| held.contains(b));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

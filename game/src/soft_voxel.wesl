@@ -100,6 +100,9 @@ fn vertex(in: Vertex) -> VertexOutput {
 // How dark a full shadow gets: a little of the sun always scatters in, so a
 // shadow stays in the colour of the thing it falls on.
 const SHADOW_FILL: f32 = 0.22;
+// By moonlight shadows are paler and their edges this many times wider.
+const NIGHT_FILL: f32 = 0.45;
+const NIGHT_EDGE: f32 = 1.4;
 // Shadow edge half-widths in metres: right at the foot of a thing, and at most.
 const EDGE_NEAR: f32 = 0.22;
 const EDGE_FAR: f32 = 2.20;
@@ -120,6 +123,10 @@ fn disc(i: i32, n: i32, spin: f32) -> vec2<f32> {
 // Light reaching `p` as shadow cascade `c` sees it, 0..1. Samples lie in the plane of
 // the surface, rising slightly outward, so wide edges don't make it shade itself.
 fn cascade_sun(c: u32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
+    let wide = mix(1.0, NIGHT_EDGE, soft.warm_fill.w);
+    let edge_near = EDGE_NEAR * wide;
+    let edge_far = EDGE_FAR * mix(1.0, wide, 0.5);
+    let edge_spread = EDGE_SPREAD * wide;
     let light = &view_bindings::lights.directional_lights[0];
     let l = (*light).direction_to_light.xyz;
     let layer = i32((*light).depth_texture_base_index + c);
@@ -138,7 +145,7 @@ fn cascade_sun(c: u32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
     var gap = 0.0;
     var hits = 0.0;
     for (var i = 0; i < SEARCH; i += 1) {
-        let o = disc(i, SEARCH, spin) * EDGE_FAR;
+        let o = disc(i, SEARCH, spin) * edge_far;
         let q = world_to_directional_light_local(0u, c, vec4<f32>(at + tx * o.x + ty * o.y + n * (length(o) * 0.06), 1.0));
         if q.w > 0.0 {
             let d = textureLoad(view_bindings::directional_shadow_textures, vec2<i32>(q.xy * size), layer, 0);
@@ -146,7 +153,7 @@ fn cascade_sun(c: u32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
                 // a caster only counts if its own edge would reach this far, and the
                 // little steps between blocks of ground don't count at all
                 let far = (d - q.z) / per_m;
-                let w = smoothstep(0.03, 0.10, far) * smoothstep(0.6, 1.2, (EDGE_NEAR + far * EDGE_SPREAD + texel) / max(length(o), 0.01));
+                let w = smoothstep(0.03, 0.10, far) * smoothstep(0.6, 1.2, (edge_near + far * edge_spread + texel) / max(length(o), 0.01));
                 gap += far * w;
                 hits += w;
             }
@@ -155,7 +162,7 @@ fn cascade_sun(c: u32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
     if hits < 0.01 {
         return 1.0;
     }
-    let edge = clamp(EDGE_NEAR + gap / max(hits, 0.01) * EDGE_SPREAD, max(EDGE_NEAR, texel * 1.5), EDGE_FAR);
+    let edge = clamp(edge_near + gap / max(hits, 0.01) * edge_spread, max(edge_near, texel * 1.5), edge_far);
 
     var sum = 0.0;
     var count = 0;
@@ -198,7 +205,7 @@ fn soft_sun(p: vec3<f32>, n: vec3<f32>, frag: vec2<f32>) -> f32 {
     // shadows fade out before the last cascade ends
     let last = (*light).cascades[(*light).num_cascades - 1u].far_bound;
     lit = mix(lit, 1.0, smoothstep(last * 0.75, last * 0.98, -view_z));
-    return mix(SHADOW_FILL, 1.0, smoothstep(0.0, 1.0, lit));
+    return mix(mix(SHADOW_FILL, NIGHT_FILL, soft.warm_fill.w), 1.0, smoothstep(0.0, 1.0, lit));
 }
 
 @fragment

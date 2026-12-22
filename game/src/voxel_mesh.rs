@@ -1173,7 +1173,7 @@ fn mesh_chunk_lod0(
 /// Where the top of a column is still the land as generated, it is drawn as a flat
 /// square-edged block, but not on the rigid voxel lattice: neighbouring columns join
 /// into blocks of mixed sizes, each sitting at the true height of the land there, give
-/// or take a quarter voxel. Slopes then fall in many small uneven steps instead of
+/// or take: always a whole number of voxels. Slopes then fall in ragged steps instead of
 /// long whole-voxel terraces. Columns that were dug, built on or stamped over are not
 /// `soft` and keep their exact voxel shape, and so do the columns right beside them.
 /// Every rule depends only on world position, so neighbouring chunks agree.
@@ -1313,10 +1313,9 @@ impl GroundSkin {
         terrain::pcg(terrain::pcg(a as u32 ^ salt) ^ (b as u32).wrapping_mul(0x85eb_ca6b)) >> 8
     }
 
-    /// Chunk-local height of a column's block: the land's own, to a quarter voxel, and
-    /// here and there a quarter up or down.
+    /// Chunk-local height of a column's block: the land's own, to a whole voxel. Some
+    /// blocks round up or down a little early, so that the edge of a step wanders.
     fn block_y(&self, x: i32, z: i32) -> f32 {
-        const STEP: f32 = 0.25 * VOX;
         let (x0, z0, w, d) = self.block(x, z);
         let mut sum = 0.0;
         for cz in z0..z0 + d {
@@ -1326,11 +1325,11 @@ impl GroundSkin {
         }
         let y = sum / (w * d) as f32 + 0.5 * VOX;
         let nudge = match Self::roll(x0 + self.origin.x, z0 + self.origin.z, 0x91c7) % 8 {
-            0 | 1 => -1.0,
-            2 | 3 => 1.0,
+            0 | 1 => -0.2,
+            2 | 3 => 0.2,
             _ => 0.0,
         };
-        ((y / STEP).round() + nudge) * STEP - self.y0
+        (y / VOX + nudge).round() * VOX - self.y0
     }
 
     /// One colour for the whole block, drawn a little toward that of the land around it.
@@ -1464,8 +1463,7 @@ impl GroundSkin {
     }
 }
 
-/// The small cubes that grass and flowers are built of: a quarter voxel, the same step
-/// the ground's blocks rise and fall by. Every plant keeps to the `4 x 4` bits of its
+/// The small cubes that grass and flowers are built of: a quarter voxel. Every plant keeps to the `4 x 4` bits of its
 /// own column, so neighbours never share a face.
 const BIT: f32 = 0.25 * VOX;
 
@@ -2462,12 +2460,13 @@ mod tests {
                 assert!(quad.iter().all(|p| p.y == quad[0].y), "lod {lod}: block tops are flat");
                 let mid = quad.iter().sum::<Vec3>() / 4.0;
                 let want = terrain::height(Vec2::new(mid.x, mid.z)) + 0.5 * VOX;
-                assert!((mid.y - want).abs() < 0.6 * VOX, "lod {lod}: block at {mid} should be near {want}");
+                assert!((mid.y - want).abs() < 0.75 * VOX, "lod {lod}: block at {mid} should be near {want}");
             }
-            let mut levels: Vec<i32> = tops.iter().map(|p| (p.y / VOX * 4.0).round() as i32).collect();
+            assert!(tops.iter().all(|p| (p.y / VOX - (p.y / VOX).round()).abs() < 1e-3), "lod {lod}: steps are whole voxels");
+            let mut levels: Vec<i32> = tops.iter().map(|p| (p.y / VOX).round() as i32).collect();
             levels.sort_unstable();
             levels.dedup();
-            assert!(levels.len() >= 3, "lod {lod}: blocks sit at uneven heights");
+            assert!(levels.len() >= 2, "lod {lod}: the ground is not one flat sheet");
         }
     }
 

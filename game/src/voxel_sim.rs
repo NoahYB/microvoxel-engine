@@ -135,7 +135,7 @@ struct DistantTreeProxy {
     near_mesh: Handle<Mesh>,
     far_mesh: Handle<Mesh>,
     is_forest: bool,
-    /// 0 = hidden, 1 = near (0.25 m), 2 = far (0.42 m)
+    /// 0 = hidden, 1 = near (0.25 m), 2 = far (0.50 m)
     tier: u8,
     uses_cutout: bool,
 }
@@ -1001,7 +1001,7 @@ fn setup_distant_trees(
 
     // Build shared GPU-instanced crisp archetype meshes in parallel:
     // - 0.25 m near-distant (60..165 m): matches live LOD-1 resolution seamlessly
-    // - 0.42 m far-distant (165..420 m): nearly 3x finer than old 1.15 m horizon cubes
+    // - 0.50 m far-distant (165..420 m): nearly 3x finer than old 1.15 m horizon cubes
     let tree_vox_by_id: HashMap<u32, &crate::trees::VoxelTree> = f.tree_voxels.iter().map(|(id, v)| (*id, v)).collect();
     let hero_items: Vec<&crate::map::Item> = f.items.iter().filter(|it| it.kind.is_tree() && tree_vox_by_id.contains_key(&it.id)).collect();
     let n_arch = archetypes.len();
@@ -1029,7 +1029,7 @@ fn setup_distant_trees(
                         } else {
                             tree_vox_ref[&hero_ref[idx - n_arch].id]
                         };
-                        out.push((idx, build_instanced_tree_mesh(vt, 0.25), build_instanced_tree_mesh(vt, 0.42)));
+                        out.push((idx, build_instanced_tree_mesh(vt, 0.25), build_instanced_tree_mesh(vt, 0.50)));
                     }
                 });
             }
