@@ -4,6 +4,12 @@
 # Renders and scenes written by the tools
 /out/
 
+# The asset viewer's models and pictures (its Rescan makes them) and feedback notes
+/asset_viewer/data/
+/asset_viewer/shots/
+/asset_viewer/thumbs/
+/asset_viewer/feedback.json
+
 # Local snapshots from before this repo had history
 /backup/
 /game/meadow_src_backup/

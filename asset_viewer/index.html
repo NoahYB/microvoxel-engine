@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Village assets</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'><path fill='%23d8332b' d='M2 1h4v1h1v2H6v1H2V4H1V2h1z'/><path fill='%23ffc928' d='M3 2h2v2H3z'/><path fill='%23338a3a' d='M3 5h2v3H3z'/></svg>">
+<style>
+:root {
+  --ink: #1d2a1f; --soft: #56645a; --line: #d3dccb; --page: #eef3e6; --card: #fbfdf7; --stage-a: #cfe6ee; --stage-b: #dcebc4;
+  --green: #236b35; --green-ink: #fff; --red: #b3261e; --gold: #ffc928; --gold-ink: #4a3500; --shade: #e2ead8;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 15px/1.45 ui-rounded, "SF Pro Rounded", system-ui, sans-serif; color: var(--ink); background: var(--page); display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) minmax(400px, 40%); }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 6px 12px; }
+button:hover { border-color: var(--soft); }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 3px solid var(--green); outline-offset: 2px; }
+[hidden] { display: none !important; }
+
+header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; padding: 12px 20px; background: var(--card); border-bottom: 1px solid var(--line); }
+h1 { font-size: 19px; margin: 0 6px 0 0; }
+#q { width: 210px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; background: none; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed=true] { background: var(--green); color: var(--green-ink); }
+.seg :focus-visible { outline-offset: -3px; }
+.grow { flex: 1; }
+#status { color: var(--soft); }
+#problem { flex-basis: 100%; color: var(--red); white-space: pre-wrap; }
+
+#list { overflow-y: auto; padding: 0 20px 40px; }
+#list h2 { position: sticky; top: 0; z-index: 1; margin: 0 -20px; padding: 14px 20px 8px; font-size: 16px; background: var(--page); }
+#list h2 small { font-weight: 400; color: var(--soft); margin-left: 6px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.card { padding: 0; text-align: left; overflow: hidden; display: flex; flex-direction: column; border-radius: 8px; }
+.card .pic { position: relative; aspect-ratio: 1; background: linear-gradient(var(--stage-a) 55%, var(--stage-b)); }
+.card img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.card img.shot { object-fit: cover; }
+.card img.pix { image-rendering: pixelated; padding: 22%; }
+.card b { font-weight: 600; padding: 7px 10px 0; line-height: 1.25; }
+.card small { padding: 1px 10px 8px; color: var(--soft); min-height: 26px; }
+.card[aria-current=true] { border-color: var(--green); box-shadow: 0 0 0 2px var(--green); }
+.card.out img { filter: grayscale(1); opacity: .4; }
+.card.out b { text-decoration: line-through; color: var(--soft); }
+.tags { position: absolute; left: 6px; top: 6px; display: flex; flex-wrap: wrap; gap: 4px; z-index: 1; }
+.tag { font-size: 12px; line-height: 1; padding: 4px 7px; border-radius: 4px; background: var(--ink); color: #fff; }
+.tag.keep { background: var(--green); }
+.tag.change { background: var(--gold); color: var(--gold-ink); }
+.tag.gone { background: var(--red); }
+.empty { padding: 60px 0; text-align: center; color: var(--soft); }
+#files { margin-top: 20px; color: var(--soft); max-width: 70ch; }
+#files summary { cursor: pointer; }
+
+#detail { overflow-y: auto; background: var(--card); border-left: 1px solid var(--line); }
+#stage { position: relative; height: 46vh; min-height: 260px; background: linear-gradient(var(--stage-a) 55%, var(--stage-b)); }
+#gl { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+#gl:active { cursor: grabbing; }
+#flat { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+#flat.pix { image-rendering: pixelated; padding: 12%; }
+#stage audio { position: absolute; left: 10%; top: calc(50% - 27px); width: 80%; }
+#hint { position: absolute; left: 12px; bottom: 9px; font-size: 13px; color: #33443a; pointer-events: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 20px 0; }
+.chips button { padding: 3px 10px; font-size: 14px; }
+.chips button[aria-pressed=true] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.body { padding: 14px 20px 40px; }
+.top { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
+.top h2 { margin: 0; font-size: 24px; line-height: 1.2; }
+.body p { margin: 6px 0; max-width: 62ch; }
+.facts { color: var(--soft); }
+.facts code { font-size: 13px; }
+#take { flex: none; background: var(--red); border-color: var(--red); color: #fff; }
+#take.back { background: var(--green); border-color: var(--green); }
+.notice { background: var(--shade); border-radius: 6px; padding: 8px 12px; margin: 10px 0; }
+.body h3 { font-size: 16px; margin: 22px 0 8px; }
+.verdict { display: flex; gap: 8px; margin-bottom: 10px; }
+.verdict button[aria-pressed=true][data-v=keep] { background: var(--green); border-color: var(--green); color: #fff; }
+.verdict button[aria-pressed=true][data-v=change] { background: var(--gold); border-color: var(--gold); color: var(--gold-ink); }
+textarea { width: 100%; min-height: 76px; resize: vertical; padding: 9px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); }
+.send { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 6px; color: var(--soft); font-size: 14px; }
+.note { border-top: 1px solid var(--line); padding: 10px 0; margin-top: 10px; display: flex; gap: 10px; justify-content: space-between; }
+.note div { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.note small { display: block; color: var(--soft); }
+.note button { align-self: flex-start; font-size: 13px; padding: 2px 8px; }
+.shots { display: grid; gap: 10px; }
+.shots img { width: 100%; display: block; border-radius: 6px; background: var(--shade); aspect-ratio: 16/9; object-fit: cover; }
+@media (max-width: 860px) {
+  body { display: block; height: auto; }
+  #list, #detail { overflow: visible; }
+  #detail { border-left: 0; border-top: 1px solid var(--line); }
+  #list h2 { position: static; }
+}
+@media (prefers-reduced-motion: no-preference) { .card { transition: border-color .15s; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Village assets</h1>
+  <input id="q" type="search" placeholder="Search" aria-label="Search assets">
+  <div class="seg" id="filter" role="group" aria-label="Show">
+    <button data-f="all">All</button><button data-f="in">In the game</button><button data-f="out">Removed</button><button data-f="fb">With feedback</button>
+  </div>
+  <span id="status" role="status"></span>
+  <span class="grow"></span>
+  <button id="copy">Copy feedback</button>
+  <button id="scan" title="Reads the assets and takes new pictures from the last built game">Rescan the game</button>
+  <div id="problem" role="alert" hidden></div>
+</header>
+<main id="list"></main>
+<aside id="detail" aria-label="Selected asset"></aside>
+
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+/** Element maker: text only ever goes in as text. */
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k in e && k !== "list") e[k] = v; else e.setAttribute(k, v);
+  }
+  e.append(...kids.filter(k => k != null && k !== false));
+  return e;
+}
+
+let assets = [], S = null, sel = null, part = 0, filter = "all";
+const drafts = {}; // unsent notes, per asset
+const byId = id => assets.find(a => a.id === id);
+const has = id => S.removed.includes(id);
+/** What has taken this out: itself, something it needs, or nothing. */
+function gone(a) {
+  if (has(a.id)) return a;
+  const n = a.needs && byId(a.needs);
+  return n ? gone(n) : null;
+}
+const cap = s => s[0].toUpperCase() + s.slice(1);
+
+// ------------------------------------------------------------------ drawing
+class Renderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    const gl = this.gl = canvas.getContext("webgl2", { antialias: true, alpha: true, preserveDrawingBuffer: true });
+    if (!gl) throw new Error("This browser can't draw 3D (WebGL 2 is off).");
+    const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const p = this.prog = gl.createProgram();
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, `#version 300 es
+      layout(location=0) in vec3 pos; layout(location=1) in vec4 col;
+      uniform mat4 mvp; out vec3 c; out vec3 w;
+      void main() { c = col.rgb; w = pos; gl_Position = mvp * vec4(pos, 1.0); }`));
+    // the colours already carry their corner shading: this only adds a little sun
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, `#version 300 es
+      precision highp float; in vec3 c; in vec3 w; uniform vec3 eye; out vec4 o;
+      void main() {
+        vec3 n = normalize(cross(dFdx(w), dFdy(w)));
+        if (dot(n, eye - w) < 0.0) n = -n;
+        o = vec4(c * (0.86 + 0.2 * max(dot(n, normalize(vec3(0.5, 0.75, 0.35))), 0.0)), 1.0);
+      }`));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    this.u = { mvp: gl.getUniformLocation(p, "mvp"), eye: gl.getUniformLocation(p, "eye") };
+    this.vao = gl.createVertexArray(); this.vb = gl.createBuffer(); this.ib = gl.createBuffer();
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vb); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ib);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 16, 12);
+    gl.enable(gl.DEPTH_TEST);
+    this.n = 0; this.yaw = 0.65; this.pitch = 0.35; this.zoom = 1;
+  }
+  load(p, buf) {
+    const gl = this.gl;
+    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, 0, p.verts * 16), gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(buf, p.verts * 16), gl.STATIC_DRAW);
+    this.n = p.indices;
+    this.mid = p.min.map((v, i) => (v + p.max[i]) / 2);
+    this.r = Math.max(Math.hypot(...p.max.map((v, i) => v - p.min[i])) / 2, 1e-4);
+  }
+  clear() { this.n = 0; this.draw(); }
+  draw() {
+    const { gl, canvas } = this;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!this.n) return;
+    const asp = canvas.width / canvas.height, f = 1 / Math.tan(0.3), d = this.r / Math.sin(0.3) / Math.min(1, asp) * 0.94 / this.zoom;
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch), cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
+    const back = [sy * cp, sp, cy * cp], right = [cy, 0, -sy], up = [-sy * sp, cp, -cy * sp];
+    const eye = this.mid.map((m, i) => m + back[i] * d);
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const near = Math.max(d - this.r * 1.1, d * 0.01), far = d + this.r * 1.1;
+    const A = (far + near) / (near - far), B = 2 * far * near / (near - far);
+    const rx = f / asp, m = [];
+    const tr = [-dot(right, eye), -dot(up, eye), -dot(back, eye)];
+    for (let i = 0; i < 4; i++) {
+      const [x, y, z, w] = i < 3 ? [right[i], up[i], back[i], 0] : [...tr, 1];
+      m.push(rx * x, f * y, A * z + B * w, -z);
+    }
+    gl.useProgram(this.prog);
+    gl.uniformMatrix4fv(this.u.mvp, false, new Float32Array(m));
+    gl.uniform3fv(this.u.eye, eye);
+    gl.drawElements(gl.TRIANGLES, this.n, gl.UNSIGNED_INT, 0);
+  }
+}
+const url = p => `/data/${p.file}?v=${S.scanned}`;
+async function mesh(p, signal) {
+  const r = await fetch(url(p), { signal });
+  if (!r.ok) throw new Error(`Couldn't load ${p.file}`);
+  return r.arrayBuffer();
+}
+function iconURL(p) {
+  const c = el("canvas", { width: 16, height: 16 });
+  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(p.rgba), 16, 16), 0, 0);
+  return c.toDataURL();
+}
+const shot = v => S.shots[v] ? `/shots/${v}.jpg?v=${S.shots[v]}` : null;
+
+// ------------------------------------------------------------------ small pictures, made once and kept
+/** The part that shows an asset best: a crop when it's ripe, otherwise the first. */
+function best(a) {
+  const ripe = a.parts.findIndex(p => p.name === "Ripe");
+  return Math.max(ripe, 0);
+}
+/** Which way round to start: these are built facing away from us. */
+const facing = a => ["hermit", "rabbit", "duck", "duckling", "robin"].includes(a.id) ? 0.65 + Math.PI : 0.65;
+let thumbGL = null, thumbQueue = [], thumbBusy = false;
+async function makeThumbs() {
+  if (thumbBusy) return;
+  thumbBusy = true;
+  while (thumbQueue.length) {
+    const { a, img } = thumbQueue.shift();
+    try {
+      thumbGL ??= new Renderer(el("canvas", { width: 360, height: 360 }));
+      const p = a.parts[best(a)];
+      thumbGL.load(p, await mesh(p));
+      // flat things (wings, rugs, leaves) are best seen from above
+      const flat = p.max[1] - p.min[1] < 0.2 * Math.max(p.max[0] - p.min[0], p.max[2] - p.min[2]);
+      thumbGL.pitch = flat || a.group === "Ground cover" ? 0.9 : 0.35;
+      thumbGL.yaw = facing(a);
+      thumbGL.draw();
+      const blob = await new Promise(r => thumbGL.canvas.toBlob(r, "image/png"));
+      img.src = URL.createObjectURL(blob);
+      S.thumbs.push(a.id);
+      await fetch(`/api/thumb/${a.id}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
+    } catch (e) { console.error("thumbnail", a.id, e); }
+  }
+  thumbBusy = false;
+}
+const seen = new IntersectionObserver(es => {
+  for (const e of es) if (e.isIntersecting) {
+    seen.unobserve(e.target);
+    const a = byId(e.target.dataset.id);
+    if (a) { thumbQueue.push({ a, img: e.target }); makeThumbs(); }
+  }
+}, { rootMargin: "200px" });
+function picture(a) {
+  const img = el("img", { alt: "" });
+  const p = a.parts[best(a)];
+  if (p?.kind === "model") {
+    if (S.thumbs.includes(a.id)) img.src = `/thumbs/${a.id}.png?v=${S.scanned}`;
+    else { img.dataset.id = a.id; seen.observe(img); }
+  } else if (p?.kind === "icon") { img.src = iconURL(p); img.className = "pix"; }
+  else {
+    const s = a.views.map(shot).find(Boolean);
+    img.className = "shot";
+    if (s) img.src = s; else return el("span");
+  }
+  return img;
+}
+
+// ------------------------------------------------------------------ the list
+function tags(a) {
+  const f = S.feedback[a.id], t = el("span", { className: "tags" }), g = gone(a);
+  if (g) t.append(el("span", { className: "tag gone" }, "Removed"));
+  if (f?.verdict) t.append(el("span", { className: "tag " + f.verdict }, f.verdict === "keep" ? "Keep" : "Needs work"));
+  if (f?.notes.length) t.append(el("span", { className: "tag" }, `${f.notes.length} note${f.notes.length > 1 ? "s" : ""}`));
+  return t;
+}
+function shown() {
+  const words = $("#q").value.toLowerCase().split(/\s+/).filter(Boolean);
+  return assets.filter(a => {
+    if (filter === "in" && gone(a) || filter === "out" && !gone(a) || filter === "fb" && !S.feedback[a.id]) return false;
+    const text = [a.name, a.group, a.about, a.id, ...a.parts.map(p => p.name)].join(" ").toLowerCase();
+    return words.every(w => text.includes(w));
+  });
+}
+function count(a) {
+  if (!a.removable) return "Feedback only";
+  return a.count == null ? "" : a.count === 0 ? "None placed" : `${a.count} in the world`;
+}
+function drawList() {
+  const list = $("#list"), top = list.scrollTop, vis = shown();
+  const focus = document.activeElement?.dataset?.card;
+  seen.disconnect();
+  thumbQueue = [];
+  list.replaceChildren();
+  for (const g of new Set(vis.map(a => a.group))) {
+    const mine = vis.filter(a => a.group === g);
+    list.append(el("h2", {}, g, el("small", {}, String(mine.length))), el("div", { className: "grid" }, ...mine.map(a => {
+      const c = el("button", { className: "card" + (gone(a) ? " out" : ""), onclick: () => choose(a.id) },
+        el("span", { className: "pic" }, picture(a), tags(a)), el("b", {}, cap(a.name)), el("small", {}, count(a)));
+      c.dataset.card = a.id;
+      c.setAttribute("aria-current", String(a.id === sel));
+      return c;
+    })));
+  }
+  if (!vis.length) list.append(el("p", { className: "empty" }, !assets.length ? "Reading the game for the first time. The list takes about a minute, and the pictures a few more."
+    : filter === "out" ? "Nothing has been removed." : filter === "fb" ? "No feedback yet." : "Nothing matches that search."));
+  if (assets.length) list.append(el("details", { id: "files" }, el("summary", {}, "Asset files the game never loads"),
+    el("p", {}, "Everything in the game is built in code, so these leftover files aren't in the list: farmhouse.glb, piano.glb and tower.glb in game/assets, and the Blender textures.")));
+  list.scrollTop = top;
+  if (focus) $(`[data-card="${focus}"]`)?.focus({ preventScroll: true });
+  for (const b of $("#filter").children) b.setAttribute("aria-pressed", String(b.dataset.f === filter));
+  const out = assets.filter(gone).length;
+  $("#status").textContent = S.scan.running ? S.scan.step + "…" : assets.length ? `${assets.length} assets, ${out} removed` : "";
+  $("#scan").disabled = S.scan.running;
+  $("#copy").disabled = !Object.keys(S.feedback).length && !S.removed.length;
+}
+
+// ------------------------------------------------------------------ one asset
+let view = null, loading = null;
+const metres = v => v >= 1 ? `${v.toFixed(1)} m` : `${Math.max(1, Math.round(v * 100))} cm`;
+function choose(id, scroll) {
+  if (id === sel) return;
+  sel = id; part = byId(id) ? best(byId(id)) : 0;
+  history.replaceState(null, "", "#" + id);
+  for (const c of document.querySelectorAll("[data-card]")) c.setAttribute("aria-current", String(c.dataset.card === id));
+  if (scroll) $(`[data-card="${id}"]`)?.scrollIntoView({ block: "center" });
+  drawDetail();
+  $("#detail").scrollTop = 0;
+}
+function drawDetail() {
+  const a = byId(sel), d = $("#detail");
+  if (!a) { d.replaceChildren(); return; }
+  d.replaceChildren(
+    el("div", { id: "stage" }),
+    el("div", { className: "chips", hidden: a.parts.length < 2 }, ...a.parts.map((p, i) => {
+      const b = el("button", { onclick: () => { part = i; showPart(); drawInfo(); } }, cap(p.name));
+      b.dataset.part = i;
+      return b;
+    })),
+    el("div", { className: "body" }));
+  view = null;
+  showPart();
+  drawInfo();
+}
+async function showPart() {
+  const a = byId(sel), p = a.parts[part], stage = $("#stage");
+  for (const b of document.querySelectorAll("[data-part]")) b.setAttribute("aria-pressed", String(+b.dataset.part === part));
+  loading?.abort();
+  loading = new AbortController();
+  const { signal } = loading;
+  stage.querySelectorAll("#flat, audio, #hint").forEach(e => e.remove());
+  const hint = t => { $("#hint")?.remove(); stage.append(el("span", { id: "hint" }, t)); };
+  if (p?.kind !== "model") {
+    view?.clear();
+    if (view) view.canvas.hidden = true;
+    if (p?.kind === "icon") stage.append(el("img", { id: "flat", className: "pix", src: iconURL(p), alt: cap(p.name) }));
+    else if (p?.kind === "sound") stage.append(el("audio", { controls: true, src: url(p) }));
+    else {
+      const s = a.views.map(shot).find(Boolean);
+      if (s) stage.append(el("img", { id: "flat", src: s, alt: `${a.name}, in the game` }));
+      else hint("No picture yet. Rescan the game to take one.");
+    }
+    return;
+  }
+  try {
+    if (!view) {
+      const c = el("canvas", { id: "gl" });
+      c.setAttribute("aria-label", "3D view");
+      stage.prepend(c);
+      view = new Renderer(c);
+      view.yaw = facing(a);
+      if (a.group === "Ground cover") view.pitch = 0.7;
+      orbit(view);
+    }
+    const v = view;
+    v.canvas.hidden = false;
+    hint("Loading…");
+    const buf = await mesh(p, signal);
+    if (signal.aborted) return;
+    v.load(p, buf);
+    fit();
+    hint(`${metres(p.max[1] - p.min[1])} tall, ${metres(Math.max(p.max[0] - p.min[0], p.max[2] - p.min[2]))} across. Drag to turn, scroll to zoom.`);
+  } catch (e) { if (e.name !== "AbortError") hint(e.message); }
+}
+function fit() {
+  if (!view || view.canvas.hidden) return;
+  const c = view.canvas, k = Math.min(devicePixelRatio, 2);
+  c.width = c.clientWidth * k; c.height = c.clientHeight * k;
+  view.draw();
+}
+addEventListener("resize", fit);
+function orbit(v) {
+  const c = v.canvas;
+  let queued = false;
+  const draw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; v.draw(); }); } };
+  c.onpointerdown = e => c.setPointerCapture(e.pointerId);
+  c.onpointermove = e => {
+    if (!c.hasPointerCapture(e.pointerId)) return;
+    v.yaw -= e.movementX * 0.008;
+    v.pitch = Math.min(1.55, Math.max(-1.55, v.pitch + e.movementY * 0.008));
+    draw();
+  };
+  c.addEventListener("wheel", e => { e.preventDefault(); v.zoom = Math.min(12, Math.max(0.5, v.zoom * Math.exp(-e.deltaY * 0.003))); draw(); }, { passive: false });
+}
+
+function drawInfo() {
+  const a = byId(sel), body = $("#detail .body");
+  if (!a) return;
+  const old = $("textarea", body);
+  const typing = old && document.activeElement === old ? [old.selectionStart, old.selectionEnd] : null;
+  const f = S.feedback[a.id] || { verdict: "", notes: [] }, g = gone(a);
+  const needsMe = assets.filter(b => b.needs === a.id);
+  const p = a.parts.length > 1 ? a.parts[part] : null;
+
+  const take = a.removable && el("button", { id: "take", className: has(a.id) ? "back" : "", disabled: !!g && g !== a, onclick: () => post("/api/removed", { id: a.id, removed: !has(a.id) }) }, has(a.id) ? "Put back" : "Remove from game");
+  const text = el("textarea", { placeholder: "What should change?", value: drafts[a.id] || "", maxLength: 10000, oninput: e => drafts[a.id] = e.target.value });
+  text.setAttribute("aria-label", "Feedback");
+  const save = async () => {
+    if (!text.value.trim()) return text.focus();
+    if (await post("/api/feedback", { id: a.id, note: text.value, part: p?.name || "" }, () => delete drafts[a.id])) $("#detail textarea")?.focus();
+  };
+  text.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save(); };
+
+  body.replaceChildren(...[
+    el("div", { className: "top" }, el("h2", {}, cap(a.name)), take),
+    a.about && el("p", {}, a.about),
+    el("p", { className: "facts" }, [count(a), "made in "].filter(Boolean).join(", "), el("code", {}, "game/src/" + a.source)),
+    !a.removable && el("p", { className: "notice" }, "The game can't run without this, so it can't be removed. You can still leave feedback."),
+    g === a && el("p", { className: "notice" }, "Removed. It will be gone the next time you start the game."),
+    g && g !== a && el("p", { className: "notice" }, `Gone because it needs: ${g.name}. Put that back to get this back.`),
+    !g && a.removable && (a.effect || needsMe.length > 0) && el("p", { className: "notice" }, [a.effect, needsMe.length && `Removing it also removes: ${needsMe.map(b => b.name).join(", ")}.`].filter(Boolean).join(" ")),
+    el("h3", {}, "Feedback"),
+    el("div", { className: "verdict" }, ...[["keep", "Keep"], ["change", "Needs work"]].map(([v, label]) => {
+      const b = el("button", { onclick: () => post("/api/feedback", { id: a.id, verdict: f.verdict === v ? "" : v }) }, label);
+      b.dataset.v = v;
+      b.setAttribute("aria-pressed", String(f.verdict === v));
+      return b;
+    })),
+    text,
+    el("div", { className: "send" }, el("span", {}, p ? `About: ${cap(p.name)}` : ""), el("button", { onclick: save }, "Save note")),
+    ...[...f.notes].reverse().map(n => el("div", { className: "note" },
+      el("div", {}, el("small", {}, [n.at.slice(0, 16), n.part && cap(n.part)].filter(Boolean).join(", ")), n.text),
+      el("button", { onclick: () => post("/api/feedback", { id: a.id, delete: [n.at, n.text] }) }, "Delete"))),
+  ].filter(Boolean));
+  const pics = a.views.map(shot).filter(Boolean);
+  if (pics.length) body.append(el("h3", {}, "In the game"), el("div", { className: "shots" }, ...pics.map(s => {
+    const link = el("a", { href: s, target: "_blank" }, el("img", { src: s, alt: `${a.name}, in the game`, loading: "lazy" }));
+    return link;
+  })));
+  if (typing) { text.focus(); text.setSelectionRange(...typing); }
+}
+
+// ------------------------------------------------------------------ talking to the server
+function problem(t) { $("#problem").textContent = t || ""; $("#problem").hidden = !t; }
+async function post(path, body, done) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    done?.();
+    S = j;
+    problem("");
+    drawList(); drawInfo();
+    return true;
+  } catch (e) {
+    problem(e instanceof TypeError ? "Not saved: the viewer's server has stopped. Start it again with python3 village/asset_viewer/serve.py" : "Not saved: " + e.message);
+    return false;
+  }
+}
+async function refresh() {
+  const before = S;
+  S = await (await fetch("/api/state")).json();
+  if (S.scanned && S.scanned !== before?.scanned) {
+    assets = (await (await fetch("/data/assets.json")).json()).assets;
+    const want = sel || location.hash.slice(1);
+    sel = null;
+    choose((byId(want) || assets[0]).id, true);
+  }
+  if (S.scan.error) problem("Rescan failed: " + S.scan.error);
+  drawList();
+  if (before?.scan.running && !S.scan.running) drawDetail();
+  if (S.scan.running) setTimeout(() => refresh().catch(lost), 1500);
+}
+const lost = () => problem("Can't reach the viewer's server. Start it again with python3 village/asset_viewer/serve.py, then reload.");
+
+$("#q").oninput = drawList;
+$("#filter").onclick = e => { if (e.target.dataset.f) { filter = e.target.dataset.f; drawList(); $("#list").scrollTop = 0; } };
+$("#scan").onclick = async () => { if (await post("/api/rescan", {})) refresh().catch(lost); };
+$("#copy").onclick = async () => {
+  const lines = ["Feedback on the village game's assets"];
+  for (const a of assets) {
+    const f = S.feedback[a.id];
+    if (!f && !has(a.id)) continue;
+    lines.push("", `${cap(a.name)} (${a.id}, game/src/${a.source})`);
+    if (has(a.id)) lines.push("- Removed from the game");
+    if (f?.verdict) lines.push("- " + (f.verdict === "keep" ? "Keep" : "Needs work"));
+    for (const n of f?.notes || []) lines.push(`- ${n.part ? cap(n.part) + ": " : ""}${n.text}`);
+  }
+  try { await navigator.clipboard.writeText(lines.join("\n")); $("#copy").textContent = "Copied"; }
+  catch { problem("The browser wouldn't allow copying. It's all in village/asset_viewer/feedback.json too."); }
+  setTimeout(() => $("#copy").textContent = "Copy feedback", 1500);
+};
+addEventListener("hashchange", () => { const id = location.hash.slice(1); if (byId(id)) choose(id, true); });
+refresh().catch(lost);
+</script>
+</body>
+</html>
