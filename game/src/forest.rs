@@ -92,6 +92,9 @@ pub fn trees(placed: &mut Vec<(Vec2, f32)>, tracks: &[Vec<Vec2>], next_id: &mut 
             if p.distance(SWORD_AT) < 5.0 || p.distance(SWORD_STONE) < 3.5 {
                 continue;
             }
+            if terrain::steepness(p) > 0.9 {
+                continue;
+            }
             let spacing = 10.6 + 3.4 * (1.0 - d);
             if placed.iter().any(|&(q, r)| p.distance_squared(q) < (spacing + r * 0.35).powi(2)) {
                 continue;

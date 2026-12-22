@@ -81,38 +81,123 @@ pub const RIVER_HALF: f32 = 4.2;
 pub const WATER_Y: f32 = -0.6;
 const RIVER_DEPTH: f32 = 0.9;
 
-/// Where the river's middle is, at a given z.
+/// The dirt track in from the east, through the pass in the hills to the yard gate.
+pub const TRACK: [Vec2; 6] = [
+    Vec2::new(240.0, 14.0),
+    Vec2::new(120.0, 8.0),
+    Vec2::new(60.0, 3.5),
+    Vec2::new(25.0, 1.4),
+    Vec2::new(6.0, 0.6),
+    Vec2::new(2.2, 0.6),
+];
+/// The level shelf the house, yard and crops stand on (x, z), left as it always was.
+const SHELF: (Vec2, Vec2) = (Vec2::new(-24.0, -27.0), Vec2::new(11.0, 17.0));
+/// A low green island in the loch.
+const ISLET: Vec2 = Vec2::new(-39.0, 139.0);
+
+/// Where the river's middle is, at a given z: it winds down out of the gorge in the
+/// north, then runs easily past the farm.
 pub fn river_x(z: f32) -> f32 {
-    RIVER_X + 5.0 * (z / 37.0).sin() + 2.5 * (z / 13.0 + 1.0).sin()
+    let up = (-42.0 - z).max(0.0);
+    RIVER_X + 5.0 * (z / 37.0).sin() + 2.5 * (z / 13.0 + 1.0).sin() + 13.0 * (1.0 - (up / 25.0).cos())
 }
 
-/// Distance (roughly) from the river's middle line.
+/// How much further out than `RIVER_HALF` the bank stands: nothing by the farm, a
+/// ragged edge up and down stream, and a loch to the south.
+pub fn river_spread(p: Vec2) -> f32 {
+    let z = p.y;
+    let loch = 6.0 * smoothstep(60.0, 88.0, z) + 15.0 * smoothstep(106.0, 136.0, z) - 21.0 * smoothstep(158.0, 192.0, z);
+    let ragged = smoothstep(26.0, 48.0, (z - 3.0).abs());
+    if ragged > 0.0 { loch + ragged * 1.5 * vnoise(p / 10.0, 45) } else { loch }
+}
+
+/// Distance (roughly) from the river's middle line, less whatever extra width it has
+/// here: the bank is always at `RIVER_HALF`.
 pub fn river_dist(p: Vec2) -> f32 {
-    let slope = 5.0 / 37.0 * (p.y / 37.0).cos() + 2.5 / 13.0 * (p.y / 13.0 + 1.0).cos();
-    (p.x - river_x(p.y)).abs() / (1.0 + slope * slope).sqrt()
+    let slope = 5.0 / 37.0 * (p.y / 37.0).cos() + 2.5 / 13.0 * (p.y / 13.0 + 1.0).cos() - 13.0 / 25.0 * ((-42.0 - p.y).max(0.0) / 25.0).sin();
+    ((p.x - river_x(p.y)).abs() / (1.0 + slope * slope).sqrt() - river_spread(p)).max(0.0)
 }
 
-/// Ground height at a point (x, z): a nearly flat valley floor for the farm,
-/// rising to hills east and west, with the river cut into it.
+fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+/// How far up the glen's sides the land has climbed at `p`, before any crags:
+/// a steep brae straight across the river, longer slopes to the east, and both
+/// closing in on the water as a gorge upstream and again below the loch.
+fn hillside(p: Vec2) -> f32 {
+    let z = p.y;
+    let gorge = smoothstep(-46.0, -125.0, z).max(smoothstep(160.0, 215.0, z));
+    let rx = river_x(z);
+    let west = rx - 13.0 - 21.0 * smoothstep(60.0, 136.0, z) * (1.0 - gorge) - p.x;
+    let east = p.x - (56.0 + (rx + 13.0 - 56.0) * gorge);
+    // spurs and corries: the foot of the hill runs in and out
+    let v = west.max(east) + 15.0 * fbm(p / 58.0 + Vec2::new(3.1, -7.7), 2, 20);
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let run = if west > east { 78.0 - 24.0 * gorge } else { 94.0 - 38.0 * gorge };
+    let tall = 52.0 * (0.98 + 0.75 * fbm(p / 150.0, 3, 10));
+    tall.max(12.0) * (1.0 - (-(v / run).powf(1.55)).exp())
+}
+
+/// Ground height at a point (x, z): a level shelf for the farm, knolls and hollows
+/// round it, and the glen's sides beyond, broken here and there into rocky ledges,
+/// with the river cut through it all.
 pub fn height(p: Vec2) -> f32 {
     // the farm's own ground: gentle, a few hand-spans of rise and fall
-    let farm = 0.35 + 0.7 * fbm(p / 60.0, 2, 41) + 0.15 * vnoise(p / 9.0, 40);
-    // the valley sides (skip 8 noise octaves across the flat valley floor |x - 12| <= 55 m)
-    let side = smoothstep(55.0, 260.0, (p.x - 12.0).abs());
-    let mut h = if side > 0.0 {
-        let big = fbm(p / 420.0, 4, 10) * 0.5 + 0.6;
-        let hills = fbm(p / 130.0 + Vec2::new(3.1, -7.7), 3, 20);
-        let r = 1.0 - vnoise(p / 240.0, 30).abs();
-        let wall = big * 70.0 + hills * 16.0 + r * r * 9.0;
-        farm + side.powf(1.4) * wall.max(0.0)
-    } else {
-        farm
-    };
-    // the banks stay above the water, then drop to the bed
+    let mut h = 0.35 + 0.7 * fbm(p / 60.0, 2, 41) + 0.15 * vnoise(p / 9.0, 40);
     let d = river_dist(p);
+    let out = p.distance(p.clamp(SHELF.0, SHELF.1));
+    if out > 3.0 {
+        let open = smoothstep(3.0, 22.0, out) * smoothstep(RIVER_HALF + 2.0, RIVER_HALF + 17.0, d);
+        let knoll = 6.4 * smoothstep(-0.26, 0.46, fbm(p / 33.0 + Vec2::new(8.0, 2.0), 2, 42));
+        let mut up = knoll * open + hillside(p) * smoothstep(3.0, 20.0, out);
+
+        // crags: the slope gathers into ledges with short cliffs between. The masks
+        // leave grassy ways up in between, and square buttresses of two sizes stand
+        // forward or back by their own amount, so that no edge runs straight
+        let crag = smoothstep(1.4, 4.2, up) * smoothstep(0.04, 0.20, fbm(p / 36.0 + Vec2::new(-4.0, 6.0), 2, 47)) * (1.0 - 0.7 * smoothstep(84.0, 112.0, p.x));
+        if crag > 0.0 {
+            let ledge = 2.3 + 5.2 * smoothstep(4.0, 32.0, up);
+            let sway = 0.55 * ledge * vnoise(p / 21.0, 46);
+            let jut = 0.5 * (hash2((p / 1.5).floor().as_ivec2(), 48) - 0.5) + (0.5 + 0.22 * ledge) * (hash2((p / 4.5).floor().as_ivec2(), 49) - 0.5);
+            let t = (up + sway + jut) / ledge;
+            let f = t - t.floor();
+            // the cliff itself goes up in three sheer lifts, each set back a little
+            let lift = (f - 0.79) / 0.15 * 3.0;
+            let face = if lift <= 0.0 { 0.0 } else { ((lift.floor() + smoothstep(0.72, 1.0, lift - lift.floor())) / 3.0).min(1.0) };
+            let stepped = (t.floor() + 0.24 * f + 0.76 * face) * ledge - sway;
+            up += (stepped.max(0.0) - up) * crag;
+        }
+
+        // the track keeps to an easy grade, up through a pass
+        let mut td = f32::MAX;
+        for w in TRACK.windows(2) {
+            td = td.min(seg_dist(p, w[0], w[1]));
+        }
+        let cutting = 15.0 + 31.0 * smoothstep(40.0, 95.0, p.x);
+        if td < cutting {
+            let grade = 11.0 * smoothstep(70.0, 240.0, p.x);
+            up = grade + (up - grade) * smoothstep(3.0, cutting, td);
+        }
+        h += up;
+    }
+    // the banks stay above the water, then drop to the bed
     h = h.max(0.25 * smoothstep(RIVER_HALF + 12.0, RIVER_HALF + 3.0, d));
     let bank = smoothstep(RIVER_HALF + 2.2, RIVER_HALF - 0.8, d);
-    h + (WATER_Y - RIVER_DEPTH - h) * bank
+    h += (WATER_Y - RIVER_DEPTH - h) * bank;
+    h.max(WATER_Y - RIVER_DEPTH + 2.7 * smoothstep(10.0, 3.0, p.distance(ISLET) + 1.5 * vnoise(p / 4.0, 44)))
+}
+
+/// Rise over run across a couple of metres: is this too steep for a tree?
+pub fn steepness(p: Vec2) -> f32 {
+    let e = 1.2;
+    let dx = height(p + Vec2::X * e) - height(p - Vec2::X * e);
+    let dz = height(p + Vec2::Y * e) - height(p - Vec2::Y * e);
+    Vec2::new(dx, dz).length() / (2.0 * e)
 }
 
 /// Height and the ground's normal, by central differences.

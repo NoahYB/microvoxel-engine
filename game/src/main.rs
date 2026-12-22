@@ -714,6 +714,14 @@ fn views(_look: &Look) -> Vec<View> {
         View { name: "plot".into(), eye: on_ground(-3.2, -1.0, 1.2), at: on_ground(-9.0, -4.5, 0.5) },
         // the sunflowers, with the sun on their faces
         View { name: "flowers".into(), eye: on_ground(-4.0, -8.5, 1.5), at: on_ground(-9.0, -5.0, 1.6) },
+        // the land itself: up and down the glen, from its slopes, its crags, gorge and loch
+        View { name: "braes".into(), eye: on_ground(-14.0, 6.0, EYE), at: on_ground(-70.0, 2.0, 2.0) },
+        View { name: "hilltop".into(), eye: on_ground(-92.0, 24.0, 2.2), at: on_ground(-8.0, -8.0, 0.0) },
+        View { name: "paddock".into(), eye: on_ground(9.0, 6.0, EYE), at: on_ground(48.0, 30.0, 3.0) },
+        View { name: "gorge".into(), eye: on_ground(-24.0, -62.0, EYE), at: on_ground(-38.0, -120.0, 8.0) },
+        View { name: "loch".into(), eye: on_ground(-12.0, 104.0, 3.0), at: on_ground(-42.0, 142.0, 0.0) },
+        View { name: "glen".into(), eye: on_ground(20.0, 40.0, 60.0), at: on_ground(-34.0, -50.0, 0.0) },
+        View { name: "north".into(), eye: on_ground(6.0, -14.0, EYE), at: on_ground(2.0, -80.0, 8.0) },
         // the river
         View { name: "river".into(), eye: on_ground(-22.0, 2.0, EYE), at: on_ground(-33.0, -18.0, 0.0) },
         // the hand-dug micro-voxel irrigation trench feeding from the river into the yard

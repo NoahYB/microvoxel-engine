@@ -133,6 +133,47 @@ fn meadow_colour_with(p: Vec2, clover: f32, straw: f32, mown: f32) -> Vec3 {
     c * (0.91 + 0.18 * vnoise(p / 6.5, 62))
 }
 
+/// The hills' bare rock at a world point (linear): beds of warm grey, ochre and pale
+/// stone lying one on another, gently tilted, each made of blocks a shade apart, with
+/// moss in the damp places.
+pub fn rock_colour(w: Vec3) -> Vec3 {
+    let lie = w.y + 1.3 * vnoise(w.xz() / 26.0, 951) + 0.035 * w.x + 0.02 * w.z;
+    let bed = (lie / 0.5).floor() as i32;
+    let c = match (hash2(IVec2::new(bed, 7), 952) * 10.0) as i32 {
+        0..=3 => srgb(0.60, 0.56, 0.49),
+        4 | 5 => srgb(0.50, 0.46, 0.40),
+        6 | 7 => srgb(0.63, 0.53, 0.38),
+        8 => srgb(0.68, 0.63, 0.54),
+        _ => srgb(0.56, 0.44, 0.34),
+    };
+    let block = IVec3::new(((w.x + 0.3 * bed as f32) / 0.75).floor() as i32, bed, ((w.z - 0.4 * bed as f32) / 0.75).floor() as i32);
+    let moss = smoothstep(0.12, 0.42, vnoise3(w / Vec3::new(3.2, 1.6, 3.2), 953));
+    (c * (0.80 + 0.40 * hash3(block, 954))).lerp(srgb(0.27, 0.40, 0.16), moss * 0.6)
+}
+
+/// What grows on the high ground, 0..1 each: heather, and bracken lower down the slope.
+#[inline]
+fn hill_cover(p: Vec2, h: f32) -> (f32, f32) {
+    if h < 3.0 {
+        return (0.0, 0.0);
+    }
+    let open = 1.0 - forest::depth(p);
+    let edge = h + 5.0 * vnoise(p / 24.0, 85);
+    let heather = smoothstep(7.0, 15.0, edge) * smoothstep(-0.12, 0.20, fbm(p / 19.0 + Vec2::new(2.0, 31.0), 2, 86)) * open;
+    let bracken = smoothstep(3.5, 7.5, edge) * smoothstep(0.02, 0.30, fbm(p / 15.0 + Vec2::new(-12.0, 3.0), 2, 87)) * (1.0 - heather) * open;
+    (heather, bracken)
+}
+
+/// The turf's colour with the hill's own plants over it.
+#[inline]
+fn hill_colour(c: Vec3, p: Vec2, heather: f32, bracken: f32) -> Vec3 {
+    if heather + bracken <= 0.0 {
+        return c;
+    }
+    let bloom = smoothstep(-0.4, 0.5, vnoise(p / 5.0, 88));
+    c.lerp(srgb(0.52, 0.42, 0.16), bracken * 0.55).lerp(srgb(0.34, 0.30, 0.24).lerp(srgb(0.58, 0.32, 0.52), bloom), heather * 0.66)
+}
+
 #[inline]
 fn track_dist(p: Vec2, tracks: &[Vec<Vec2>]) -> f32 {
     let mut d = 1e6_f32;
@@ -1790,17 +1831,8 @@ impl WorldStamps {
         let x0 = cx as f32 * (CS_I as f32 * VOX);
         let z0 = cz as f32 * (CS_I as f32 * VOX);
         let span = CS_I as f32 * VOX;
-        let samples = [
-            Vec2::new(x0, z0),
-            Vec2::new(x0 + span, z0),
-            Vec2::new(x0, z0 + span),
-            Vec2::new(x0 + span, z0 + span),
-            Vec2::new(x0 + span * 0.5, z0 + span * 0.5),
-            Vec2::new(x0 + span * 0.5, z0),
-            Vec2::new(x0 + span * 0.5, z0 + span),
-            Vec2::new(x0, z0 + span * 0.5),
-            Vec2::new(x0 + span, z0 + span * 0.5),
-        ];
+        // every half metre: a crag can rise a whole ledge between wider samples
+        let samples = (0..=8).flat_map(|j| (0..=8).map(move |i| Vec2::new(x0, z0) + Vec2::new(i as f32, j as f32) * span / 8.0));
         let mut min_h = f32::INFINITY;
         let mut max_h = f32::NEG_INFINITY;
         for p in samples {
@@ -1809,7 +1841,10 @@ impl WorldStamps {
             max_h = max_h.max(h);
         }
         let min_vy = ((min_h - 0.8) * VOX_PER_M).floor() as i32;
-        let min_cy = min_vy.div_euclid(CS_I).min(-1);
+        // down on the glen floor the ground is solid from y = -4 m; up on the hills it is
+        // only filled a good dig's depth below the surface, not all the way down
+        let dig_vy = ((min_h - 5.0) * VOX_PER_M).floor() as i32;
+        let min_cy = min_vy.div_euclid(CS_I).min(dig_vy.div_euclid(CS_I).max(-1));
 
         let top_vy = ((max_h.max(WATER_Y) + 0.5) * VOX_PER_M).ceil() as i32;
         let terrain_top_cy = top_vy.div_euclid(CS_I) + 1;
@@ -1861,7 +1896,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
     for (ox, oz) in [(-2.0, -2.0), (2.0, -2.0), (-2.0, 2.0), (2.0, 2.0), (0.0, 0.0)] {
         coarse_max_h = coarse_max_h.max(terrain::height(Vec2::new(cx_f + ox, cz_f + oz)));
     }
-    let has_terrain = wy_min <= coarse_max_h + 3.0 || wy_min <= WATER_Y + 0.5;
+    let has_terrain = wy_min <= coarse_max_h + 7.0 || wy_min <= WATER_Y + 0.5;
     if !has_terrain && !has_stamps && !has_overrides_here {
         return chunk;
     }
@@ -1943,22 +1978,27 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                 // clover / seeding grass / bare-earth patches and the mown yard, once per column
                 let (clover, straw, bare) = if needs_surface { turf_patches(p) } else { (0.0, 0.0, 0.0) };
                 let mown = if needs_surface { yard_mown(p) } else { 0.0 };
-                let (worn, tree_bare, tree_shade, mc, dab_mul, slope) = if needs_surface {
+                let slope = {
+                    let dx = (heights[gz * GRID + (gx + 1)] - heights[gz * GRID + (gx - 1)]) / (2.0 * VOX);
+                    let dz = (heights[(gz + 1) * GRID + gx] - heights[(gz - 1) * GRID + gx]) / (2.0 * VOX);
+                    (dx * dx + dz * dz).sqrt()
+                };
+                // the face or the brink of a crag: rock right through
+                let craggy = slope > 1.35 && rdist > RIVER_HALF + 2.4;
+                let (heather, bracken) = if needs_surface { hill_cover(p, h) } else { (0.0, 0.0) };
+                let (worn, tree_bare, tree_shade, mc, dab_mul) = if needs_surface {
                     let track_w = if near_track { track_wear(p, &f.tracks) } else { 0.0 };
                     let path_w = if near_path { path_wear(p) } else { 0.0 };
                     let worn = track_w.max(path_w * 0.85);
                     let (tb, ts) = if near_trees.is_empty() { (0.0, 0.0) } else { tree_bare_and_shade(p, &near_trees) };
-                    let mc = meadow_colour_with(p, clover, straw, mown);
+                    let mc = hill_colour(meadow_colour_with(p, clover, straw, mown), p, heather, bracken);
                     let dab = hash2(IVec2::new(vx, vz), 70);
-                    let dx = (heights[gz * GRID + (gx + 1)] - heights[gz * GRID + (gx - 1)]) / (2.0 * VOX);
-                    let dz = (heights[(gz + 1) * GRID + gx] - heights[(gz - 1) * GRID + gx]) / (2.0 * VOX);
-                    let slope = (dx * dx + dz * dz).sqrt();
-                    (worn, tb, ts, mc, 0.98 + 0.04 * dab, slope)
+                    (worn, tb, ts, mc, 0.98 + 0.04 * dab)
                 } else if y1 >= top_vy - 2 {
                     let (tb, _) = if near_trees.is_empty() { (0.0, 0.0) } else { tree_bare_and_shade(p, &near_trees) };
-                    (0.0, tb, 0.0, Vec3::ZERO, 1.0, 0.0)
+                    (0.0, tb, 0.0, Vec3::ZERO, 1.0)
                 } else {
-                    (0.0, 0.0, 0.0, Vec3::ZERO, 1.0, 0.0)
+                    (0.0, 0.0, 0.0, Vec3::ZERO, 1.0)
                 };
                 let grain = (0.5 + 0.75 * vnoise(p / 0.8, 204)).clamp(0.0, 1.0);
                 let house_clear = !house::under_house(p);
@@ -1973,7 +2013,9 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                     // sand and stone read as calm masses rather than confetti
                     let n = (grain * 0.85 + 0.15 * hash3(v, 202)).clamp(0.0, 1.0);
 
-                    let vox = if vy <= top_vy - 6 {
+                    let vox = if craggy && vy <= top_vy && vy > top_vy - 48 {
+                        Voxel::from_linear(Mat::Stone, rock_colour(vox_center(v)))
+                    } else if vy <= top_vy - 6 {
                         Voxel::from_srgb_f32(Mat::Stone, 0.35 + 0.08 * n, 0.33 + 0.07 * n, 0.31 + 0.07 * n)
                     } else if vy <= top_vy - 3 {
                         if rdist < RIVER_HALF + 3.5 {
@@ -2011,8 +2053,8 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                             }
                         } else if tree_bare > 0.45 {
                             Voxel::from_srgb_f32(Mat::ForestHumus, 0.19 + 0.06 * n, 0.16 + 0.05 * n, 0.09 + 0.03 * n)
-                        } else if slope > 0.75 {
-                            Voxel::from_srgb_f32(Mat::Stone, 0.38 + 0.09 * n, 0.36 + 0.08 * n, 0.34 + 0.08 * n)
+                        } else if slope > 1.2 {
+                            Voxel::from_linear(Mat::Stone, rock_colour(vox_center(v)))
                         } else if fd > 0.25 && hash2(IVec2::new(vx, vz), 920) < fd * 0.6 {
                             // fallen leaves: umber, rust and old gold, dark and damp
                             let leaf = hash2(IVec2::new(vx, vz), 921);
@@ -2061,7 +2103,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         } else {
                             continue;
                         }
-                    } else if fd > 0.3 && vy > top_vy && vy <= top_vy + 4 && worn <= 0.26 && slope <= 0.75 && !by_sword {
+                    } else if fd > 0.3 && vy > top_vy && vy <= top_vy + 4 && worn <= 0.26 && slope <= 1.2 && !by_sword {
                         // the woods' undergrowth: fern clumps, moss, toadstools, a few pale woodland flowers
                         let dy = vy - top_vy;
                         let fern_patch = smoothstep(0.05, 0.5, fbm(p / 3.5 + Vec2::new(31.0, -8.0), 2, 930));
@@ -2117,7 +2159,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         && !crate::deposit::under_box(p)
                         && worn <= 0.26
                         && tree_bare <= 0.45
-                        && slope <= 0.36
+                        && slope <= 1.1
                         && fd <= 0.3
                     {
                         // Sweeping Monet wildflower meadows, tall floral spires, and riverbank cattails!
@@ -2132,7 +2174,7 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         let cluster = (patch * (0.40 + 0.60 * sub_clump) * wild).max(bank * (0.45 + 0.55 * sub_clump));
                         let long_grass = 0.30 + 0.50 * cluster + 0.20 * clover;
                         let lawn = 0.10 + 0.25 * clover;
-                        let tuft_chance = (long_grass * wild + lawn * mown) * shade_mul * wear_mul * (1.0 - bare);
+                        let tuft_chance = ((long_grass * wild + lawn * mown).max(0.72 * heather).max(0.62 * bracken)) * shade_mul * wear_mul * (1.0 - bare);
                         let g_roll = hash2(IVec2::new(vx, vz), 501);
                         let f_roll = hash2(IVec2::new(vx, vz), 502);
                         let h_roll = hash2(IVec2::new(vx, vz), 505);
@@ -2142,10 +2184,12 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         // Flowers grow only in drifts (about a fifth of the meadow, dense inside),
                         // leaving the rest calm green; none on the mown lawn
                         let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74));
-                        let flower_chance = drift * 0.6 * wild * (1.0 - bank * 0.55) * (1.0 - bare) * shade_mul * wear_mul;
+                        let flower_chance = drift * 0.6 * wild * (1.0 - heather.max(bracken)) * (1.0 - bank * 0.55) * (1.0 - bare) * shade_mul * wear_mul;
                         let is_flower = f_roll < flower_chance;
                         // Tuft height: 1 voxel on the lawn and in clover, up to 3 in seeding grass
-                        let tuft_top = if mown > 0.5 || clover > 0.5 {
+                        let tuft_top = if heather.max(bracken) > 0.35 {
+                            1 + (t_roll < 0.55) as i32 + (t_roll < 0.22 * bracken) as i32
+                        } else if mown > 0.5 || clover > 0.5 {
                             1
                         } else {
                             1 + (t_roll < 0.40 + 0.35 * straw) as i32 + (t_roll < 0.04 + 0.16 * straw) as i32
@@ -2220,11 +2264,19 @@ pub fn generate_chunk_local(coord: IVec3, stamps: &WorldStamps, local_overrides:
                         } else if dy >= 1 && dy <= tuft_top && g_roll < tuft_chance {
                             let tint = 1.02 + 0.06 * hash2(IVec2::new(vx, vz), 503);
                             let mut tip_col = (mc * tint).lerp(srgb(0.56, 0.80, 0.20), 0.18 + 0.16 * bank);
-                            if clover > 0.3 {
+                            if heather > 0.35 {
+                                // sprigs in flower over dark woody stems
+                                tip_col = if dy == tuft_top { srgb(0.72, 0.34, 0.64).lerp(srgb(0.56, 0.30, 0.64), h_roll) } else { srgb(0.30, 0.30, 0.16) };
+                            } else if bracken > 0.35 {
+                                // fronds going over from green to bronze
+                                tip_col = srgb(0.42, 0.52, 0.16).lerp(srgb(0.60, 0.46, 0.20), h_roll);
+                            } else if clover > 0.3 {
                                 // low, dark, blue-green clover leaves
                                 tip_col = (mc * 0.92).lerp(srgb(0.09, 0.40, 0.25), 0.45 * clover);
                             }
-                            if dy == 3 || (dy == 2 && tuft_top == 2 && straw > 0.65) {
+                            if heather.max(bracken) > 0.35 {
+                                // as they are
+                            } else if dy == 3 || (dy == 2 && tuft_top == 2 && straw > 0.65) {
                                 // ripe seed heads on the tall grass
                                 tip_col = tip_col.lerp(srgb(0.74, 0.70, 0.40), 0.20 + 0.30 * straw);
                             } else if dy == 2 {
@@ -2347,7 +2399,8 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
                 let deep_bed = srgb(0.14, 0.18, 0.15);
                 shallow_bed.lerp(deep_bed, smoothstep(0.05, 0.9, depth)) * (0.92 + 0.16 * cell_jit)
             } else {
-                let mut mc = meadow_colour(p);
+                let (heather, bracken) = hill_cover(p, raw_h);
+                let mut mc = hill_colour(meadow_colour(p), p, heather, bracken);
                 // Painterly wildflower colour washes across distant sunlit hills & meadows
                 let bloom_field = smoothstep(0.14, 0.56, fbm(p / 26.0 + Vec2::new(11.0, -19.0), 2, 77));
                 if bloom_field > 0.01 {
@@ -2361,13 +2414,13 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
                     } else {
                         srgb(0.36, 0.60, 0.94) // cornflower blue drift
                     };
-                    mc = mc.lerp(wash, bloom_field * 0.32);
+                    mc = mc.lerp(wash, bloom_field * 0.32 * (1.0 - heather.max(bracken)));
                 }
                 // Crisp per-cell meadow tuft & wildflower accents on mid-distance 1 m / 2 m steps
                 if step <= 2.1 {
                     let speck = hash2(cell_id, 73);
                     // the same flower drifts as the live meadow, none on the mown yard
-                    let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74)) * (1.0 - yard_mown(p));
+                    let drift = smoothstep(0.28, 0.48, fbm(p / 9.0 + Vec2::new(-13.0, 22.0), 2, 74)) * (1.0 - yard_mown(p)) * (1.0 - heather.max(bracken));
                     if speck > 1.0 - 0.3 * drift && rd > RIVER_HALF + 1.5 {
                         let fh = hash2(cell_id, 83);
                         let flower = if fh < 0.25 {
@@ -2398,9 +2451,10 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
                 let dhx = (raw_h_at(gi + 1, gj) - raw_h_at(gi - 1, gj)) / (2.0 * step);
                 let dhz = (raw_h_at(gi, gj + 1) - raw_h_at(gi, gj - 1)) / (2.0 * step);
                 let slope = (dhx * dhx + dhz * dhz).sqrt();
-                let rockiness = smoothstep(0.75, 1.35, slope);
+                // (a coarse cell averages a cliff with the ledges above and below it)
+                let rockiness = smoothstep(1.0, 1.35, slope);
                 if rockiness > 0.01 {
-                    mc = mc.lerp(srgb(0.46, 0.43, 0.38), rockiness * 0.65);
+                    mc = mc.lerp(rock_colour(Vec3::new(p.x, raw_h, p.y)), rockiness * 0.9);
                 }
                 mc * (0.93 + 0.14 * cell_jit)
             };
@@ -2462,13 +2516,21 @@ pub fn distant_voxel_mesh(c: IVec2, step: f32) -> DistantChunkMeshes {
             ];
             for (ni, nj, normal, shade, side) in neighbors {
                 let nb = cell_at(ni, nj);
-                let y_bot = if cur.h > nb.h + 0.01 {
+                // the next chunk may be drawn in coarser or finer steps, so along the border
+                // the side always runs on some way below it: no sky shows through the join
+                let border = !(0..n).contains(&ni) || !(0..n).contains(&nj);
+                let y_bot = if border {
+                    cur.h.min(nb.h) - 1.5 * step.max(2.0)
+                } else if cur.h > nb.h + 0.01 {
                     nb.h
                 } else {
                     continue;
                 };
-                let drop = cur.h - y_bot;
-                let earth_tint = if drop > 0.45 && !cur.is_water {
+                let drop = (cur.h - nb.h).max(0.0);
+                let earth_tint = if drop > 0.9 && !cur.is_water {
+                    let mid = Vec3::new((x0 + x1) * 0.5, (cur.h + y_bot) * 0.5, (z0 + z1) * 0.5);
+                    cur.col.lerp(rock_colour(mid), smoothstep(1.1, 1.6, drop / step))
+                } else if drop > 0.45 && !cur.is_water {
                     cur.col.lerp(srgb(0.32, 0.25, 0.17), 0.45)
                 } else {
                     cur.col * 0.92

@@ -1219,7 +1219,15 @@ fn sync_soft_voxel_lighting(
 fn generate_marked(c: IVec3, stamps: &WorldStamps, local_ov: &[(IVec3, Voxel)]) -> crate::voxel::Chunk {
     let mut ch = generate_chunk_local(c, stamps, local_ov);
     ch.canopy = ch.non_air > 0 && ch.data.iter().any(|v| v.mat() == Mat::Leaf);
+    ch.turf = ch.non_air > 0 && ch.data.iter().any(|v| matches!(v.mat(), Mat::GrassBlade | Mat::Wildflower));
     ch
+}
+
+/// Can anything grow in this chunk? The valley floor's chunks always (you plant there),
+/// others (hillsides) if something did when they were made. Not tree crowns.
+#[inline]
+fn grows(cy: i32, turf: bool) -> bool {
+    turf || (-1..=1).contains(&cy)
 }
 
 #[inline]
@@ -1249,8 +1257,8 @@ fn mesh_lod_with_hyst(d2: i32, current: u8, canopy: bool) -> u8 {
 }
 
 #[inline]
-fn grass_lod_for(d2: i32, cy: i32) -> u8 {
-    if !(-1..=1).contains(&cy) {
+fn grass_lod_for(d2: i32, grows: bool) -> u8 {
+    if !grows {
         return 0;
     }
     let r_full = GRASS_FULL_RADIUS_CHUNKS * GRASS_FULL_RADIUS_CHUNKS + GRASS_FULL_RADIUS_CHUNKS;
@@ -1269,11 +1277,11 @@ fn grass_lod_for(d2: i32, cy: i32) -> u8 {
 
 /// Grass LOD with 1-chunk hysteresis band to prevent ring-edge remesh thrashing while walking.
 #[inline]
-fn grass_lod_with_hyst(d2: i32, cy: i32, current: u8) -> u8 {
-    if !(-1..=1).contains(&cy) {
+fn grass_lod_with_hyst(d2: i32, grows: bool, current: u8) -> u8 {
+    if !grows {
         return 0;
     }
-    let want = grass_lod_for(d2, cy);
+    let want = grass_lod_for(d2, grows);
     if want == current {
         return current;
     }
@@ -1540,24 +1548,24 @@ fn apply_far_cached_meshes(
 fn far_step_with_hyst(dist: f32, cur_step: Option<f32>) -> f32 {
     match cur_step {
         Some(s) if s <= 1.25 => {
-            if dist > 112.0 { 2.0 } else { 1.0 }
+            if dist > 80.0 { 2.0 } else { 1.0 }
         }
         Some(s) if s <= 2.5 => {
-            if dist < 80.0 {
+            if dist < 52.0 {
                 1.0
-            } else if dist > 246.0 {
+            } else if dist > 206.0 {
                 4.0
             } else {
                 2.0
             }
         }
         Some(_) => {
-            if dist < 214.0 { 2.0 } else { 4.0 }
+            if dist < 174.0 { 2.0 } else { 4.0 }
         }
         None => {
-            if dist < 95.0 {
+            if dist < 64.0 {
                 1.0
-            } else if dist < 230.0 {
+            } else if dist < 190.0 {
                 2.0
             } else {
                 4.0
@@ -1705,9 +1713,9 @@ fn stream_voxels(
                 continue;
             }
             let (want_grass, want_mesh_lod) = if do_flush {
-                (grass_lod_for(d2, c.y), mesh_lod_for(d2, ch.canopy))
+                (grass_lod_for(d2, grows(c.y, ch.turf)), mesh_lod_for(d2, ch.canopy))
             } else {
-                (grass_lod_with_hyst(d2, c.y, ch.grass_lod), mesh_lod_with_hyst(d2, ch.mesh_lod, ch.canopy))
+                (grass_lod_with_hyst(d2, grows(c.y, ch.turf), ch.grass_lod), mesh_lod_with_hyst(d2, ch.mesh_lod, ch.canopy))
             };
             let s_r2 = if !do_flush && ch.casts_shadow { shadow_r2_out } else { shadow_r2 };
             let ns_r2 = if !do_flush && ch.casts_shadow { near_shadow_r2_out } else { near_shadow_r2 };
@@ -1829,7 +1837,7 @@ fn stream_voxels(
                         out.reserve(slice.len());
                         for &c in slice {
                             let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
-                            let grass_lod = grass_lod_for(d2, c.y);
+                            let grass_lod = grass_lod_for(d2, grows(c.y, world_ref.chunks.get(&c).is_some_and(|ch| ch.turf)));
                             let mesh_lod = mesh_lod_for(d2, world_ref.chunks.get(&c).is_some_and(|ch| ch.canopy));
                             let allow_shadow = d2 <= shadow_r2 && c.y >= 0;
                             let always_shadow = d2 <= near_shadow_r2 && c.y >= 0;
@@ -1986,7 +1994,7 @@ fn stream_voxels(
                 tasks.mesh_tasks.remove(&c);
                 tasks.mesh_ready.remove(&c);
                 let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
-                let grass_lod = grass_lod_for(d2, c.y);
+                let grass_lod = grass_lod_for(d2, grows(c.y, world.chunks.get(&c).is_some_and(|ch| ch.turf)));
                 let mesh_lod = mesh_lod_for(d2, world.chunks.get(&c).is_some_and(|ch| ch.canopy));
                 let allow_shadow = d2 <= shadow_r2 && c.y >= 0;
                 let always_shadow = d2 <= near_shadow_r2 && c.y >= 0;
@@ -2061,9 +2069,9 @@ fn stream_voxels(
             let d2 = (c.x - center_col.x).pow(2) + (c.z - center_col.y).pow(2);
             let cur_ch = &world.chunks[&c];
             let grass_lod = if cur_ch.solid_entity.is_some() {
-                grass_lod_with_hyst(d2, c.y, cur_ch.grass_lod)
+                grass_lod_with_hyst(d2, grows(c.y, cur_ch.turf), cur_ch.grass_lod)
             } else {
-                grass_lod_for(d2, c.y)
+                grass_lod_for(d2, grows(c.y, cur_ch.turf))
             };
             let mesh_lod = if cur_ch.solid_entity.is_some() {
                 mesh_lod_with_hyst(d2, cur_ch.mesh_lod, cur_ch.canopy)

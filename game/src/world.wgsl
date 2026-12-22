@@ -48,26 +48,75 @@ const WATER_Y: f32 = -0.6;
 const RIVER_DEPTH: f32 = 0.9;
 
 fn river_x(z: f32) -> f32 {
-    return RIVER_X + 5.0 * sin(z / 37.0) + 2.5 * sin(z / 13.0 + 1.0);
+    let up = max(-42.0 - z, 0.0);
+    return RIVER_X + 5.0 * sin(z / 37.0) + 2.5 * sin(z / 13.0 + 1.0) + 13.0 * (1.0 - cos(up / 25.0));
+}
+
+fn river_spread(p: vec2<f32>) -> f32 {
+    let z = p.y;
+    let loch = 6.0 * smoothstep(60.0, 88.0, z) + 15.0 * smoothstep(106.0, 136.0, z) - 21.0 * smoothstep(158.0, 192.0, z);
+    return loch + smoothstep(26.0, 48.0, abs(z - 3.0)) * 1.5 * vnoise(p / 10.0, 45u);
 }
 
 fn river_dist(p: vec2<f32>) -> f32 {
-    let slope = 5.0 / 37.0 * cos(p.y / 37.0) + 2.5 / 13.0 * cos(p.y / 13.0 + 1.0);
-    return abs(p.x - river_x(p.y)) / sqrt(1.0 + slope * slope);
+    let slope = 5.0 / 37.0 * cos(p.y / 37.0) + 2.5 / 13.0 * cos(p.y / 13.0 + 1.0) - 13.0 / 25.0 * sin(max(-42.0 - p.y, 0.0) / 25.0);
+    return max(abs(p.x - river_x(p.y)) / sqrt(1.0 + slope * slope) - river_spread(p), 0.0);
+}
+
+// smoothstep running downhill (WGSL leaves edge0 > edge1 undefined)
+fn fall(e0: f32, e1: f32, x: f32) -> f32 {
+    return 1.0 - smoothstep(e1, e0, x);
+}
+
+fn hillside(p: vec2<f32>) -> f32 {
+    let z = p.y;
+    let gorge = max(fall(-46.0, -125.0, z), smoothstep(160.0, 215.0, z));
+    let rx = river_x(z);
+    let west = rx - 13.0 - 21.0 * smoothstep(60.0, 136.0, z) * (1.0 - gorge) - p.x;
+    let east = p.x - (56.0 + (rx + 13.0 - 56.0) * gorge);
+    let v = max(west, east) + 15.0 * fbm(p / 58.0 + vec2<f32>(3.1, -7.7), 2u, 20u);
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let run = select(94.0 - 38.0 * gorge, 78.0 - 24.0 * gorge, west > east);
+    let tall = 52.0 * (0.98 + 0.75 * fbm(p / 150.0, 3u, 10u));
+    return max(tall, 12.0) * (1.0 - exp(-pow(v / run, 1.55)));
 }
 
 fn height(p: vec2<f32>) -> f32 {
-    let farm = 0.35 + 0.7 * fbm(p / 60.0, 2u, 41u) + 0.15 * vnoise(p / 9.0, 40u);
-    let side = smoothstep(55.0, 260.0, abs(p.x - 12.0));
-    let big = fbm(p / 420.0, 4u, 10u) * 0.5 + 0.6;
-    let hills = fbm(p / 130.0 + vec2<f32>(3.1, -7.7), 3u, 20u);
-    let r = 1.0 - abs(vnoise(p / 240.0, 30u));
-    let wall = big * 70.0 + hills * 16.0 + r * r * 9.0;
-    var h = farm + pow(side, 1.4) * max(wall, 0.0);
+    var h = 0.35 + 0.7 * fbm(p / 60.0, 2u, 41u) + 0.15 * vnoise(p / 9.0, 40u);
     let d = river_dist(p);
-    h = max(h, 0.25 * smoothstep(RIVER_HALF + 12.0, RIVER_HALF + 3.0, d));
-    let bank = smoothstep(RIVER_HALF + 2.2, RIVER_HALF - 0.8, d);
-    return h + (WATER_Y - RIVER_DEPTH - h) * bank;
+    let out = distance(p, clamp(p, vec2<f32>(-24.0, -27.0), vec2<f32>(11.0, 17.0)));
+    if out > 3.0 {
+        let open = smoothstep(3.0, 22.0, out) * smoothstep(RIVER_HALF + 2.0, RIVER_HALF + 17.0, d);
+        let knoll = 6.4 * smoothstep(-0.26, 0.46, fbm(p / 33.0 + vec2<f32>(8.0, 2.0), 2u, 42u));
+        var up = knoll * open + hillside(p) * smoothstep(3.0, 20.0, out);
+        let crag = smoothstep(1.4, 4.2, up) * smoothstep(0.04, 0.20, fbm(p / 36.0 + vec2<f32>(-4.0, 6.0), 2u, 47u)) * (1.0 - 0.7 * smoothstep(84.0, 112.0, p.x));
+        if crag > 0.0 {
+            let ledge = 2.3 + 5.2 * smoothstep(4.0, 32.0, up);
+            let sway = 0.55 * ledge * vnoise(p / 21.0, 46u);
+            let jut = 0.5 * (hash2(vec2<i32>(floor(p / 1.5)), 48u) - 0.5) + (0.5 + 0.22 * ledge) * (hash2(vec2<i32>(floor(p / 4.5)), 49u) - 0.5);
+            let t = (up + sway + jut) / ledge;
+            let f = fract(t);
+            let lift = max((f - 0.79) / 0.15 * 3.0, 0.0);
+            let face = min((floor(lift) + smoothstep(0.72, 1.0, fract(lift))) / 3.0, 1.0);
+            let stepped = (floor(t) + 0.24 * f + 0.76 * face) * ledge - sway;
+            up += (max(stepped, 0.0) - up) * crag;
+        }
+        var td = 1e6;
+        td = min(td, seg_dist(p, vec2<f32>(240.0, 14.0), vec2<f32>(120.0, 8.0)));
+        td = min(td, seg_dist(p, vec2<f32>(120.0, 8.0), vec2<f32>(60.0, 3.5)));
+        td = min(td, seg_dist(p, vec2<f32>(60.0, 3.5), vec2<f32>(25.0, 1.4)));
+        td = min(td, seg_dist(p, vec2<f32>(25.0, 1.4), vec2<f32>(6.0, 0.6)));
+        td = min(td, seg_dist(p, vec2<f32>(6.0, 0.6), vec2<f32>(2.2, 0.6)));
+        let grade = 11.0 * smoothstep(70.0, 240.0, p.x);
+        h += grade + (up - grade) * smoothstep(3.0, 15.0 + 31.0 * smoothstep(40.0, 95.0, p.x), td);
+    }
+    h = max(h, 0.25 * fall(RIVER_HALF + 12.0, RIVER_HALF + 3.0, d));
+    let bank = fall(RIVER_HALF + 2.2, RIVER_HALF - 0.8, d);
+    h += (WATER_Y - RIVER_DEPTH - h) * bank;
+    let islet = distance(p, vec2<f32>(-39.0, 139.0)) + 1.5 * vnoise(p / 4.0, 44u);
+    return max(h, WATER_Y - RIVER_DEPTH + 2.7 * fall(10.0, 3.0, islet));
 }
 
 // Patches of deep, cool green across the land, 0 to 1.

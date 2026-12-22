@@ -395,7 +395,7 @@ impl Farm {
             }
         }
 
-        let tracks = vec![vec![Vec2::new(240.0, 14.0), Vec2::new(120.0, 8.0), Vec2::new(60.0, 3.5), Vec2::new(25.0, 1.4), Vec2::new(6.0, 0.6), Vec2::new(2.2, 0.6)]];
+        let tracks = vec![terrain::TRACK.to_vec()];
         let forest = if std::env::var("VILLAGE_SHOWCASE").is_ok() {
             vec![]
         } else {
@@ -627,9 +627,9 @@ fn generate_procedural_forest(existing: &[map::Item], tracks: &[Vec<Vec2>]) -> V
                 continue;
             }
             let rx = terrain::river_x(zj);
-            let bank_off = RIVER_HALF + 4.0 + 5.0 * rnd(s + 2);
+            let bank_off = RIVER_HALF + terrain::river_spread(Vec2::new(rx, zj)).max(0.0) + 4.0 + 5.0 * rnd(s + 2);
             let p = Vec2::new(rx + side * bank_off, zj);
-            if in_farm_clearing(p) || on_track(p) || too_close(&placed_pos, p, 34.0) {
+            if in_farm_clearing(p) || on_track(p) || too_close(&placed_pos, p, 34.0) || terrain::steepness(p) > 0.8 {
                 continue;
             }
             let turn = if side > 0.0 { std::f32::consts::PI } else { 0.0 } + (rnd(s + 3) - 0.5) * 0.7;
@@ -695,7 +695,7 @@ fn generate_procedural_forest(existing: &[map::Item], tracks: &[Vec<Vec2>]) -> V
             }
 
             let min_spacing = if h > 7.5 { 21.0 } else { 36.0 };
-            if too_close(&placed_pos, p, min_spacing) {
+            if too_close(&placed_pos, p, min_spacing) || terrain::steepness(p) > 0.8 {
                 continue;
             }
 

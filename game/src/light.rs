@@ -86,7 +86,7 @@ pub struct AtmosphereSettings {
     pub fog_amount: f32,
     /// Colour mood of the mist.
     pub fog_mood: FogMood,
-    /// Far render distance in meters (`70.0..=420.0`, default `135.0`).
+    /// Far render distance in meters (`70.0..=420.0`, default `260.0`).
     pub render_distance: f32,
 }
 
@@ -97,8 +97,8 @@ impl Default for AtmosphereSettings {
 }
 
 impl AtmosphereSettings {
-    pub const DEFAULT_FOG: f32 = 0.24;
-    pub const DEFAULT_RENDER_DIST: f32 = 135.0;
+    pub const DEFAULT_FOG: f32 = 0.12;
+    pub const DEFAULT_RENDER_DIST: f32 = 260.0;
     pub const MIN_RENDER_DIST: f32 = 70.0;
     pub const MAX_RENDER_DIST: f32 = 420.0;
 
@@ -122,7 +122,7 @@ impl AtmosphereSettings {
 
     /// Live micro-voxel streaming radius in chunks (`4 m` each), scaled smoothly with render distance.
     pub fn stream_radius_chunks(&self) -> i32 {
-        ((self.render_distance / 14.0).round() as i32).clamp(6, 15)
+        ((self.render_distance / 26.0).round() as i32).clamp(6, 15)
     }
 
     /// Far stepped-voxel horizon radius in meters.
@@ -615,9 +615,9 @@ impl Look {
         }
 
         // ExponentialSquared keeps foreground crisp (0-12m) while dissolving trees and
-        // hills into luminous mist between 25m and 110m.
+        // hills into luminous mist: far across the glen at low settings, a few trees off at high ones.
         look.fog_squared = true;
-        look.fog_density = 0.0055 + 0.025 * a.powf(1.25);
+        look.fog_density = 0.0030 + 0.0275 * a.powf(1.25);
         look.fog_veil = (a * 0.92).clamp(0.0, 0.95);
 
         let base = look.fog.to_srgba();

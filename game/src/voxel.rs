@@ -346,6 +346,8 @@ pub struct Chunk {
     /// Contains tree leaves (set at generation): canopy chunks switch to the cheaper
     /// `0.25 m` mesh LOD closer in, where their dense, noisy faces cost the most.
     pub canopy: bool,
+    /// Has grass or flowers growing in it (set at generation), however high the ground is.
+    pub turf: bool,
     /// Bitmask over the 3×3×3 neighbourhood (`nb_index`) of neighbours that were not
     /// loaded when the current mesh was built, so their arrival can trigger a remesh.
     pub mesh_missing_nb: u32,
@@ -381,6 +383,7 @@ impl Chunk {
             water_tris: 0,
             meshed: false,
             canopy: false,
+            turf: false,
             mesh_missing_nb: 0,
         }
     }
@@ -408,6 +411,7 @@ impl Chunk {
             water_tris: 0,
             meshed: false,
             canopy: cached.canopy,
+            turf: cached.turf,
             mesh_missing_nb: 0,
         }
     }
@@ -490,6 +494,7 @@ struct CachedChunk {
     modified: bool,
     has_shadow_geo: bool,
     canopy: bool,
+    turf: bool,
     last_used: u64,
 }
 
@@ -542,6 +547,7 @@ impl ChunkCache {
                 modified: chunk.modified,
                 has_shadow_geo: chunk.has_shadow_geo,
                 canopy: chunk.canopy,
+                turf: chunk.turf,
                 last_used: self.clock,
             },
         );

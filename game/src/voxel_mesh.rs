@@ -1432,6 +1432,24 @@ impl GroundSkin {
             if y - foot < 1e-4 {
                 continue;
             }
+            // a cliff: a lip of turf, then the bare rock behind it, in courses
+            const LIP: f32 = 1.5 * VOX;
+            const COURSE: f32 = 2.0 * VOX;
+            if y - foot > 3.5 * VOX {
+                let at = (self.origin + IVec3::new(x, 0, z)).as_vec3() * VOX + Vec3::new(0.5, 0.0, 0.5) * size as f32 * VOX;
+                let mut top = y - LIP;
+                let lip = top;
+                while top > foot + 1e-4 {
+                    let low = (((top + self.y0) / COURSE - 1e-3).floor() * COURSE - self.y0).max(foot);
+                    let rock = crate::voxel_world::rock_colour(Vec3::new(at.x, self.y0 + (top + low) * 0.5, at.z));
+                    // darker toward the foot, where less sky reaches
+                    let k = face.shade * (0.78 + 0.22 * ((low - foot) / (8.0 * VOX)).min(1.0));
+                    let (min, max) = (Vec3::new(x as f32 * VOX, low, z as f32 * VOX), Vec3::new((x + size) as f32 * VOX, top, (z + size) as f32 * VOX));
+                    buf.push_quad(face, min, max, [(rock * k).extend(1.0).to_array(); 4], false);
+                    top = low;
+                }
+                foot = lip;
+            }
             let min = Vec3::new(x as f32 * VOX, foot, z as f32 * VOX);
             let max = Vec3::new((x + size) as f32 * VOX, y, (z + size) as f32 * VOX);
             let shade = |k: f32| (base * (face.shade * k)).extend(1.0).to_array();
