@@ -177,6 +177,20 @@ impl MeshBuf {
         self.idx.extend(tris.map(|i| base + i));
     }
 
+    /// A small square block of a plant, without its underside. Its sides lean toward the
+    /// light, so that thin things don't go dark on one side.
+    fn push_block(&mut self, min: Vec3, max: Vec3, foot: Vec3, top: Vec3) {
+        for face in FACES.iter().filter(|f| f.normal.y >= 0) {
+            let from = self.nrm.len();
+            let shade = |c: Vec3| (c * face.shade).extend(1.0).to_array();
+            let colors = CORNERS.map(|(su, sv)| shade(if (face.normal + face.u * su + face.v * sv).y > 0 { top } else { foot }));
+            self.push_quad(face, min, max, colors, false);
+            if face.normal.y == 0 {
+                self.nrm[from..].fill((face.normal.as_vec3() + Vec3::Y * 0.8).normalize().to_array());
+            }
+        }
+    }
+
     /// Let everything pushed since vertex `from` move in the wind. The weight is kept
     /// in vertex alpha (1 = still, 0 = moves most), which opaque chunks don't otherwise
     /// use; it runs from `base` at height `y0` to `tip` at `y1`.
@@ -799,11 +813,14 @@ fn mesh_chunk_lod0(
                         if fi == 2 && grass_lod >= 2 && vox.mat() == Mat::GrassTurf && sampler.sample(local.x, local.y + 1, local.z).mat() == Mat::Air {
                             let g = coord * CS_I + local;
                             let seed = terrain::pcg(terrain::pcg(g.x as u32 ^ 0x51ed) ^ (g.z as u32).wrapping_mul(0x85eb_ca6b));
-                            let root = Vec3::new(local.x as f32 + 0.5, local.y as f32 + 1.0, local.z as f32 + 0.5) * VOX
+                            let corner = Vec3::new(local.x as f32, local.y as f32 + 1.0, local.z as f32) * VOX
                                 + Vec3::Y * skin.lift(local.x, local.y + 1, local.z);
                             let c = skin.block_colour(local.x, local.z);
-                            let (blades, width) = if grass_lod == 3 { (3, 0.15 * VOX) } else { (1, 0.40 * VOX) };
-                            push_tuft(&mut grass, root, 0.62 * VOX, c * 1.25, c * 1.12, seed, blades, width, false);
+                            // here and there, so the ground's own blocks still show between
+                            if seed % 100 < if grass_lod == 3 { 55 } else { 22 } {
+                                let tall = if seed % 7 < 2 { 2.0 } else { 1.0 } * BIT;
+                                push_tuft(&mut grass, corner, tall, c * 1.10, c * 1.12, seed, 1, grass_lod < 3);
+                            }
                         }
                         mask[(v * 32 + u) as usize] = None;
                         continue;
@@ -927,7 +944,7 @@ fn mesh_chunk_lod0(
                             }
                         }
                         let lift = skin.lift(lx, ly, lz);
-                        let ground = Vec3::new((lx as f32 + 0.5) * VOX + jx, ly as f32 * VOX + lift, (lz as f32 + 0.5) * VOX + jz);
+                        let corner = Vec3::new(lx as f32, ly as f32, lz as f32) * VOX + Vec3::Y * lift;
                         if mat == Mat::GrassBlade && below == Mat::GrassBlade {
                             // part of a taller tuft: drawn whole from its root, if that stands on the ground
                             let mut foot = ly - 2;
@@ -948,14 +965,19 @@ fn mesh_chunk_lod0(
                             }
                             let blooms = sampler.sample(lx, ly + n, lz).mat() == Mat::Wildflower;
                             let tall = (n as f32 + 0.15 + 0.4 * h_var) * VOX;
-                            let (blades, width) = if grass_lod == 3 { (6, 0.17 * VOX) } else { (5, 0.34 * VOX) };
+                            let coarse = grass_lod < 3;
                             if blooms {
-                                // a slim stem up to the flower, with a few leaves at its foot
-                                let top = ground + Vec3::Y * ((n as f32 + 0.32) * VOX);
-                                push_stem(&mut grass, ground, top, 0.10 * VOX * width_boost, base_col);
-                                push_tuft(&mut grass, ground, 0.8 * VOX, base_col, base_col, h0, blades / 2, width, grass_lod == 3);
+                                // a square stem up to the flower, with a leaf or two at its foot
+                                let stem = corner + stem_bit(h0);
+                                let top = stem + Vec3::new(BIT, n as f32 * VOX + BIT, BIT);
+                                let from = grass.pos.len();
+                                grass.push_block(stem, top, base_col * 0.75, base_col);
+                                grass.sway(from, corner.y, corner.y + STALK, 0.0, 1.0);
+                                if !coarse {
+                                    push_leaves(&mut grass, corner, base_col, h0);
+                                }
                             } else {
-                                push_tuft(&mut grass, ground, tall, base_col, tip.linear_rgb(), h0, blades, width, grass_lod == 3);
+                                push_tuft(&mut grass, corner, tall, base_col, tip.linear_rgb(), h0, 3, coarse);
                             }
                             continue;
                         } else if mat == Mat::Wildflower && above.mat() != Mat::Wildflower && (below == Mat::GrassBlade || skin.is_land(local - IVec3::Y)) {
@@ -967,13 +989,15 @@ fn mesh_chunk_lod0(
                             let j0 = terrain::pcg(
                                 terrain::pcg(root.x as u32) ^ (root.y as u32).wrapping_mul(0x9e37_79b9) ^ (root.z as u32).wrapping_mul(0x85eb_ca6b),
                             );
-                            let j1 = terrain::pcg(j0 ^ 0x9e37_79b9);
-                            let j = |h: u32| ((h >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.12 * VOX;
-                            let at = Vec3::new((lx as f32 + 0.5) * VOX + j(j0), (ly as f32 + 0.32) * VOX + lift, (lz as f32 + 0.5) * VOX + j(j1));
+                            let stem = corner + stem_bit(j0);
                             let from = grass.pos.len();
-                            push_blossom(&mut grass, at, (0.50 + 0.18 * h_var) * VOX * width_boost.min(1.3), base_col, h1);
+                            if root == global {
+                                // straight out of the ground
+                                grass.push_block(stem, stem + Vec3::splat(BIT), Vec3::new(0.02, 0.16, 0.02), Vec3::new(0.03, 0.22, 0.03));
+                            }
+                            push_blossom(&mut grass, stem + Vec3::Y * BIT, base_col, below == Mat::ForestHumus, grass_lod < 3);
                             // nods with the top of its own stem
-                            let nod = (((global.y - root.y) as f32 + 0.32) * VOX / STALK).min(1.0);
+                            let nod = (((global.y - root.y) as f32 + 0.25) * VOX / STALK).min(1.0);
                             grass.sway(from, 0.0, 1.0, nod, nod);
                             continue;
                         }
@@ -1422,105 +1446,113 @@ impl GroundSkin {
     }
 }
 
-/// A tuft of thin, leaning, tapering blades rooted around `root`. Blades carry an
-/// upright normal so they take the light of the ground they grow from, and are
-/// drawn from both sides. `curved` blades bend halfway up; the others are single
-/// triangles for the middle distance.
+/// The small cubes that grass and flowers are built of: a quarter voxel, the same step
+/// the ground's blocks rise and fall by. Every plant keeps to the `4 x 4` bits of its
+/// own column, so neighbours never share a face.
+const BIT: f32 = 0.25 * VOX;
+
+/// Where in its column a flower's stem stands: one of the middle four bits, so that a
+/// head three bits wide still fits.
+fn stem_bit(seed: u32) -> Vec3 {
+    Vec3::new((1 + (seed >> 9 & 1)) as f32, 0.0, (1 + (seed >> 17 & 1)) as f32) * BIT
+}
+
+/// A tuft of square stalks of uneven height standing in the column whose ground corner
+/// is `corner`. Tall stalks step one bit sideways on the way up. `coarse` stalks are
+/// twice as thick and straight, for the middle distance.
 #[allow(clippy::too_many_arguments)]
-fn push_tuft(buf: &mut MeshBuf, root: Vec3, height: f32, base: Vec3, tip: Vec3, seed: u32, blades: u32, width: f32, curved: bool) {
+fn push_tuft(buf: &mut MeshBuf, corner: Vec3, height: f32, base: Vec3, tip: Vec3, seed: u32, stalks: u32, coarse: bool) {
     let from = buf.pos.len();
     let mut h = seed;
-    let mut rnd = || {
+    let mut rnd = |n: u32| {
         h = terrain::pcg(h ^ 0x9e37_79b9);
-        (h >> 8) as f32 / 16_777_216.0
+        (h >> 8) % n
     };
-    for _ in 0..blades {
-        let at = root + Vec3::new(rnd() - 0.5, 0.0, rnd() - 0.5) * (1.25 * VOX);
-        let tall = height * (0.62 + 0.58 * rnd());
-        let turn = Vec2::from_angle(rnd() * std::f32::consts::TAU);
-        let lean = Vec3::new(turn.x, 0.0, turn.y) * (tall * (0.12 + 0.40 * rnd()));
-        let face = Vec2::from_angle(rnd() * std::f32::consts::TAU);
-        let side = Vec3::new(face.x, 0.0, face.y) * (width * 0.5 * (0.8 + 0.4 * rnd()));
-        let tint = 0.88 + 0.24 * rnd();
-        let n = (Vec3::Y + lean * (0.5 / tall)).normalize().to_array();
-        let foot = (base * (0.70 * tint)).extend(1.0).to_array();
-        let mid = (base.lerp(tip, 0.5) * tint).extend(1.0).to_array();
-        let end = (tip * (1.14 * tint)).extend(1.0).to_array();
-        let sunk = at - Vec3::Y * (0.12 * VOX);
-        let i = buf.pos.len() as u32;
-        let mut v = |p: Vec3, c: [f32; 4]| {
-            buf.pos.push(p.to_array());
-            buf.nrm.push(n);
-            buf.col.push(c);
-        };
-        v(sunk - side, foot);
-        v(sunk + side, foot);
-        if curved {
-            let bend = at + Vec3::Y * (tall * 0.55) + lean * 0.32;
-            v(bend - side * 0.72, mid);
-            v(bend + side * 0.72, mid);
-            // square-ended, like everything else here
-            v(at + Vec3::Y * tall + lean - side * 0.55, end);
-            v(at + Vec3::Y * tall + lean + side * 0.55, end);
-            for t in [[0, 1, 3], [0, 3, 2], [2, 3, 5], [2, 5, 4]] {
-                buf.idx.extend_from_slice(&[i + t[0], i + t[1], i + t[2], i + t[0], i + t[2], i + t[1]]);
+    let (side, thick) = if coarse { (2i32, 2.0 * BIT) } else { (4i32, BIT) };
+    let mut used = 0u16;
+    let bits = (height / BIT).round().max(1.0) as u32;
+    for k in 0..stalks {
+        let (mut x, mut z) = (rnd(side as u32) as i32, rnd(side as u32) as i32);
+        while used >> (z * side + x) & 1 == 1 {
+            x += 1;
+            if x == side {
+                (x, z) = (0, (z + 1) % side);
             }
+        }
+        used |= 1 << (z * side + x);
+        // the first stalk stands full height, the rest anywhere from half of it
+        let tall = if k == 0 { bits } else { (bits / 2 + rnd(bits / 2 + 1)).max(1) };
+        let tint = 0.90 + 0.05 * rnd(5) as f32;
+        let foot = base * (0.74 * tint);
+        let end = tip * (1.10 * tint);
+        let at = |x: i32, y: u32, z: i32| corner + Vec3::new(x as f32 * thick, y as f32 * BIT, z as f32 * thick);
+        let size = Vec3::new(thick, 0.0, thick);
+        let (bx, bz) = [(1, 0), (-1, 0), (0, 1), (0, -1)][rnd(4) as usize];
+        let (bx, bz) = (x + bx, z + bz);
+        let free = (0..side).contains(&bx) && (0..side).contains(&bz) && used >> (bz * side + bx) & 1 == 0;
+        if !coarse && tall >= 4 && free {
+            used |= 1 << (bz * side + bx);
+            let knee = tall / 2 + rnd(tall / 4 + 1);
+            let mid = foot.lerp(end, 0.6);
+            buf.push_block(at(x, 0, z), at(x, knee, z) + size, foot, mid);
+            buf.push_block(at(bx, knee - 1, bz), at(bx, tall, bz) + size, mid, end);
         } else {
-            v(at + Vec3::Y * tall + lean, end);
-            buf.idx.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 1]);
+            buf.push_block(at(x, 0, z), at(x, tall, z) + size, foot, end);
         }
     }
-    buf.sway(from, root.y, root.y + STALK, 0.0, 1.0);
+    buf.sway(from, corner.y, corner.y + STALK, 0.0, 1.0);
 }
 
-/// A thin three-sided stem.
-fn push_stem(buf: &mut MeshBuf, foot: Vec3, top: Vec3, width: f32, colour: Vec3) {
-    let i = buf.pos.len() as u32;
-    for (y, shade) in [(foot.y, 0.7), (top.y, 1.0)] {
-        for k in 0..3 {
-            let a = Vec2::from_angle(k as f32 * 2.094) * (width * 0.6);
-            buf.pos.push([foot.x + a.x, y, foot.z + a.y]);
-            buf.nrm.push([0.0, 1.0, 0.0]);
-            buf.col.push((colour * shade).extend(1.0).to_array());
-        }
+/// Two low leaves on opposite sides of a flower's stem.
+fn push_leaves(buf: &mut MeshBuf, corner: Vec3, colour: Vec3, seed: u32) {
+    let from = buf.pos.len();
+    let stem = corner + stem_bit(seed);
+    let along = if seed >> 25 & 1 == 1 { Vec3::X } else { Vec3::Z };
+    for (dir, y) in [(1.0, 1.0), (-1.0, 2.0)] {
+        let min = stem + (along * dir + Vec3::Y * y) * BIT;
+        buf.push_block(min, min + Vec3::splat(BIT), colour * 0.85, colour * 1.05);
     }
-    for k in 0..3 {
-        let (a, b) = (i + k, i + (k + 1) % 3);
-        buf.idx.extend_from_slice(&[a, a + 3, b + 3, a, b + 3, b]);
-    }
-    buf.sway(i as usize, foot.y, foot.y + STALK, 0.0, 1.0);
+    buf.sway(from, corner.y, corner.y + STALK, 0.0, 1.0);
 }
 
-/// An open flower head: five petals cupped round a golden (or dark) eye.
-fn push_blossom(buf: &mut MeshBuf, at: Vec3, radius: f32, petal: Vec3, seed: u32) {
-    let r0 = (seed >> 8) as f32 / 16_777_216.0;
-    let tilt = Vec2::from_angle(r0 * 40.0) * 0.35;
-    let up = Vec3::new(tilt.x, 1.0, tilt.y).normalize();
-    let x = up.any_orthonormal_vector();
-    let z = up.cross(x);
-    let n = up.to_array();
-    // pale and red flowers get a gold eye, yellow ones a brown one
-    let eye = if petal.x > 0.7 && petal.y > 0.3 && petal.z < 0.2 { Vec3::new(0.22, 0.09, 0.02) } else { Vec3::new(0.95, 0.62, 0.06) };
-    let mut v = |p: Vec3, c: Vec3| {
-        buf.pos.push(p.to_array());
-        buf.nrm.push(n);
-        buf.col.push(c.extend(1.0).to_array());
-        buf.pos.len() as u32 - 1
+/// A flower head of small cubes on top of the stem bit whose upper corner is `at`. The
+/// colour decides the kind: lavender grows in spires, poppies are broad with a dark eye,
+/// marigolds are domed, and the rest are crosses of four petals round a golden eye.
+/// On the forest floor it is a toadstool.
+fn push_blossom(buf: &mut MeshBuf, at: Vec3, petal: Vec3, toadstool: bool, coarse: bool) {
+    // a block from bit `a` to bit `b`, counted from the stem
+    let mut put = |a: [i32; 3], b: [i32; 3], c: Vec3| {
+        let v = |p: [i32; 3]| at + IVec3::from_array(p).as_vec3() * BIT;
+        buf.push_block(v(a), v(b), c * 0.90, c * 1.06);
     };
-    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(13);
-    let ring = |a: f32| x * a.cos() + z * a.sin();
-    for k in 0..5 {
-        let a = (k as f32 / 5.0 + r0) * std::f32::consts::TAU;
-        let c = v(at, petal * 0.72);
-        let l = v(at + ring(a - 0.52) * (radius * 0.72) + up * (radius * 0.22), petal * 0.94);
-        let r = v(at + ring(a + 0.52) * (radius * 0.72) + up * (radius * 0.22), petal * 0.94);
-        let t = v(at + ring(a) * radius + up * (radius * 0.30), petal * 1.08);
-        tris.extend([[c, l, t], [c, t, r]]);
-    }
-    let e: Vec<u32> = (0..3).map(|k| v(at + ring(k as f32 * 2.094) * (radius * 0.34) + up * (radius * 0.16), eye)).collect();
-    tris.push([e[0], e[1], e[2]]);
-    for [a, b, c] in tris {
-        buf.idx.extend_from_slice(&[a, b, c, a, c, b]);
+    let (r, g, b) = (petal.x, petal.y, petal.z);
+    let gold = Vec3::new(0.95, 0.55, 0.05);
+    let dark = Vec3::new(0.05, 0.03, 0.03);
+    if toadstool {
+        put([0, 0, 0], [1, 1, 1], Vec3::new(0.75, 0.66, 0.50));
+        put([-1, 1, -1], [2, 2, 2], petal);
+        put([0, 2, 0], [1, 3, 1], petal);
+    } else if b > r && r > g {
+        // lavender
+        put([0, 0, 0], [1, 4, 1], petal);
+        put([-1, 0, 0], [2, 1, 1], petal * 0.85);
+        put([0, 2, -1], [1, 3, 2], petal * 0.95);
+    } else if coarse {
+        put([-1, 0, -1], [2, 1, 2], petal);
+        put([0, 1, 0], [1, 2, 1], if g < 0.3 * r && b < 0.3 * r { dark } else { gold });
+    } else if g < 0.3 * r && b < 0.3 * r {
+        // poppy
+        put([-1, 0, -1], [2, 1, 2], petal);
+        put([0, 1, 0], [1, 2, 1], dark);
+    } else if b < 0.2 * r {
+        // marigold, buttercup
+        put([-1, 0, -1], [2, 1, 2], petal * 0.90);
+        put([-1, 1, 0], [2, 2, 1], petal);
+        put([0, 1, -1], [1, 2, 2], petal);
+    } else {
+        put([-1, 0, 0], [2, 1, 1], petal);
+        put([0, 0, -1], [1, 1, 2], petal);
+        put([0, 1, 0], [1, 2, 1], gold);
     }
 }
 
@@ -2080,8 +2112,8 @@ fn mesh_chunk_lod1(
                         let cz = (lz as f32 + 0.5) * VOX;
                         if mat == Mat::GrassBlade {
                             if skin.is_land(IVec3::new(lx, ly - 1, lz)) {
-                                let root = Vec3::new(cx, ly as f32 * VOX + skin.lift(lx, ly, lz), cz);
-                                push_tuft(&mut grass, root, 1.5 * VOX, base_col, base_col, col_h, 4, 0.5 * VOX, false);
+                                let corner = Vec3::new(lx as f32, ly as f32, lz as f32) * VOX + Vec3::Y * skin.lift(lx, ly, lz);
+                                push_tuft(&mut grass, corner, 1.4 * VOX, base_col, base_col, col_h, 2, true);
                                 continue;
                             } else if skin.is_land(IVec3::new(lx, ly - 2, lz)) || skin.is_land(IVec3::new(lx, ly - 3, lz)) {
                                 continue;
@@ -2323,16 +2355,50 @@ mod tests {
         let solid = m.solid.expect("turf should emit solid mesh");
         let grass = m.grass.expect("blade should emit into separate grass mesh");
 
-        // Turf emits all 6 faces (24 verts); the blade voxel becomes a tuft of 6 curved
-        // blades (6 verts each), drawn from both sides (4 triangles x 2).
+        // Turf emits all 6 faces (24 verts); the blade voxel becomes a tuft of small
+        // square blocks (5 faces each) that keeps to its own column.
         assert_eq!(solid.count_vertices(), 24);
-        assert_eq!(grass.count_vertices(), 6 * 6);
-        assert_eq!(grass.indices().unwrap().len(), 6 * 4 * 2 * 3);
+        assert!(grass.count_vertices() >= 3 * 20 && grass.count_vertices() % 20 == 0);
+        assert_outward_ccw_faces(&grass);
+        let VertexAttributeValues::Float32x3(p) = grass.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() else { unreachable!() };
+        for p in p {
+            let bits = Vec3::from_array(*p) / BIT;
+            assert!((bits - bits.round()).length() < 1e-3, "off the grid: {p:?}");
+            assert!((32.0..=36.0).contains(&bits.x.round()) && (32.0..=36.0).contains(&bits.z.round()), "outside its column: {p:?}");
+        }
         assert_outward_ccw(&solid);
 
         // With grass_lod = 0 (distant chunk LOD), grass mesh is skipped completely.
         let far_m = mesh_chunk(&world, IVec3::ZERO, 0);
         assert!(far_m.grass.is_none());
+    }
+
+    /// Every triangle faces the way its normals lean.
+    fn assert_outward_ccw_faces(mesh: &Mesh) {
+        let VertexAttributeValues::Float32x3(p) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() else { unreachable!() };
+        let VertexAttributeValues::Float32x3(n) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap() else { unreachable!() };
+        for t in indices_of(mesh).chunks(3) {
+            let v = |k: usize| Vec3::from_array(p[t[k] as usize]);
+            assert!((v(1) - v(0)).cross(v(2) - v(0)).dot(Vec3::from_array(n[t[0] as usize])) > 0.0);
+        }
+    }
+
+    #[test]
+    fn flower_heads_sit_on_their_stems_inside_their_own_column() {
+        let kinds = [[0.95, 0.03, 0.03], [1.0, 0.67, 0.01], [0.3, 0.09, 0.9], [0.04, 0.25, 0.95], [0.98, 0.9, 0.75]];
+        for (k, c) in kinds.into_iter().enumerate() {
+            for toadstool in [false, true] {
+                for seed in [0u32, 1 << 9, 1 << 17, (1 << 9) | (1 << 17)] {
+                    let mut buf = MeshBuf::new();
+                    push_blossom(&mut buf, stem_bit(seed), Vec3::from_array(c), toadstool, false);
+                    assert!(!buf.is_empty());
+                    let foot = buf.pos.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+                    assert!(foot.abs() < 1e-5, "kind {k} floats");
+                    assert!(buf.pos.iter().all(|p| (-1e-5..=VOX + 1e-5).contains(&p[0]) && (-1e-5..=VOX + 1e-5).contains(&p[2])));
+                    assert_outward_ccw_faces(&buf.into_mesh());
+                }
+            }
+        }
     }
 
     /// A flat-footed patch of generated land, `n` chunks square, with one column dug out.
